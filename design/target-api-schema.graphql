@@ -2504,7 +2504,7 @@ type SubscriptionRoot {
 	before submitting a transaction rather than treating an event as authoritative current state.
 	
 	RPC failure is reported as an error. Lag reports SUBSCRIPTION_LAGGED and ends the stream;
-	reorganization or channel closure also ends it. Reconnect to receive a fresh snapshot.
+	reorganization or indexer shutdown also ends it. Reconnect to receive a fresh snapshot.
 	"""
 	safeHoprApproval(
 		"""

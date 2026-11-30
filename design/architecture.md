@@ -370,11 +370,13 @@ deterministic resynchronization.
 
 Safe allowance subscriptions register event and reorganization receivers under the indexer coordination lock before starting the RPC
 snapshot read. They release the lock for the network request, allowing indexing to continue while updates buffer. The snapshot uses the same
-configured-token allowance read as the existing query, and live events are filtered by Safe owner and configured Channels spender. Allowance
-strings preserve the same full precision and currency format as balance and allowance queries. Buffered events may overlap with or predate
-the snapshot because current RPC state can be ahead of finalized indexing; consumers must re-read current allowance before acting. Initial
-RPC failures are returned to the client. Lag returns an explicit error and terminates the stream, while reorganization and channel closure
-also terminate it, including reorganization during the initial read. Reconnecting starts with a fresh snapshot.
+configured-token allowance read as the existing query. The indexer requests `Approval` logs only for tracked Safe owners and publishes only
+those whose spender is the configured Channels contract, after the block is committed; each stream then keeps the updates for its own Safe
+and skips a value equal to the last one it sent. Allowance strings preserve the same full precision and currency format as balance and
+allowance queries. Buffered events may overlap with or predate the snapshot because current RPC state can be ahead of finalized indexing;
+consumers must re-read current allowance before acting. Initial RPC failures are returned to the client. Lag returns an explicit error and
+terminates the stream, while reorganization and indexer shutdown also terminate it, including reorganization during the initial read.
+Reconnecting starts with a fresh snapshot.
 
 The opened channel graph subscription is resumable. Every entry it sends after the snapshot, and the last snapshot entry, carries a cursor:
 the chain position of the channel state it describes. A client that reconnects passes its last cursor and receives, instead of the snapshot
