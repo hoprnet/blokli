@@ -16,6 +16,7 @@ pub mod info;
 pub mod logs;
 pub mod node_safe_registrations;
 mod numeric;
+pub mod safe_allowance;
 pub mod safe_contracts;
 pub mod safe_history;
 pub mod safe_redeemed_stats;
@@ -40,6 +41,7 @@ use crate::{
     errors::{DbSqlError, Result},
     info::BlokliDbInfoOperations,
     node_safe_registrations::BlokliDbNodeSafeRegistrationOperations,
+    safe_allowance::BlokliDbSafeAllowanceOperations,
     safe_contracts::BlokliDbSafeContractOperations,
     safe_history::BlokliDbSafeHistoryOperations,
     safe_redeemed_stats::BlokliDbSafeRedeemedStatsOperations,
@@ -283,6 +285,7 @@ pub trait BlokliDbAllOperations:
     + BlokliDbNodeSafeRegistrationOperations
     + BlokliDbSafeRedeemedStatsOperations
     + BlokliDbSafeContractOperations
+    + BlokliDbSafeAllowanceOperations
     + BlokliDbSafeHistoryOperations
     + BlokliDbServiceOperations
 {
@@ -300,6 +303,7 @@ pub mod prelude {
         errors::*,
         events::*,
         info::*,
+        safe_allowance::*,
         safe_contracts::*,
         safe_history::*,
         safe_redeemed_stats::*,
