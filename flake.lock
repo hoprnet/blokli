@@ -183,7 +183,7 @@
       },
       "original": {
         "owner": "NixOS",
-        "ref": "release-26.11",
+        "ref": "release-26.05",
         "repo": "nixpkgs",
         "type": "github"
       }
