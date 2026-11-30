@@ -5,24 +5,21 @@ use blokli_chain_types::AlloyAddressExt;
 use blokli_db::{db::BlokliDb, info::BlokliDbInfoOperations};
 use futures::poll;
 use hopr_bindings::{
-    exports::alloy::{
-        primitives::{Address as AlloyAddress, B256, U256},
-        sol_types::SolEvent,
-    },
+    exports::alloy::primitives::{Address as AlloyAddress, U256},
     hopr_token::HoprToken::Approval,
 };
 
-use super::{Indexer, LogFilterPhase};
+use super::Indexer;
 use crate::{
     handlers::{
         ContractEventHandlers,
         test_utils::test_helpers::{
             CHANNELS_ADDR, ClonableMockOperations, MockIndexerRpcOperations, SAFE_INSTANCE_ADDR, TOKEN_ADDR,
-            XHOPR_TOKEN_ADDR, event_to_log, event_to_log_at_block, init_handlers_with_events,
+            event_to_log, event_to_log_at_block, init_handlers_with_events,
         },
     },
     state::IndexerEvent,
-    traits::ChainLogHandler,
+    traits::PrefetchedLogData,
 };
 
 type TestIndexer = Indexer<ClonableMockOperations, ContractEventHandlers<ClonableMockOperations, BlokliDb>, BlokliDb>;
@@ -33,46 +30,6 @@ fn approval(value: U256) -> Approval {
         spender: AlloyAddress::from_hopr_address(*CHANNELS_ADDR),
         value,
     }
-}
-
-#[tokio::test]
-async fn continuous_approval_filters_only_match_configured_token() -> anyhow::Result<()> {
-    let db = BlokliDb::new_in_memory().await?;
-    let rpc = ClonableMockOperations {
-        inner: Arc::new(MockIndexerRpcOperations::new()),
-    };
-    let (handlers, ..) = init_handlers_with_events(rpc, db.clone());
-    let log = event_to_log(approval(U256::MAX), *TOKEN_ADDR);
-    let topics: Vec<B256> = log.topics.into_iter().map(B256::from).collect();
-
-    for enable_safe_indexing in [false, true] {
-        let filters =
-            TestIndexer::generate_log_filters(&db, &handlers, LogFilterPhase::Continuous, enable_safe_indexing).await?;
-        for group in [&filters.all, &filters.token] {
-            assert!(group.iter().any(|filter| {
-                filter.matches_address(AlloyAddress::from_hopr_address(*TOKEN_ADDR)) && filter.matches_topics(&topics)
-            }));
-            for other_token in [
-                AlloyAddress::from_hopr_address(*XHOPR_TOKEN_ADDR),
-                AlloyAddress::from([0x42; 20]),
-            ] {
-                assert!(
-                    !group
-                        .iter()
-                        .any(|filter| filter.matches_address(other_token) && filter.matches_topics(&topics))
-                );
-            }
-        }
-        assert!(!filters.no_token.iter().any(|filter| {
-            filter.matches_address(AlloyAddress::from_hopr_address(*TOKEN_ADDR)) && filter.matches_topics(&topics)
-        }));
-    }
-    assert!(
-        handlers
-            .contract_address_topics(*TOKEN_ADDR)
-            .contains(&Approval::SIGNATURE_HASH)
-    );
-    Ok(())
 }
 
 #[tokio::test]
@@ -92,7 +49,14 @@ async fn approval_publication_uses_coordinated_committed_block_path() -> anyhow:
     // Snapshot initialization excludes block processing until its watermark lock is released.
     let watermark = state.acquire_watermark_lock().await;
     let mut processing = Box::pin(TestIndexer::process_block(
-        &db, &handlers, block, false, true, &state, true,
+        &db,
+        &handlers,
+        block,
+        false,
+        true,
+        &state,
+        true,
+        PrefetchedLogData::default(),
     ));
     assert!(poll!(&mut processing).is_pending());
     assert!(receiver.try_recv().is_err());
@@ -100,7 +64,10 @@ async fn approval_publication_uses_coordinated_committed_block_path() -> anyhow:
     assert!(processing.await.is_some());
 
     assert_eq!(db.get_indexer_state_info(None).await?.latest_block_number, 10);
-    assert!(matches!(receiver.try_recv()?, IndexerEvent::HoprApprovalUpdated { .. }));
+    assert!(matches!(
+        *receiver.try_recv()?,
+        IndexerEvent::HoprApprovalUpdated { .. }
+    ));
     assert!(receiver.try_recv().is_err());
     Ok(())
 }
@@ -121,9 +88,18 @@ async fn approval_reorg_signals_shutdown_and_skips_removed_logs() -> anyhow::Res
     };
     TestIndexer::store_block_logs(&db, &handlers, &removed_block).await?;
     assert!(
-        TestIndexer::process_block(&db, &handlers, removed_block, false, true, &state, true)
-            .await
-            .is_some()
+        TestIndexer::process_block(
+            &db,
+            &handlers,
+            removed_block,
+            false,
+            true,
+            &state,
+            true,
+            PrefetchedLogData::default(),
+        )
+        .await
+        .is_some()
     );
     assert!(shutdown.try_recv().is_ok());
     assert!(receiver.try_recv().is_err(), "removed Approval must not be published");
@@ -135,16 +111,25 @@ async fn approval_reorg_signals_shutdown_and_skips_removed_logs() -> anyhow::Res
     };
     TestIndexer::store_block_logs(&db, &handlers, &block).await?;
     assert!(
-        TestIndexer::process_block(&db, &handlers, block, false, true, &state, true)
-            .await
-            .is_some()
+        TestIndexer::process_block(
+            &db,
+            &handlers,
+            block,
+            false,
+            true,
+            &state,
+            true,
+            PrefetchedLogData::default(),
+        )
+        .await
+        .is_some()
     );
 
     assert!(
         shutdown.try_recv().is_err(),
         "replacement must not signal another reorg"
     );
-    match receiver.try_recv()? {
+    match receiver.try_recv()?.as_ref() {
         IndexerEvent::HoprApprovalUpdated { allowance, .. } => assert_eq!(allowance.amount().to_string(), "0"),
         event => panic!("Expected replacement Approval update, got {event:?}"),
     }

@@ -1,4 +1,4 @@
-use std::result::Result as StdResult;
+use std::{result::Result as StdResult, sync::Arc};
 
 use async_broadcast::{Receiver, RecvError};
 use async_graphql::Result;
@@ -40,7 +40,7 @@ pub(super) fn safe_hopr_approval_stream<F>(
     owner: Address,
     spender: Address,
     initial: F,
-    mut event_receiver: Receiver<IndexerEvent>,
+    mut event_receiver: Receiver<Arc<IndexerEvent>>,
     mut shutdown_receiver: Receiver<()>,
 ) -> impl Stream<Item = Result<SafeHoprApproval>>
 where
@@ -80,7 +80,7 @@ where
             // Token provenance is enforced by the indexer's configured-token handler.
             if let IndexerEvent::HoprApprovalUpdated {
                 owner: event_owner, spender: event_spender, allowance,
-            } = event
+            } = *event
                 && event_owner == owner && event_spender == spender
                 && allowance != last_allowance
             {

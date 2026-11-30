@@ -1,4 +1,7 @@
-use std::{sync::LazyLock, time::Duration};
+use std::{
+    sync::{Arc, LazyLock},
+    time::Duration,
+};
 
 use async_broadcast::{Sender, broadcast};
 use async_graphql::{Error, Result, Value};
@@ -20,7 +23,7 @@ type ApprovalStream = BoxStream<'static, Result<SafeHoprApproval>>;
 fn stream(
     initial: impl Future<Output = Result<HoprBalance>> + Send + 'static,
     capacity: usize,
-) -> (Sender<IndexerEvent>, Sender<()>, ApprovalStream) {
+) -> (Sender<Arc<IndexerEvent>>, Sender<()>, ApprovalStream) {
     let (mut events, receiver) = broadcast(capacity);
     events.set_overflow(true);
     let (mut shutdown, shutdown_receiver) = broadcast(capacity);
@@ -29,12 +32,12 @@ fn stream(
     (events, shutdown, stream)
 }
 
-fn update(owner: Address, spender: Address, amount: u64) -> IndexerEvent {
-    IndexerEvent::HoprApprovalUpdated {
+fn update(owner: Address, spender: Address, amount: u64) -> Arc<IndexerEvent> {
+    Arc::new(IndexerEvent::HoprApprovalUpdated {
         owner,
         spender,
         allowance: HoprBalance::new_base(amount),
-    }
+    })
 }
 
 async fn next(stream: &mut ApprovalStream) -> Option<Result<SafeHoprApproval>> {
@@ -67,7 +70,9 @@ async fn buffers_overlapping_updates_and_filters_owner_and_spender() {
     let (snapshot, initial) = oneshot::channel();
     let (events, _shutdown, mut stream) = stream(async move { Ok(initial.await.unwrap()) }, 9);
     assert!(poll!(stream.next()).is_pending());
-    events.try_broadcast(IndexerEvent::SafeDeployed(*OWNER)).unwrap();
+    events
+        .try_broadcast(Arc::new(IndexerEvent::SafeDeployed(*OWNER)))
+        .unwrap();
     events.try_broadcast(update(*OTHER, *SPENDER, 3)).unwrap();
     events.try_broadcast(update(*OWNER, *OTHER, 3)).unwrap();
     // Finalized events can be older than the current RPC snapshot, or be replayed.

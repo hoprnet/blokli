@@ -172,7 +172,7 @@ mod tests {
             handlers
                 .collect_log_event(event_to_log(approval(value), *TOKEN_ADDR), true)
                 .await?;
-            match receiver.try_recv()? {
+            match receiver.try_recv()?.as_ref() {
                 IndexerEvent::HoprApprovalUpdated {
                     owner,
                     spender,
@@ -212,7 +212,10 @@ mod tests {
             "historical synchronization must not publish"
         );
         handlers.collect_log_event(log, true).await?;
-        assert!(matches!(receiver.try_recv()?, IndexerEvent::HoprApprovalUpdated { .. }));
+        assert!(matches!(
+            *receiver.try_recv()?,
+            IndexerEvent::HoprApprovalUpdated { .. }
+        ));
         assert!(receiver.try_recv().is_err());
         Ok(())
     }
