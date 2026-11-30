@@ -1643,8 +1643,9 @@ type QueryRoot {
 	Returns the wxHOPR token allowance that the specified Safe contract has granted
 	to the HOPR channels contract.
 	
-	This query makes a direct RPC call to the blockchain to get the current allowance.
-	No database storage is used - allowance is fetched directly from the chain.
+	The allowance is served from the indexed state of indexed Safes: it is read from the chain together with
+	the Safe's owners and kept current by the Safe's Approval logs for the Channels contract. A Safe that is not
+	indexed, or whose allowance has not been read yet, returns a not-found error.
 	"""
 	safeHoprAllowance(
 		"""
@@ -2497,14 +2498,13 @@ type SubscriptionRoot {
 	"""
 	Subscribe to a Safe's wxHOPR allowance to the configured Channels contract.
 	
-	Registers event receivers before reading the current allowance through RPC, then emits
-	that snapshot followed by matching committed Approval updates from the configured token.
-	Buffered updates may overlap with or predate the snapshot because RPC state can be ahead
-	of finalized indexing. Every value is an absolute allowance; re-read safeHoprAllowance
-	before submitting a transaction rather than treating an event as authoritative current state.
+	Emits the allowance stored for the indexed Safe, followed by each committed change. The stored value is
+	read from the chain together with the Safe's owners and kept current by the Safe's Approval logs for the
+	Channels contract; repeated values are skipped. A Safe that is not indexed, or not read yet, emits
+	nothing until its allowance is stored.
 	
-	RPC failure is reported as an error. Lag reports SUBSCRIPTION_LAGGED and ends the stream;
-	reorganization or indexer shutdown also ends it. Reconnect to receive a fresh snapshot.
+	Lag reports SUBSCRIPTION_LAGGED and ends the stream; reorganization or indexer shutdown also ends it.
+	Reconnect to receive the stored value again.
 	"""
 	safeHoprApproval(
 		"""

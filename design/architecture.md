@@ -200,10 +200,9 @@ RPC Endpoint
 
 - **HoprAnnouncements**: Node multiaddress announcements for network discovery
 - **HoprChannels**: Payment channel lifecycle events (open, fund, close)
-- **HoprToken**: wxHOPR token transfers and approvals. Approval updates carry the owner, spender, and full-precision absolute allowance from
-  the configured token. They use the synchronized live event path after the log transaction commits, with the existing block coordination
-  and reorganization handling. Allowances remain RPC reads rather than persisted derived state; consumers must re-read current allowance
-  before acting on potentially superseded updates.
+- **HoprToken**: wxHOPR token approvals of indexed Safes. An `Approval` whose spender is the Channels contract updates the stored Channels
+  allowance of the Safe (`hopr_safe_channels_allowance`); approvals for other spenders are dropped. A change is published on the
+  synchronized live event path after the block commits.
 - **HoprNodeSafeRegistry**: Safe contract address registration linking accounts to multisig wallets
 - **HoprNodeStakeFactory**: Safe contract deployment events with module and owner tracking
 - **HoprTicketPriceOracle**: Network-wide ticket price updates
@@ -356,7 +355,7 @@ The schema is organized into three root types following GraphQL best practices:
 - Account updates: Real-time changes to account balances and Safe linking
 - Channel updates: Real-time changes to payment channel states
 - Safe deployments: Real-time notifications when new Safe contracts are deployed
-- Safe token approvals: Current wxHOPR allowance to Channels from RPC, followed by matching committed Approval updates
+- Safe token approvals: The stored wxHOPR allowance of an indexed Safe to Channels, followed by each committed change
 - Network topology: Opened channel graph updates for routing decisions, resumable from a cursor
 - Service registry updates: snapshot-first streams of entries, service types and registry-wide configuration followed by live changes
 - Transaction updates: Status changes for submitted transactions
@@ -368,15 +367,11 @@ and then stream later changes. Service-type and registry-wide configuration subs
 changes. Broadcast overflow ends the server stream; the client reconnects and receives a fresh snapshot, turning possible silent loss into a
 deterministic resynchronization.
 
-Safe allowance subscriptions register event and reorganization receivers under the indexer coordination lock before starting the RPC
-snapshot read. They release the lock for the network request, allowing indexing to continue while updates buffer. The snapshot uses the same
-configured-token allowance read as the existing query. The indexer requests `Approval` logs only for tracked Safe owners and publishes only
-those whose spender is the configured Channels contract, after the block is committed; each stream then keeps the updates for its own Safe
-and skips a value equal to the last one it sent. Allowance strings preserve the same full precision and currency format as balance and
-allowance queries. Buffered events may overlap with or predate the snapshot because current RPC state can be ahead of finalized indexing;
-consumers must re-read current allowance before acting. Initial RPC failures are returned to the client. Lag returns an explicit error and
-terminates the stream, while reorganization and indexer shutdown also terminate it, including reorganization during the initial read.
-Reconnecting starts with a fresh snapshot.
+Safe allowance subscriptions read the stored allowance of the Safe and register event and reorganization receivers under the indexer
+coordination lock, so no committed change falls between the read and the first update. They then stream each stored change of that Safe and
+skip a value equal to the last one sent. A Safe that is not indexed, or whose allowance has not been read yet, starts without a first value.
+The `safeHoprAllowance` query reads the same stored value and returns not found for such a Safe. Lag returns an explicit error and
+terminates the stream, while reorganization and indexer shutdown also terminate it. Reconnecting starts again with the stored value.
 
 The opened channel graph subscription is resumable. Every entry it sends after the snapshot, and the last snapshot entry, carries a cursor:
 the chain position of the channel state it describes. A client that reconnects passes its last cursor and receives, instead of the snapshot
@@ -866,10 +861,10 @@ Historical catch-up uses a phased strategy instead of a single monolithic filter
 - Historical phase finalization updates log checksums and advances the persisted indexer position, then the indexer switches to continuous
   streaming mode.
 - Continuous mode combines the static HOPR contract filters with the current Safe-address filters.
-- At the switch, owners and threshold of all known Safes are read from the chain (pinned at the last processed block) while the stream
-  already runs.
-- When a new Safe is discovered in continuous mode, its owners and threshold are read pinned at the discovery block, then the active Safe
-  filter set is refreshed from the next block onward.
+- At the switch, owners, threshold and Channels allowance of all known Safes are read from the chain (pinned at the last processed block)
+  while the stream already runs.
+- When a new Safe is discovered in continuous mode, its owners, threshold and Channels allowance are read pinned at the discovery block, then
+  the active Safe filter set is refreshed from the next block onward.
 
 Historical sync therefore only discovers Safes and never scans Safe logs.
 
@@ -1009,7 +1004,8 @@ The unique constraint on `(deployed_block, deployed_tx_index, deployed_log_index
 **Safe Contract Event Indexing**:
 
 Safe owners and threshold are not rebuilt from Safe logs. Historical sync only discovers Safes (stake factory, node-safe registry, v3 CSV
-preseed) and requests no Safe event topics.
+preseed) and requests no Safe event topics. The same snapshot also reads the wxHOPR allowance of the Safe to the Channels contract, so every
+indexed Safe, including those indexed before the allowance was stored, gets its allowance at the next switch to continuous mode.
 
 - At every switch to continuous mode (including each restart) the indexer lists the Safes without a snapshot at the last processed block and
   hands them to a background refresh task. The task only performs RPC reads (batched through Multicall3 where deployed, otherwise bounded
@@ -1029,6 +1025,9 @@ preseed) and requests no Safe event topics.
 - When a Safe becomes known while live, owners and threshold are read pinned at the discovery block and the Safe filter set is refreshed.
 - `hopr_safe_contract_state.owners_synced_block` is the block the snapshot is pinned at. Live owner and threshold events at or below it are
   ignored; events above it are applied.
+- `hopr_safe_channels_allowance` holds one row per indexed Safe. A snapshot is placed after every log of its block, and an `Approval` log
+  of the Safe for the Channels contract at its own position; a write at or before the stored position is ignored. A changed value is
+  published as an allowance update after the commit. Approvals of other spenders and of Safes that are not indexed are not stored.
 
 Current state tables:
 
@@ -1036,7 +1035,8 @@ Current state tables:
   `is_current_owner = false` so a replayed `AddedOwner` cannot revive them. `safe_owner_current` exposes the current owner set.
 - `hopr_safe_threshold_state` holds one row per Safe with the same guard, and `safe_threshold_current` exposes it.
 
-Reorgs do not revert owner and threshold rows written from orphaned blocks. The next snapshot refresh (next start) corrects them.
+Reorgs do not revert owner, threshold and Channels allowance rows written from orphaned blocks. The next snapshot refresh (next start)
+corrects them.
 
 ### Subscription Event Bus
 
