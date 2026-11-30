@@ -145,7 +145,7 @@ mod tests {
     };
     use hopr_types::{
         crypto::types::Hash,
-        primitive::prelude::{Address, SerializableLog},
+        primitive::prelude::{Address, HoprBalance, SerializableLog},
     };
     use mockall::predicate::*;
     use sea_orm::{ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter};
@@ -164,6 +164,7 @@ mod tests {
             snapshot: SafeOwnersSnapshot {
                 owners: vec![random_address()],
                 threshold: 1,
+                channels_allowance: HoprBalance::zero(),
             },
         }
     }

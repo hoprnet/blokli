@@ -2330,6 +2330,7 @@ mod tests {
         SafeOwnersSnapshot {
             owners: vec![owner],
             threshold,
+            channels_allowance: HoprBalance::zero(),
         }
     }
 

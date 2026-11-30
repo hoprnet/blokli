@@ -218,7 +218,7 @@ mod tests {
     };
     use blokli_db_entity::hopr_safe_contract::{Column as SafeContractColumn, Entity as SafeContractEntity};
     use hopr_bindings::exports::alloy::primitives::{Address as AlloyAddress, B256, U256 as AlloyU256};
-    use hopr_types::crypto::types::Hash;
+    use hopr_types::{crypto::types::Hash, primitive::prelude::HoprBalance};
     use primitive_types::U256 as PrimitiveU256;
     use sea_orm::{ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter};
 
@@ -451,6 +451,7 @@ mod tests {
                 Ok(SafeOwnersSnapshot {
                     owners: vec![owner],
                     threshold: 1,
+                    channels_allowance: HoprBalance::zero(),
                 })
             }
         });
@@ -500,6 +501,7 @@ mod tests {
             snapshot: SafeOwnersSnapshot {
                 owners: vec![removed_owner, kept_owner],
                 threshold: 1,
+                channels_allowance: HoprBalance::zero(),
             },
         };
         store_safe_owner_snapshot(&db, &state, stale_read).await;
@@ -517,6 +519,7 @@ mod tests {
             snapshot: SafeOwnersSnapshot {
                 owners: vec![kept_owner],
                 threshold: 1,
+                channels_allowance: HoprBalance::zero(),
             },
         };
         store_safe_owner_snapshot(&db, &state, fresh_read).await;
@@ -533,6 +536,7 @@ mod tests {
             snapshot: SafeOwnersSnapshot {
                 owners: vec![address_with_byte(95)],
                 threshold: 1,
+                channels_allowance: HoprBalance::zero(),
             },
         }
     }
@@ -658,6 +662,7 @@ mod tests {
             snapshot: SafeOwnersSnapshot {
                 owners: vec![address_with_byte(79)],
                 threshold: 1,
+                channels_allowance: HoprBalance::zero(),
             },
         };
         store_safe_owner_snapshot(&db, &state, covering_read).await;

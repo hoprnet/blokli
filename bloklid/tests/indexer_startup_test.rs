@@ -134,6 +134,7 @@ impl HoprIndexerRpcOperations for MockRpcOperations {
         Ok(blokli_chain_rpc::SafeOwnersSnapshot {
             owners: vec![],
             threshold: 1,
+            channels_allowance: HoprBalance::zero(),
         })
     }
 
