@@ -44,6 +44,12 @@ where
 
                 );
 
+                // Only the allowance a Safe grants to the Channels contract is served
+                // (`safeHoprApproval`), so approvals for any other spender stay off the event bus.
+                if spender != self.addresses.channels {
+                    return Ok(Vec::new());
+                }
+
                 return Ok(vec![IndexerEvent::HoprApprovalUpdated {
                     owner,
                     spender,
@@ -216,6 +222,24 @@ mod tests {
             *receiver.try_recv()?,
             IndexerEvent::HoprApprovalUpdated { .. }
         ));
+        assert!(receiver.try_recv().is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn approval_for_another_spender_is_not_published() -> anyhow::Result<()> {
+        let db = BlokliDb::new_in_memory().await?;
+        let rpc = ClonableMockOperations {
+            inner: Arc::new(MockIndexerRpcOperations::new()),
+        };
+        let (handlers, _, mut receiver) = init_handlers_with_events(rpc, db);
+        let other_spender = Approval {
+            spender: AlloyAddress::from([0x42; 20]),
+            ..approval(U256::MAX)
+        };
+        handlers
+            .collect_log_event(event_to_log(other_spender, *TOKEN_ADDR), true)
+            .await?;
         assert!(receiver.try_recv().is_err());
         Ok(())
     }
