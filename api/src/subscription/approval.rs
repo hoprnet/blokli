@@ -1,3 +1,5 @@
+//! `safeHoprApproval`: the stored Channels allowance of one indexed Safe, then each committed change.
+
 use std::{result::Result as StdResult, sync::Arc};
 
 use async_broadcast::{Receiver, RecvError};
@@ -5,7 +7,7 @@ use async_graphql::Result;
 use async_stream::try_stream;
 use blokli_api_types::{SafeHoprApproval, TokenValueString};
 use blokli_chain_indexer::state::IndexerEvent;
-use futures::{Future, Stream};
+use futures::Stream;
 use hopr_types::primitive::prelude::{Address, HoprBalance, ToHex};
 use tracing::{info, warn};
 
@@ -36,26 +38,23 @@ fn shutdown(result: StdResult<(), RecvError>) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn safe_hopr_approval_stream<F>(
-    owner: Address,
+/// Streams the stored allowance of `safe` to `spender` (the Channels contract), then each stored change.
+///
+/// `stored` is the allowance read from the index under the coordination lock that also registered
+/// `event_receiver`, so no committed change is lost between the read and the first update. A Safe that is not
+/// indexed, or not read yet, starts without a first item and is streamed once its allowance is stored.
+pub(super) fn safe_hopr_approval_stream(
+    safe: Address,
     spender: Address,
-    initial: F,
+    stored: Option<HoprBalance>,
     mut event_receiver: Receiver<Arc<IndexerEvent>>,
     mut shutdown_receiver: Receiver<()>,
-) -> impl Stream<Item = Result<SafeHoprApproval>>
-where
-    F: Future<Output = Result<HoprBalance>> + Send + 'static,
-{
+) -> impl Stream<Item = Result<SafeHoprApproval>> {
     try_stream! {
-        // A reorg must also cancel a pending snapshot, so it cannot later emit stale state.
-        let allowance = tokio::select! {
-            biased;
-            result = shutdown_receiver.recv() => shutdown(result).map(|()| None),
-            result = initial => result.map(Some),
-        }?;
-        let Some(allowance) = allowance else { return; };
-        let mut last_allowance = allowance;
-        yield approval(owner, spender, allowance);
+        let mut last_allowance = stored;
+        if let Some(allowance) = stored {
+            yield approval(safe, spender, allowance);
+        }
 
         loop {
             let event = tokio::select! {
@@ -77,15 +76,12 @@ where
                 }
             }?;
             let Some(event) = event else { return; };
-            // Token provenance is enforced by the indexer's configured-token handler.
-            if let IndexerEvent::HoprApprovalUpdated {
-                owner: event_owner, spender: event_spender, allowance,
-            } = *event
-                && event_owner == owner && event_spender == spender
-                && allowance != last_allowance
+            if let IndexerEvent::SafeHoprAllowanceUpdated { safe: event_safe, allowance } = *event
+                && event_safe == safe
+                && last_allowance != Some(allowance)
             {
-                last_allowance = allowance;
-                yield approval(owner, spender, allowance);
+                last_allowance = Some(allowance);
+                yield approval(safe, spender, allowance);
             }
         }
     }

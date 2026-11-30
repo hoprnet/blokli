@@ -23,7 +23,8 @@ use blokli_chain_types::AlloyAddressExt;
 use blokli_db::api::errors::DbError;
 use blokli_db::{
     BlokliDbGeneralModelOperations, TargetDb, api::logs::BlokliDbLogOperations, info::BlokliDbInfoOperations,
-    safe_contracts::BlokliDbSafeContractOperations, safe_history::BlokliDbSafeHistoryOperations,
+    safe_allowance::BlokliDbSafeAllowanceOperations, safe_contracts::BlokliDbSafeContractOperations,
+    safe_history::BlokliDbSafeHistoryOperations,
 };
 use blokli_db_entity::{channel_state, prelude::ChannelState};
 use futures::{
@@ -507,6 +508,7 @@ where
         + BlokliDbInfoOperations
         + BlokliDbLogOperations
         + BlokliDbSafeContractOperations
+        + BlokliDbSafeAllowanceOperations
         + BlokliDbSafeHistoryOperations
         + Clone
         + Send
@@ -531,6 +533,7 @@ where
         + BlokliDbInfoOperations
         + BlokliDbLogOperations
         + BlokliDbSafeContractOperations
+        + BlokliDbSafeAllowanceOperations
         + BlokliDbSafeHistoryOperations
         + Clone
         + Send
@@ -562,6 +565,7 @@ where
             + BlokliDbInfoOperations
             + BlokliDbLogOperations
             + BlokliDbSafeContractOperations
+            + BlokliDbSafeAllowanceOperations
             + BlokliDbSafeHistoryOperations
             + Clone
             + Send
@@ -1997,6 +2001,7 @@ mod tests {
     use super::*;
     use crate::{
         safe_owner_refresh::SAFE_SNAPSHOT_BATCH_SIZE,
+        state::IndexerEvent,
         traits::{ChainLogHandler, MockChainLogHandler, PrefetchedTransactions},
         verification::compare_logs,
     };
@@ -2416,6 +2421,62 @@ mod tests {
         }
         // Resumable: nothing is pending at that block any more, so a restart reads nothing.
         assert!(db.get_safes_pending_owner_snapshot(None, 200).await?.is_empty());
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn safe_owner_refresh_backfills_and_publishes_the_channels_allowance() -> anyhow::Result<()> {
+        let db = BlokliDb::new_in_memory().await?;
+        let safe = Address::from([0x33; 20]);
+        db.create_safe_contract(None, safe, Address::default(), safe, 1, 0, 0)
+            .await?;
+        // A log of a later block than the snapshot is already stored and must not be overwritten.
+        let other = Address::from([0x34; 20]);
+        db.create_safe_contract(None, other, Address::default(), other, 1, 0, 0)
+            .await?;
+        db.set_safe_channels_allowance(None, other, HoprBalance::new_base(5), (201, 0, 0))
+            .await?;
+
+        let mut rpc = MockHoprIndexerOps::new();
+        rpc.expect_get_safe_owners_and_thresholds().returning(|safes, _| {
+            Ok(safes
+                .iter()
+                .map(|_| {
+                    Ok(SafeOwnersSnapshot {
+                        channels_allowance: HoprBalance::new_base(1000),
+                        ..snapshot_of(Address::from([0x42; 20]), 1)
+                    })
+                })
+                .collect())
+        });
+        let mut refresh = start_refresh(rpc, 200, fast_timings());
+        let mut events = refresh.state.subscribe_to_events();
+
+        for safe in db.get_safes_pending_owner_snapshot(None, 200).await? {
+            refresh.state.mark_safe_owner_snapshot_pending(safe);
+        }
+        refresh.store(&db, 2).await;
+
+        assert_eq!(
+            db.get_safe_channels_allowance(None, safe).await?,
+            Some(HoprBalance::new_base(1000))
+        );
+        assert_eq!(
+            db.get_safe_channels_allowance(None, other).await?,
+            Some(HoprBalance::new_base(5))
+        );
+        match events.try_recv()?.as_ref() {
+            IndexerEvent::SafeHoprAllowanceUpdated {
+                safe: updated,
+                allowance,
+            } => {
+                assert_eq!(*updated, safe);
+                assert_eq!(*allowance, HoprBalance::new_base(1000));
+            }
+            event => panic!("Expected an allowance update, got {event:?}"),
+        }
+        assert!(events.try_recv().is_err(), "only the changed allowance is published");
 
         Ok(())
     }

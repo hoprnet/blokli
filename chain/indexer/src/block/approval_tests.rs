@@ -2,12 +2,13 @@ use std::{collections::BTreeSet, sync::Arc};
 
 use blokli_chain_rpc::BlockWithLogs;
 use blokli_chain_types::AlloyAddressExt;
-use blokli_db::{db::BlokliDb, info::BlokliDbInfoOperations};
+use blokli_db::{db::BlokliDb, info::BlokliDbInfoOperations, safe_contracts::BlokliDbSafeContractOperations};
 use futures::poll;
 use hopr_bindings::{
     exports::alloy::primitives::{Address as AlloyAddress, U256},
     hopr_token::HoprToken::Approval,
 };
+use hopr_types::primitive::prelude::Address;
 
 use super::Indexer;
 use crate::{
@@ -33,8 +34,18 @@ fn approval(value: U256) -> Approval {
 }
 
 #[tokio::test]
-async fn approval_publication_uses_coordinated_committed_block_path() -> anyhow::Result<()> {
+async fn allowance_update_uses_coordinated_committed_block_path() -> anyhow::Result<()> {
     let db = BlokliDb::new_in_memory().await?;
+    db.create_safe_contract(
+        None,
+        *SAFE_INSTANCE_ADDR,
+        Address::from([0x11; 20]),
+        Address::from([0x22; 20]),
+        1,
+        0,
+        0,
+    )
+    .await?;
     let rpc = ClonableMockOperations {
         inner: Arc::new(MockIndexerRpcOperations::new()),
     };
@@ -66,7 +77,7 @@ async fn approval_publication_uses_coordinated_committed_block_path() -> anyhow:
     assert_eq!(db.get_indexer_state_info(None).await?.latest_block_number, 10);
     assert!(matches!(
         *receiver.try_recv()?,
-        IndexerEvent::HoprApprovalUpdated { .. }
+        IndexerEvent::SafeHoprAllowanceUpdated { .. }
     ));
     assert!(receiver.try_recv().is_err());
     Ok(())
@@ -75,6 +86,16 @@ async fn approval_publication_uses_coordinated_committed_block_path() -> anyhow:
 #[tokio::test]
 async fn approval_reorg_signals_shutdown_and_skips_removed_logs() -> anyhow::Result<()> {
     let db = BlokliDb::new_in_memory().await?;
+    db.create_safe_contract(
+        None,
+        *SAFE_INSTANCE_ADDR,
+        Address::from([0x11; 20]),
+        Address::from([0x22; 20]),
+        1,
+        0,
+        0,
+    )
+    .await?;
     let rpc = ClonableMockOperations {
         inner: Arc::new(MockIndexerRpcOperations::new()),
     };
@@ -130,7 +151,7 @@ async fn approval_reorg_signals_shutdown_and_skips_removed_logs() -> anyhow::Res
         "replacement must not signal another reorg"
     );
     match receiver.try_recv()?.as_ref() {
-        IndexerEvent::HoprApprovalUpdated { allowance, .. } => assert_eq!(allowance.amount().to_string(), "0"),
+        IndexerEvent::SafeHoprAllowanceUpdated { allowance, .. } => assert_eq!(allowance.amount().to_string(), "0"),
         event => panic!("Expected replacement Approval update, got {event:?}"),
     }
     assert!(receiver.try_recv().is_err(), "removed Approval must not be published");

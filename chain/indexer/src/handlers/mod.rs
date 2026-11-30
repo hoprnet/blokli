@@ -237,7 +237,8 @@ where
             }
         } else if log.address.eq(&self.addresses.token) {
             let event = HoprTokenEvents::decode_log(&primitive_log)?;
-            self.on_token_event(tx, event.data, is_synced).await
+            let position = (log.block_number, log.tx_index, u256_to_u64(log.log_index, "log_index")?);
+            self.on_token_event(tx, event.data, position, is_synced).await
         } else if log.address.eq(&self.addresses.node_safe_registry) {
             let event = HoprNodeSafeRegistryEvents::decode_log(&primitive_log)?;
             self.on_node_safe_registry_event(tx, &log, event.data, is_synced).await

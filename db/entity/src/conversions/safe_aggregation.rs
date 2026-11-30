@@ -2,10 +2,16 @@
 
 use std::collections::HashMap;
 
-use hopr_types::primitive::primitives::Address;
-use sea_orm::{ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, QueryOrder};
+use hopr_types::primitive::{
+    prelude::{HoprBalance, IntoEndian},
+    primitives::Address,
+};
+use sea_orm::{ColumnTrait, ConnectionTrait, DbErr, EntityTrait, QueryFilter, QueryOrder};
 
-use crate::views::{safe_contract_current, safe_owner_current, safe_threshold_current};
+use crate::{
+    codegen::{hopr_safe_channels_allowance, hopr_safe_contract},
+    views::{safe_contract_current, safe_owner_current, safe_threshold_current},
+};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CurrentSafe {
@@ -161,6 +167,29 @@ where
         .into_iter()
         .filter_map(|row| Address::try_from(row.owner_address.as_slice()).ok())
         .collect())
+}
+
+/// Fetches the stored wxHOPR allowance of an indexed Safe to the Channels contract.
+///
+/// Returns `None` when the Safe is not indexed or its allowance has not been read yet.
+pub async fn fetch_safe_channels_allowance<C>(conn: &C, safe_address: &[u8]) -> Result<Option<HoprBalance>, DbErr>
+where
+    C: ConnectionTrait,
+{
+    let Some(row) = hopr_safe_channels_allowance::Entity::find()
+        .inner_join(hopr_safe_contract::Entity)
+        .filter(hopr_safe_contract::Column::Address.eq(safe_address.to_vec()))
+        .one(conn)
+        .await?
+    else {
+        return Ok(None);
+    };
+    let bytes: [u8; 32] = row
+        .allowance
+        .as_slice()
+        .try_into()
+        .map_err(|_| DbErr::Custom(format!("invalid allowance length: {}", row.allowance.len())))?;
+    Ok(Some(HoprBalance::from_be_bytes(bytes)))
 }
 
 pub async fn fetch_safe_owners_by_safe<C>(conn: &C) -> Result<HashMap<Vec<u8>, Vec<Address>>, sea_orm::DbErr>

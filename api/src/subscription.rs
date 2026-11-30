@@ -18,7 +18,6 @@ use blokli_chain_indexer::{
     IndexerState,
     state::{IndexerEvent, RedeemTicketDetailsInfo},
 };
-use blokli_chain_rpc::{HoprIndexerRpcOperations, ReqwestClient, rpc::RpcOperations};
 use blokli_chain_types::ContractAddresses;
 use blokli_db_entity::{
     chain_info,
@@ -26,7 +25,9 @@ use blokli_db_entity::{
     channel, channel_state,
     conversions::{
         account_aggregation::{fetch_accounts_by_keyids, fetch_accounts_with_filters},
-        safe_aggregation::{CurrentSafe, fetch_safe_by_address, fetch_safe_threshold_by_address},
+        safe_aggregation::{
+            CurrentSafe, fetch_safe_by_address, fetch_safe_channels_allowance, fetch_safe_threshold_by_address,
+        },
         service_aggregation::{fetch_service_entries_page_at, fetch_service_types, fetch_service_types_by_id},
     },
     curvy_committed_note, curvy_committed_nullifier, curvy_pending_note, hopr_node_safe_registration,
@@ -943,14 +944,13 @@ pub struct SubscriptionRoot;
 impl SubscriptionRoot {
     /// Subscribe to a Safe's wxHOPR allowance to the configured Channels contract.
     ///
-    /// Registers event receivers before reading the current allowance through RPC, then emits
-    /// that snapshot followed by matching committed Approval updates from the configured token.
-    /// Buffered updates may overlap with or predate the snapshot because RPC state can be ahead
-    /// of finalized indexing. Every value is an absolute allowance; re-read safeHoprAllowance
-    /// before submitting a transaction rather than treating an event as authoritative current state.
+    /// Emits the allowance stored for the indexed Safe, followed by each committed change. The stored value is
+    /// read from the chain together with the Safe's owners and kept current by the Safe's Approval logs for the
+    /// Channels contract; repeated values are skipped. A Safe that is not indexed, or not read yet, emits
+    /// nothing until its allowance is stored.
     ///
-    /// RPC failure is reported as an error. Lag reports SUBSCRIPTION_LAGGED and ends the stream;
-    /// reorganization or indexer shutdown also ends it. Reconnect to receive a fresh snapshot.
+    /// Lag reports SUBSCRIPTION_LAGGED and ends the stream; reorganization or indexer shutdown also ends it.
+    /// Reconnect to receive the stored value again.
     #[graphql(name = "safeHoprApproval")]
     async fn safe_hopr_approval(
         &self,
@@ -959,33 +959,31 @@ impl SubscriptionRoot {
     ) -> Result<impl Stream<Item = Result<SafeHoprApproval>>> {
         validate_eth_address(&address)
             .map_err(|error| errors::graphql_error(errors::invalid_address_query_failed(error.message)))?;
-        let owner = Address::from_hex(&address).map_err(|error| {
+        let safe = Address::from_hex(&address).map_err(|error| {
             errors::graphql_error(errors::invalid_address_query_failed(errors::messages::invalid_address(
                 &address, error,
             )))
         })?;
         let spender = ctx.data::<ContractAddresses>()?.channels;
-        let rpc = ctx.data::<Arc<RpcOperations<ReqwestClient>>>()?.clone();
+        let db = ctx.data::<DatabaseConnection>()?;
         let indexer_state = ctx.data::<IndexerState>()?;
-        let (event_receiver, shutdown_receiver) = {
+
+        // Read the stored value and register the receivers under the coordination lock, so that no committed
+        // change falls between the read and the first update. The read is a single row.
+        let (stored, event_receiver, shutdown_receiver) = {
             let _lock = indexer_state.acquire_watermark_lock().await;
-            (
-                indexer_state.subscribe_to_events(),
-                indexer_state.subscribe_to_shutdown(),
-            )
+            let event_receiver = indexer_state.subscribe_to_events();
+            let shutdown_receiver = indexer_state.subscribe_to_shutdown();
+            let stored = fetch_safe_channels_allowance(db, safe.as_ref())
+                .await
+                .map_err(|error| errors::graphql_error(errors::query_failed("query Safe allowance", error)))?;
+            (stored, event_receiver, shutdown_receiver)
         };
 
-        // Use the same configured-token read as safeHoprAllowance, without holding the
-        // coordination lock across a network request. The receiver buffers concurrent updates.
-        let initial = async move {
-            rpc.get_hopr_allowance(owner, spender)
-                .await
-                .map_err(|error| errors::graphql_error(errors::rpc_query_failed("query HOPR allowance", error)))
-        };
         Ok(safe_hopr_approval_stream(
-            owner,
+            safe,
             spender,
-            initial,
+            stored,
             event_receiver,
             shutdown_receiver,
         ))

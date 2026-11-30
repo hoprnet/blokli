@@ -103,16 +103,13 @@ pub enum IndexerEvent {
     /// A new safe was deployed
     SafeDeployed(Address),
 
-    /// An Approval was observed on the configured wxHOPR token.
+    /// The stored wxHOPR allowance of an indexed Safe to the Channels contract changed.
     ///
-    /// The allowance is the absolute uint256 value, including reductions and zero.
-    /// Consumers must filter the owner and spender and re-read the current allowance
-    /// before acting, since a buffered event may already have been superseded.
-    HoprApprovalUpdated {
-        /// Token holder that granted the allowance.
-        owner: Address,
-        /// Address authorized to spend the owner's tokens.
-        spender: Address,
+    /// Published after the change is committed, from a live `Approval` log or from a Safe snapshot read
+    /// from the chain. The allowance is the absolute uint256 value, including reductions and zero.
+    SafeHoprAllowanceUpdated {
+        /// Indexed Safe that granted the allowance.
+        safe: Address,
         /// Absolute allowance in wxHOPR base units.
         allowance: HoprBalance,
     },
