@@ -36,8 +36,9 @@ use blokli_db_entity::{
         redemptions_aggregation::fetch_aggregated_redeemed_stats,
         safe_aggregation::{
             CurrentSafe, fetch_all_current_safes, fetch_safe_addresses as fetch_safe_addresses_db,
-            fetch_safe_by_address as fetch_safe_by_address_db, fetch_safe_owners, fetch_safe_owners_for_safes,
-            fetch_safes_by_chain_key as fetch_safes_by_chain_key_db, fetch_safes_by_owner as fetch_safes_by_owner_db,
+            fetch_safe_by_address as fetch_safe_by_address_db, fetch_safe_channels_allowance, fetch_safe_owners,
+            fetch_safe_owners_for_safes, fetch_safes_by_chain_key as fetch_safes_by_chain_key_db,
+            fetch_safes_by_owner as fetch_safes_by_owner_db,
         },
         service_aggregation::{fetch_service_entries_page_at, fetch_service_types, fetch_service_types_by_id},
     },
@@ -2189,8 +2190,9 @@ impl QueryRoot {
     /// Returns the wxHOPR token allowance that the specified Safe contract has granted
     /// to the HOPR channels contract.
     ///
-    /// This query makes a direct RPC call to the blockchain to get the current allowance.
-    /// No database storage is used - allowance is fetched directly from the chain.
+    /// The allowance is served from the indexed state of indexed Safes: it is read from the chain together with
+    /// the Safe's owners and kept current by the Safe's Approval logs for the Channels contract. A Safe that is not
+    /// indexed, or whose allowance has not been read yet, returns a not-found error.
     #[graphql(name = "safeHoprAllowance", complexity = 50)]
     async fn safe_hopr_allowance(
         &self,
@@ -2208,21 +2210,26 @@ impl QueryRoot {
         let safe_address =
             Address::from_hex(&address).map_err(|e| async_graphql::Error::new(format!("Invalid address: {}", e)))?;
 
-        // Get contract addresses from context to access channels contract
-        let contract_addresses = ctx.data::<ContractAddresses>()?;
-        let channels_address = contract_addresses.channels;
+        let db = match ctx.data::<DatabaseConnection>() {
+            Ok(db) => db,
+            Err(e) => {
+                return Ok(SafeHoprAllowanceResult::QueryFailed(errors::db_connection_error(
+                    format!("{:?}", e),
+                )));
+            }
+        };
 
-        // Get RPC operations from context - using ReqwestClient as the concrete type
-        let rpc = ctx.data::<Arc<RpcOperations<blokli_chain_rpc::ReqwestClient>>>()?;
-
-        // Make RPC call to get allowance from blockchain
-        match rpc.get_hopr_allowance(safe_address, channels_address).await {
-            Ok(allowance) => Ok(SafeHoprAllowanceResult::Allowance(SafeHoprAllowance {
+        match fetch_safe_channels_allowance(db, safe_address.as_ref()).await {
+            Ok(Some(allowance)) => Ok(SafeHoprAllowanceResult::Allowance(SafeHoprAllowance {
                 address,
                 allowance: TokenValueString(allowance.to_string()),
             })),
-            Err(e) => Ok(SafeHoprAllowanceResult::QueryFailed(errors::rpc_query_failed(
-                "query HOPR allowance",
+            Ok(None) => Ok(SafeHoprAllowanceResult::QueryFailed(errors::not_found(
+                "Safe allowance",
+                &address,
+            ))),
+            Err(e) => Ok(SafeHoprAllowanceResult::QueryFailed(errors::query_failed(
+                "query Safe allowance",
                 e,
             ))),
         }
