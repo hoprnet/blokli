@@ -9,7 +9,7 @@
 
   inputs = {
     flake-parts.url = "github:hercules-ci/flake-parts";
-    nixpkgs.url = "github:NixOS/nixpkgs/release-26.11";
+    nixpkgs.url = "github:NixOS/nixpkgs/release-26.05";
 
     # HOPR Nix library: Rust builders, dev shells, Docker images, and treefmt
     nix-lib.url = "github:hoprnet/nix-lib/v2.0.0";
