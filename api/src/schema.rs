@@ -1,19 +1,28 @@
 //! GraphQL schema builder for blokli API
 
-use std::{collections::HashMap, future::Future, pin::Pin, sync::Arc};
+use std::{collections::HashMap, future::Future, pin::Pin, sync::Arc, time::Duration};
 
 use async_graphql::{ObjectType, Schema, SubscriptionType};
+pub use blokli_chain_api::fee_recommendation::GasFeePolicy;
 use blokli_chain_api::{
     DefaultHttpRequestor, rpc_adapter::RpcAdapter, transaction_executor::RawTransactionExecutor,
     transaction_store::TransactionStore,
 };
 use blokli_chain_indexer::IndexerState;
-use blokli_chain_rpc::{HoprRpcOperations, rpc::RpcOperations, transport::HttpRequestor};
+use blokli_chain_rpc::{HoprRpcOperations, rpc::RpcOperations, tip::ChainTipTracker, transport::HttpRequestor};
 use blokli_chain_types::ContractAddresses;
 use futures::Stream;
 use sea_orm::DatabaseConnection;
 
-use crate::{mutation::MutationRoot, query::QueryRoot, readiness::ReadinessChecker, subscription::SubscriptionRoot};
+use crate::{
+    cache::{ChannelStatsCache, FeeEstimateCache},
+    loader::{accounts_by_chain_key_loader, channels_by_safe_loader},
+    mutation::MutationRoot,
+    query::QueryRoot,
+    readiness::ReadinessChecker,
+    snapshot::SubscriptionSnapshots,
+    subscription::SubscriptionRoot,
+};
 
 /// Wrapper type for expected block time to avoid type confusion in context
 #[derive(Debug, Clone, Copy)]
@@ -27,15 +36,6 @@ pub struct Finality(pub u16);
 #[derive(Debug, Clone, Copy)]
 pub struct GasMultiplier(pub f64);
 
-/// Lower bounds, in wei, for the EIP-1559 fee estimates exposed by chainInfo
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct GasFeeFloors {
-    /// Minimum `maxPriorityFeePerGas`
-    pub min_priority_fee_per_gas: u128,
-    /// Minimum `maxFeePerGas`
-    pub min_max_fee_per_gas: u128,
-}
-
 /// Wrapper type for chain ID to avoid type confusion in context
 #[derive(Debug, Clone, Copy)]
 pub struct ChainId(pub u64);
@@ -44,6 +44,10 @@ pub struct ChainId(pub u64);
 #[derive(Debug, Clone)]
 pub struct NetworkName(pub String);
 
+/// Version of the running service (bloklid), reported by the `version` query.
+#[derive(Debug, Clone)]
+pub struct AppVersion(pub String);
+
 /// Raw logs database used by resumable event subscriptions.
 #[derive(Debug, Clone)]
 pub struct LogsDatabase(pub DatabaseConnection);
@@ -51,6 +55,10 @@ pub struct LogsDatabase(pub DatabaseConnection);
 /// Type-erased read-only RPC operations used by GraphQL query resolvers.
 #[derive(Clone)]
 pub struct RpcOperationsContext(pub Arc<dyn HoprRpcOperations + Send + Sync>);
+
+/// Chain tip tracker that GraphQL resolvers use to report the live state of the Fast Confirmation Rule.
+#[derive(Clone)]
+pub struct ChainTipTrackerContext(pub Arc<ChainTipTracker>);
 
 /// Build the registry of all supported versioned schemas.
 ///
@@ -63,16 +71,18 @@ pub fn build_version_registry<R: HttpRequestor + 'static + Clone>(
     logs_db: DatabaseConnection,
     chain_id: u64,
     network: String,
+    app_version: String,
     contract_addresses: ContractAddresses,
     expected_block_time: u64,
     finality: u16,
     gas_multiplier: f64,
-    gas_fee_floors: GasFeeFloors,
+    gas_fee_policy: GasFeePolicy,
     indexer_state: IndexerState,
     transaction_executor: Arc<RawTransactionExecutor<RpcAdapter<DefaultHttpRequestor>>>,
     transaction_store: Arc<TransactionStore>,
     rpc_operations: Arc<RpcOperations<R>>,
     readiness_checker: ReadinessChecker,
+    subscription_snapshots: SubscriptionSnapshots,
     limits: Option<(usize, usize)>,
 ) -> HashMap<u32, Arc<dyn ErasedSchema>> {
     let v1: Arc<dyn ErasedSchema> = Arc::new(build_schema(
@@ -80,39 +90,20 @@ pub fn build_version_registry<R: HttpRequestor + 'static + Clone>(
         logs_db,
         chain_id,
         network,
+        app_version,
         contract_addresses,
         expected_block_time,
         finality,
         gas_multiplier,
-        gas_fee_floors,
+        gas_fee_policy,
         indexer_state,
         transaction_executor,
         transaction_store,
         rpc_operations,
         readiness_checker,
+        subscription_snapshots,
         limits,
     ));
-
-    // -- v2 (uncomment when the first breaking change ships) ------------------
-    //
-    // let v2: Arc<dyn ErasedSchema> = Arc::new(build_schema_v2(
-    //     db,
-    //     chain_id,
-    //     network,
-    //     contract_addresses,
-    //     expected_block_time,
-    //     finality,
-    //     gas_multiplier,
-    //     indexer_state,
-    //     transaction_executor,
-    //     transaction_store,
-    //     rpc_operations,
-    //     readiness_checker,
-    //     limits,
-    // ));
-    //
-    // Also bump LATEST_SCHEMA_VERSION to 2.
-    // -------------------------------------------------------------------------
 
     HashMap::from([(1, v1)])
 }
@@ -172,14 +163,18 @@ where
 ///
 /// The schema is configured with:
 /// - Database connection injected as context data
+/// - Batch loaders for account lookups by chain key and channel lookups by safe injected as context data
 /// - Chain ID injected as context data
 /// - Network name injected as context data
+/// - Service (bloklid) version injected as context data
 /// - Contract addresses injected as context data
 /// - Expected block time injected as context data
 /// - Finality (block confirmations) injected as context data
+/// - Chain tip tracker injected as context data (for the confirmation mode and the FCR status in chain info)
 /// - IndexerState injected as context data (for subscription coordination)
 /// - Transaction executor and store injected as context data (for mutations and transaction queries)
 /// - RPC operations injected as context data (for passthrough balance queries)
+/// - Subscription snapshot limiter and caches injected as context data (shared by every schema of the process)
 /// - Query depth limit to prevent excessive nesting
 /// - Query complexity limit to throttle expensive RPC fan-out
 ///
@@ -191,35 +186,44 @@ pub fn build_schema<R: HttpRequestor + 'static + Clone>(
     logs_db: DatabaseConnection,
     chain_id: u64,
     network: String,
+    app_version: String,
     contract_addresses: ContractAddresses,
     expected_block_time: u64,
     finality: u16,
     gas_multiplier: f64,
-    gas_fee_floors: GasFeeFloors,
+    gas_fee_policy: GasFeePolicy,
     indexer_state: IndexerState,
     transaction_executor: Arc<RawTransactionExecutor<RpcAdapter<DefaultHttpRequestor>>>,
     transaction_store: Arc<TransactionStore>,
     rpc_operations: Arc<RpcOperations<R>>,
     readiness_checker: ReadinessChecker,
+    subscription_snapshots: SubscriptionSnapshots,
     limits: Option<(usize, usize)>,
 ) -> Schema<QueryRoot, MutationRoot, SubscriptionRoot> {
     let query_rpc: Arc<dyn HoprRpcOperations + Send + Sync> = rpc_operations.clone();
     let mut builder = Schema::build(QueryRoot, MutationRoot, SubscriptionRoot)
+        .data(accounts_by_chain_key_loader(db.clone()))
+        .data(channels_by_safe_loader(db.clone()))
         .data(db)
         .data(LogsDatabase(logs_db))
         .data(ChainId(chain_id))
         .data(NetworkName(network))
+        .data(AppVersion(app_version))
         .data(contract_addresses)
         .data(ExpectedBlockTime(expected_block_time))
         .data(Finality(finality))
         .data(GasMultiplier(gas_multiplier))
-        .data(gas_fee_floors)
+        .data(gas_fee_policy)
+        .data(FeeEstimateCache::new(Duration::from_secs(expected_block_time)))
+        .data(ChannelStatsCache::default())
         .data(indexer_state)
         .data(transaction_executor)
         .data(transaction_store)
         .data(RpcOperationsContext(query_rpc))
+        .data(ChainTipTrackerContext(rpc_operations.tip_tracker()))
         .data(rpc_operations)
-        .data(readiness_checker);
+        .data(readiness_checker)
+        .data(subscription_snapshots);
 
     if let Some((max_depth, max_complexity)) = limits {
         builder = builder.limit_depth(max_depth).limit_complexity(max_complexity);
@@ -227,55 +231,6 @@ pub fn build_schema<R: HttpRequestor + 'static + Clone>(
 
     builder.finish()
 }
-
-// ---------------------------------------------------------------------------
-// V2 schema builder (commented out — uncomment when the first breaking change ships)
-//
-// Steps to activate:
-//   1. Add/move breaking resolvers to `query_v2::QueryRootV2`.
-//   2. Uncomment this function.
-//   3. Uncomment the v2 registration block in `build_version_registry` below.
-//   4. Bump `LATEST_SCHEMA_VERSION` to 2.
-//   5. Update `client/src/client/mod.rs` (`SCHEMA_VERSION`) and regenerate client types.
-//   6. Update `UPDATE.md` if the process differed.
-// ---------------------------------------------------------------------------
-//
-// #[allow(clippy::too_many_arguments)]
-// pub fn build_schema_v2<R: HttpRequestor + 'static + Clone>(
-//     db: DatabaseConnection,
-//     chain_id: u64,
-//     network: String,
-//     contract_addresses: ContractAddresses,
-//     expected_block_time: u64,
-//     finality: u16,
-//     gas_multiplier: f64,
-//     indexer_state: IndexerState,
-//     transaction_executor: Arc<RawTransactionExecutor<RpcAdapter<DefaultHttpRequestor>>>,
-//     transaction_store: Arc<TransactionStore>,
-//     rpc_operations: Arc<RpcOperations<R>>,
-//     readiness_checker: ReadinessChecker,
-//     limits: Option<(usize, usize)>,
-// ) -> Schema<query_v2::MergedQueryV2, MutationRoot, SubscriptionRoot> {
-//     let mut builder = Schema::build(query_v2::MergedQueryV2::default(), MutationRoot, SubscriptionRoot)
-//         .data(db)
-//         .data(ChainId(chain_id))
-//         .data(NetworkName(network))
-//         .data(contract_addresses)
-//         .data(ExpectedBlockTime(expected_block_time))
-//         .data(Finality(finality))
-//         .data(GasMultiplier(gas_multiplier))
-//         .data(indexer_state)
-//         .data(transaction_executor)
-//         .data(transaction_store)
-//         .data(rpc_operations)
-//         .data(readiness_checker);
-//
-//     if let Some((max_depth, max_complexity)) = limits {
-//         builder = builder.limit_depth(max_depth).limit_complexity(max_complexity);
-//     }
-//
-//     builder.finish()
-// }
 
 /// Export the GraphQL schema to SDL (Schema Definition Language) format
 ///
@@ -297,16 +252,18 @@ pub fn export_schema_sdl<R: HttpRequestor + 'static + Clone>(
         db,
         chain_id,
         "PLACEHOLDER".to_string(),
+        "PLACEHOLDER".to_string(),
         contract_addresses,
         5,   // Placeholder expected block time
         8,   // Placeholder finality
         1.0, // Placeholder gas multiplier
-        GasFeeFloors::default(),
+        GasFeePolicy::default(),
         indexer_state,
         transaction_executor,
         transaction_store,
         rpc_operations,
         readiness_checker,
+        SubscriptionSnapshots::default(),
         None,
     );
 

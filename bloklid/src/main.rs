@@ -16,12 +16,12 @@ use args::{Args, Command, generate_config_template, peek_verbosity_from_env_args
 use async_signal::{Signal, Signals};
 use blokli_api::server::ApiDatabases;
 use blokli_chain_api::{
-    BlokliChain, hopr_policy::HoprPolicyConfig, transaction_executor::RawTransactionExecutorConfig,
-    transaction_monitor::TransactionMonitorConfig,
+    BlokliChain, fee_recommendation::GasFeePolicy, hopr_policy::HoprPolicyConfig,
+    transaction_executor::RawTransactionExecutorConfig, transaction_monitor::TransactionMonitorConfig,
 };
 use blokli_chain_indexer::{snapshot::SnapshotManager, startup, utils::redact_url};
 use blokli_db::{
-    db::{BlokliDb, BlokliDbConfig},
+    db::{BlokliDb, BlokliDbConfig, connect_pool},
     utils::redact_database_url,
 };
 use clap::Parser;
@@ -29,8 +29,8 @@ use futures::TryStreamExt;
 use tokio::net::TcpListener;
 
 use crate::{
-    config::{Config, DatabaseConfig},
-    errors::BloklidError,
+    config::{Config, DatabaseConfig, PoolRole, pool_application_name},
+    errors::{BloklidError, ConfigError},
 };
 
 #[tokio::main]
@@ -128,6 +128,7 @@ async fn run(args: Args, initial_config: Option<Config>) -> errors::Result<()> {
                 max_connections: database.max_connections(),
                 log_slow_queries: Duration::from_secs(1),
                 network_name: config.network.to_string(),
+                application_name: Some(pool_application_name(PoolRole::Indexer)),
             };
 
             let db = if database.is_in_memory() {
@@ -176,7 +177,16 @@ async fn run(args: Args, initial_config: Option<Config>) -> errors::Result<()> {
 
     // Initialize components
     let (process_handles, api_handle) = {
-        let (database_path, logs_database_path, chain_network, contracts, indexer_config, rpc_url, api_config) = {
+        let (
+            database_path,
+            logs_database_path,
+            dedicated_api_pool,
+            chain_network,
+            contracts,
+            indexer_config,
+            rpc_url,
+            api_config,
+        ) = {
             let cfg = config
                 .read()
                 .map_err(|_| BloklidError::NonSpecific("failed to lock config".into()))?;
@@ -189,21 +199,37 @@ async fn run(args: Args, initial_config: Option<Config>) -> errors::Result<()> {
 
             let database = require_database(&cfg)?;
 
+            let rpc_ws_url = cfg
+                .parsed_rpc_ws_url()
+                .map_err(|error| BloklidError::Config(ConfigError::Parse(format!("invalid rpc_ws_url: {error}"))))?;
+
             let indexer_config = blokli_chain_indexer::IndexerConfig {
                 start_block_number: chain_network.channel_contract_deploy_block as u64,
                 fast_sync: cfg.indexer.fast_sync,
                 enable_logs_snapshot: cfg.indexer.enable_logs_snapshot,
-                enable_safe_indexing: cfg.indexer.enable_safe_indexing,
                 enable_curvy_indexing: cfg.indexer.enable_curvy_indexing,
                 logs_snapshot_url: cfg.indexer.logs_snapshot_url.clone(),
+                logs_snapshot_sha256: cfg.indexer.logs_snapshot_sha256.clone(),
                 data_directory: cfg.data_directory.clone(),
                 event_bus_capacity: cfg.indexer.subscription.event_bus_capacity,
                 shutdown_signal_capacity: cfg.indexer.subscription.shutdown_signal_capacity,
+                confirmation_mode: cfg.indexer.confirmation.mode,
+                confirmation_depth: cfg.indexer.confirmation.depth,
+                max_safe_gap: cfg.indexer.confirmation.max_safe_gap,
+                head_poll_interval: cfg.indexer.head_tracking.head_poll_interval,
+                head_subscription: cfg.indexer.head_tracking.head_subscription,
+                head_ws_url: rpc_ws_url,
+                safe_tx_prefetch: blokli_chain_indexer::SafeTxPrefetchConfig {
+                    batch_size: cfg.indexer.safe_tx_prefetch.batch_size,
+                    concurrency: cfg.indexer.safe_tx_prefetch.concurrency,
+                },
+                verify_finalized: cfg.indexer.confirmation.verify_finalized,
             };
 
             (
                 database.to_url(),
                 database.to_logs_url(),
+                database.supports_dedicated_api_pool(),
                 chain_network,
                 cfg.contracts,
                 indexer_config,
@@ -240,6 +266,7 @@ async fn run(args: Args, initial_config: Option<Config>) -> errors::Result<()> {
                 },
                 log_slow_queries: Duration::from_secs(1),
                 network_name: cfg.network.to_string(),
+                application_name: Some(pool_application_name(PoolRole::Indexer)),
             }
         };
 
@@ -280,7 +307,6 @@ async fn run(args: Args, initial_config: Option<Config>) -> errors::Result<()> {
         };
 
         // Create BlokliChain instance
-        let enable_safe_indexing = indexer_config.enable_safe_indexing;
         let transaction_executor_config = RawTransactionExecutorConfig {
             max_submitted_transactions: api_config.transactions.max_submitted_transactions,
             max_submitted_transactions_per_identity: api_config.transactions.max_submitted_transactions_per_identity,
@@ -295,9 +321,25 @@ async fn run(args: Args, initial_config: Option<Config>) -> errors::Result<()> {
             ..Default::default()
         };
         let transaction_monitor_config = TransactionMonitorConfig {
+            terminal_transaction_ttl: api_config.transactions.terminal_transaction_ttl,
+            max_terminal_transactions: api_config.transactions.max_terminal_transactions,
             max_queued_trace_jobs: api_config.transactions.max_queued_trace_jobs,
             max_concurrent_trace_jobs: api_config.transactions.max_concurrent_trace_jobs,
             enable_revert_reason_tracing: api_config.transactions.enable_revert_reason_tracing,
+            unmined_timeout: api_config.transactions.unmined_timeout,
+            request_timeout: api_config.transactions.request_timeout,
+            safe_inspection_timeout: api_config.transactions.safe_inspection_timeout,
+            revert_reason_timeout: api_config.transactions.revert_reason_timeout,
+            max_concurrent_checks: api_config.transactions.max_concurrent_checks,
+            expected_block_time: Duration::from_secs(chain_network.expected_block_time),
+            gas_multiplier: api_config.gas_multiplier,
+            gas_fee_policy: GasFeePolicy {
+                min_priority_fee_per_gas: u128::from(api_config.min_priority_fee_per_gas),
+                max_priority_fee_per_gas: u128::from(api_config.max_priority_fee_per_gas),
+                min_max_fee_per_gas: u128::from(api_config.min_max_fee_per_gas),
+                max_max_fee_per_gas: u128::from(api_config.max_max_fee_per_gas),
+                base_fee_headroom_factor: api_config.base_fee_headroom_factor,
+            },
             ..Default::default()
         };
         let blokli_chain = BlokliChain::new(
@@ -321,12 +363,13 @@ async fn run(args: Args, initial_config: Option<Config>) -> errors::Result<()> {
             );
         }
 
-        if enable_safe_indexing {
-            startup::refresh_preseeded_safe_modules(blokli_chain.db(), blokli_chain.rpc()).await?;
-        }
-
         // Get IndexerState for API subscriptions
         let indexer_state = blokli_chain.indexer_state();
+        // A stored post-finality verification halt stops the index until an operator restores
+        // or rebuilds it. While the halt is stored, startup does not refresh the Safe owners.
+        if !indexer_state.verification_failed() {
+            startup::refresh_preseeded_safe_modules(blokli_chain.db(), blokli_chain.rpc()).await?;
+        }
 
         // Start API server if enabled (before starting indexer processes)
         // This ensures the API is available immediately even if indexer initialization takes time
@@ -343,14 +386,19 @@ async fn run(args: Args, initial_config: Option<Config>) -> errors::Result<()> {
                     cfg.rpc_url.clone(),
                     cfg.contracts,
                     cfg.network.expected_block_time(),
-                    cfg.network.confirmations(),
+                    cfg.indexer
+                        .confirmation
+                        .depth
+                        .unwrap_or_else(|| cfg.network.confirmations()),
                 )
             };
 
             let blokli_api_config = blokli_api::config::ApiConfig {
+                app_version: constants::APP_VERSION_COERCED.to_string(),
                 bind_address: api_config.bind_address,
                 playground_enabled: api_config.playground_enabled,
                 database_url: database_path.clone(),
+                max_connections: api_config.database_max_connections,
                 tls: None,
                 cors_allowed_origins: vec!["*".to_string()], // Permissive for now
                 chain_id,
@@ -359,11 +407,13 @@ async fn run(args: Args, initial_config: Option<Config>) -> errors::Result<()> {
                 expected_block_time,
                 gas_multiplier: api_config.gas_multiplier,
                 min_priority_fee_per_gas: api_config.min_priority_fee_per_gas,
+                max_priority_fee_per_gas: api_config.max_priority_fee_per_gas,
                 min_max_fee_per_gas: api_config.min_max_fee_per_gas,
+                max_max_fee_per_gas: api_config.max_max_fee_per_gas,
+                base_fee_headroom_factor: api_config.base_fee_headroom_factor,
                 sse_keepalive: blokli_api::config::SseKeepAliveConfig {
                     enabled: api_config.sse_keepalive.enabled,
                     interval: api_config.sse_keepalive.interval,
-                    text: api_config.sse_keepalive.text.clone(),
                 },
                 health: blokli_api::config::HealthConfig {
                     max_indexer_lag: api_config.health.max_indexer_lag,
@@ -372,14 +422,29 @@ async fn run(args: Args, initial_config: Option<Config>) -> errors::Result<()> {
                 },
                 max_query_depth: api_config.max_query_depth,
                 max_query_complexity: api_config.max_query_complexity,
+                max_concurrent_snapshots: api_config.max_concurrent_snapshots,
+                snapshot_queue_timeout: api_config.snapshot_queue_timeout,
             };
 
             // Get RPC operations from blokli_chain for balance queries
             let rpc_operations = Arc::new(blokli_chain.rpc().clone());
 
+            // The API reads through a pool of its own where the database allows it, so that a burst
+            // of API requests cannot take the connections the indexer needs to keep up with the chain.
+            let api_databases = if dedicated_api_pool {
+                let api_db_config = BlokliDbConfig {
+                    max_connections: api_config.database_max_connections,
+                    application_name: Some(pool_application_name(PoolRole::Api)),
+                    ..db_config.clone()
+                };
+                ApiDatabases::single(connect_pool(&database_path, &api_db_config).await?)
+            } else {
+                ApiDatabases::from_blokli(blokli_chain.db())
+            };
+
             // Build API app with indexer state for subscriptions and transaction components
             let api_app = blokli_api::server::build_app(
-                ApiDatabases::from_blokli(blokli_chain.db()),
+                api_databases,
                 network.clone(),
                 blokli_api_config,
                 expected_block_time,

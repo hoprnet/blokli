@@ -1,11 +1,24 @@
-use std::{fmt, time::Duration};
+use std::{fmt, ops::RangeInclusive, time::Duration};
 
-use blokli_chain_indexer::utils::redact_url;
+use blokli_chain_indexer::{snapshot::download::normalize_sha256_hex, utils::redact_url};
+use blokli_chain_rpc::tip::ConfirmationMode;
 use blokli_chain_types::{ChainConfig, ContractAddresses};
 use blokli_db::utils::redact_database_url;
 use hopr_types::primitive::primitives::Address;
+use tracing::warn;
+use url::{ParseError, Url};
+use validator::ValidationError;
 
 use crate::network::Network;
+
+/// Default time between two polls of the chain tip.
+const DEFAULT_HEAD_POLL_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Default gap from the latest block to the safe block at which FCR is degraded.
+const DEFAULT_MAX_SAFE_GAP: u64 = 32;
+
+/// Permitted values for `indexer.confirmation.depth`.
+const CONFIRMATION_DEPTH_RANGE: RangeInclusive<u16> = 1..=100;
 
 fn default_rpc_url() -> String {
     "http://localhost:8545".to_string()
@@ -19,8 +32,28 @@ fn default_network() -> Network {
     Network::default()
 }
 
+fn default_safe_tx_prefetch_batch_size() -> usize {
+    16
+}
+
+fn default_safe_tx_prefetch_concurrency() -> usize {
+    8
+}
+
 fn default_max_block_range() -> u32 {
     10000
+}
+
+fn default_block_range_reprobe_interval() -> u32 {
+    100
+}
+
+fn default_head_poll_interval() -> Duration {
+    DEFAULT_HEAD_POLL_INTERVAL
+}
+
+fn default_max_safe_gap() -> u64 {
+    DEFAULT_MAX_SAFE_GAP
 }
 
 /// PostgreSQL database configuration
@@ -126,6 +159,38 @@ fn default_max_connections() -> u32 {
     10
 }
 
+/// Longest `application_name` PostgreSQL keeps; anything beyond is cut off by the server
+const MAX_APPLICATION_NAME_LENGTH: usize = 63;
+
+/// What a database connection pool is used for
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PoolRole {
+    /// Indexing and everything else that writes chain state
+    Indexer,
+    /// Serving GraphQL queries and subscriptions
+    Api,
+}
+
+/// Name a connection pool reports to PostgreSQL: its role, then the host it runs on.
+///
+/// The role tells the pools of one process apart and the hostname (the pod name on Kubernetes)
+/// tells processes apart. The role comes first so that it survives when a long hostname is cut
+/// to the length PostgreSQL keeps.
+pub fn pool_application_name(role: PoolRole) -> String {
+    let role = match role {
+        PoolRole::Indexer => "bloklid-indexer",
+        PoolRole::Api => "bloklid-api",
+    };
+
+    match std::env::var("HOSTNAME") {
+        Ok(hostname) if !hostname.is_empty() => format!("{role}@{hostname}")
+            .chars()
+            .take(MAX_APPLICATION_NAME_LENGTH)
+            .collect(),
+        _ => role.to_string(),
+    }
+}
+
 impl DatabaseConfig {
     /// Convert database configuration to connection URL
     /// Constructs a database connection URL.
@@ -194,6 +259,14 @@ impl DatabaseConfig {
         matches!(self, DatabaseConfig::InMemory(_))
     }
 
+    /// Whether the API server can open a connection pool of its own to this database.
+    ///
+    /// Only PostgreSQL can: a second pool to an in-memory SQLite database would be a different,
+    /// empty database, and SQLite files gain nothing from a second pool.
+    pub fn supports_dedicated_api_pool(&self) -> bool {
+        matches!(self, DatabaseConfig::PostgreSql(_))
+    }
+
     /// Display the database configuration with sensitive data redacted
     pub fn display_redacted(&self) -> String {
         match self {
@@ -259,6 +332,14 @@ pub struct Config {
     #[serde(default = "default_rpc_url")]
     pub rpc_url: String,
 
+    /// WebSocket URL for `newHeads` notifications. This value is optional.
+    ///
+    /// If it is not set, bloklid uses `rpc_url` and replaces `http(s)` with `ws(s)`.
+    #[serde(default)]
+    #[validate(custom(function = "validate_rpc_ws_url"))]
+    pub rpc_ws_url: Option<String>,
+
+    /// Hard cap on RPC requests per second (`None` = 100, `Some(0)` = unlimited).
     #[serde(default)]
     pub max_rpc_requests_per_sec: Option<u32>,
 
@@ -266,10 +347,16 @@ pub struct Config {
     #[serde(default = "default_max_block_range")]
     pub max_block_range: u32,
 
+    #[default(100)]
+    #[serde(default = "default_block_range_reprobe_interval")]
+    pub block_range_reprobe_interval: u32,
+
     #[serde(default)]
+    #[validate(custom(function = "validate_indexer"))]
     pub indexer: IndexerConfig,
 
     #[serde(default)]
+    #[validate(custom(function = "validate_api"))]
     pub api: ApiConfig,
 
     #[serde(default)]
@@ -294,19 +381,92 @@ pub struct Config {
     pub contracts: ContractAddresses,
 }
 
+fn validate_indexer(indexer: &IndexerConfig) -> Result<(), validator::ValidationError> {
+    indexer
+        .validate()
+        .map_err(|message| validator::ValidationError::new("indexer").with_message(message.into()))
+}
+
+fn validate_api(api: &ApiConfig) -> Result<(), validator::ValidationError> {
+    if api.database_max_connections == 0 {
+        return Err(validator::ValidationError::new("api.database_max_connections")
+            .with_message("api.database_max_connections must be greater than 0".into()));
+    }
+    if api.max_concurrent_snapshots == 0 {
+        return Err(validator::ValidationError::new("api.max_concurrent_snapshots")
+            .with_message("api.max_concurrent_snapshots must be greater than 0".into()));
+    }
+    if u64::try_from(api.max_concurrent_snapshots).unwrap_or(u64::MAX) >= u64::from(api.database_max_connections) {
+        warn!(
+            database_max_connections = api.database_max_connections,
+            max_concurrent_snapshots = api.max_concurrent_snapshots,
+            "snapshot loads can take every connection of the API pool"
+        );
+    }
+    Ok(())
+}
+
+/// Parses a value of `rpc_ws_url`.
+///
+/// The parser ignores white space at the start and at the end. A blank value gives `None`.
+fn parse_rpc_ws_url(value: &str) -> Result<Option<Url>, ParseError> {
+    let raw = value.trim();
+    if raw.is_empty() {
+        return Ok(None);
+    }
+
+    Url::parse(raw).map(Some)
+}
+
+/// Makes sure that `rpc_ws_url` is blank or is a valid URL with the `ws` or `wss` scheme.
+fn validate_rpc_ws_url(value: &str) -> Result<(), ValidationError> {
+    let Some(url) = parse_rpc_ws_url(value)
+        .map_err(|error| ValidationError::new("rpc_ws_url").with_message(error.to_string().into()))?
+    else {
+        return Ok(());
+    };
+
+    if !matches!(url.scheme(), "ws" | "wss") {
+        return Err(ValidationError::new("rpc_ws_url").with_message("rpc_ws_url must use the ws or wss scheme".into()));
+    }
+
+    Ok(())
+}
+
 impl Config {
+    /// Returns `rpc_ws_url` as a parsed URL.
+    ///
+    /// The value is `None` when `rpc_ws_url` is not set or is blank.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ParseError`] when `rpc_ws_url` is set but is not a valid URL.
+    pub fn parsed_rpc_ws_url(&self) -> Result<Option<Url>, ParseError> {
+        match self.rpc_ws_url.as_deref() {
+            Some(value) => parse_rpc_ws_url(value),
+            None => Ok(None),
+        }
+    }
+
     /// Display the configuration with sensitive data redacted
     pub fn display_redacted(&self) -> String {
         let mut output = String::new();
         output.push_str("Configuration:\n");
         output.push_str(&format!("  network: {}\n", self.network));
         output.push_str(&format!("  rpc_url: {}\n", redact_url(&self.rpc_url)));
+        if let Some(rpc_ws_url) = &self.rpc_ws_url {
+            output.push_str(&format!("  rpc_ws_url: {}\n", redact_url(rpc_ws_url)));
+        }
         output.push_str(&format!("  data_directory: {}\n", self.data_directory));
         output.push_str(&format!(
             "  max_rpc_requests_per_sec: {:?}\n",
             self.max_rpc_requests_per_sec
         ));
         output.push_str(&format!("  max_block_range: {}\n", self.max_block_range));
+        output.push_str(&format!(
+            "  block_range_reprobe_interval: {}\n",
+            self.block_range_reprobe_interval
+        ));
 
         if let Some(db_config) = &self.database {
             output.push_str(&format!("  database: {}\n", db_config.display_redacted()));
@@ -320,16 +480,35 @@ impl Config {
             self.indexer.enable_logs_snapshot
         ));
         output.push_str(&format!(
-            "  indexer.enable_safe_indexing: {}\n",
-            self.indexer.enable_safe_indexing
-        ));
-        output.push_str(&format!(
             "  indexer.enable_curvy_indexing: {}\n",
             self.indexer.enable_curvy_indexing
+        ));
+        output.push_str(&format!(
+            "  indexer.head_tracking.head_poll_interval: {:?}\n",
+            self.indexer.head_tracking.head_poll_interval
+        ));
+        output.push_str(&format!(
+            "  indexer.confirmation.mode: {:?}\n",
+            self.indexer.confirmation.mode
+        ));
+        output.push_str(&format!(
+            "  indexer.confirmation.depth: {:?}\n",
+            self.indexer.confirmation.depth
+        ));
+        output.push_str(&format!(
+            "  indexer.confirmation.max_safe_gap: {}\n",
+            self.indexer.confirmation.max_safe_gap
+        ));
+        output.push_str(&format!(
+            "  indexer.confirmation.verify_finalized: {}\n",
+            self.indexer.confirmation.verify_finalized
         ));
 
         if let Some(snapshot_url) = &self.indexer.logs_snapshot_url {
             output.push_str(&format!("  indexer.logs_snapshot_url: {}\n", redact_url(snapshot_url)));
+        }
+        if let Some(snapshot_sha256) = &self.indexer.logs_snapshot_sha256 {
+            output.push_str(&format!("  indexer.logs_snapshot_sha256: {snapshot_sha256}\n"));
         }
 
         output.push_str(&format!("  api.enabled: {}\n", self.api.enabled));
@@ -341,13 +520,37 @@ impl Config {
             self.api.min_priority_fee_per_gas
         ));
         output.push_str(&format!(
+            "  api.max_priority_fee_per_gas: {}\n",
+            self.api.max_priority_fee_per_gas
+        ));
+        output.push_str(&format!(
             "  api.min_max_fee_per_gas: {}\n",
             self.api.min_max_fee_per_gas
+        ));
+        output.push_str(&format!(
+            "  api.max_max_fee_per_gas: {}\n",
+            self.api.max_max_fee_per_gas
+        ));
+        output.push_str(&format!(
+            "  api.base_fee_headroom_factor: {}\n",
+            self.api.base_fee_headroom_factor
         ));
         output.push_str(&format!("  api.max_query_depth: {}\n", self.api.max_query_depth));
         output.push_str(&format!(
             "  api.max_query_complexity: {}\n",
             self.api.max_query_complexity
+        ));
+        output.push_str(&format!(
+            "  api.database_max_connections: {}\n",
+            self.api.database_max_connections
+        ));
+        output.push_str(&format!(
+            "  api.max_concurrent_snapshots: {}\n",
+            self.api.max_concurrent_snapshots
+        ));
+        output.push_str(&format!(
+            "  api.snapshot_queue_timeout: {:?}\n",
+            self.api.snapshot_queue_timeout
         ));
         output.push_str(&format!(
             "  api.transactions.max_submitted_transactions: {}\n",
@@ -358,12 +561,40 @@ impl Config {
             self.api.transactions.max_submitted_transactions_per_identity
         ));
         output.push_str(&format!(
+            "  api.transactions.terminal_transaction_ttl: {:?}\n",
+            self.api.transactions.terminal_transaction_ttl
+        ));
+        output.push_str(&format!(
+            "  api.transactions.max_terminal_transactions: {}\n",
+            self.api.transactions.max_terminal_transactions
+        ));
+        output.push_str(&format!(
             "  api.transactions.max_queued_trace_jobs: {}\n",
             self.api.transactions.max_queued_trace_jobs
         ));
         output.push_str(&format!(
             "  api.transactions.max_concurrent_trace_jobs: {}\n",
             self.api.transactions.max_concurrent_trace_jobs
+        ));
+        output.push_str(&format!(
+            "  api.transactions.unmined_timeout: {:?}\n",
+            self.api.transactions.unmined_timeout
+        ));
+        output.push_str(&format!(
+            "  api.transactions.request_timeout: {:?}\n",
+            self.api.transactions.request_timeout
+        ));
+        output.push_str(&format!(
+            "  api.transactions.safe_inspection_timeout: {:?}\n",
+            self.api.transactions.safe_inspection_timeout
+        ));
+        output.push_str(&format!(
+            "  api.transactions.revert_reason_timeout: {:?}\n",
+            self.api.transactions.revert_reason_timeout
+        ));
+        output.push_str(&format!(
+            "  api.transactions.max_concurrent_checks: {}\n",
+            self.api.transactions.max_concurrent_checks
         ));
         output.push_str(&format!(
             "  api.transactions.enable_revert_reason_tracing: {}\n",
@@ -393,7 +624,6 @@ impl Config {
             "  api.sse_keepalive.interval: {:?}\n",
             self.api.sse_keepalive.interval
         ));
-        output.push_str(&format!("  api.sse_keepalive.text: {}\n", self.api.sse_keepalive.text));
         output.push_str(&format!(
             "  api.health.max_indexer_lag: {}\n",
             self.api.health.max_indexer_lag
@@ -431,6 +661,57 @@ pub struct TelemetryConfig {
     pub otlp_signals: String,
 }
 
+/// Configuration for how the indexer follows the chain head.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, smart_default::SmartDefault)]
+#[serde(deny_unknown_fields)]
+pub struct HeadTrackingConfig {
+    /// If `true`, the indexer uses WebSocket `newHeads` notifications.
+    ///
+    /// If the RPC endpoint cannot serve subscriptions, the indexer uses polling.
+    /// Set this value to `false` to always use polling.
+    #[default(true)]
+    #[serde(default = "default_true")]
+    pub head_subscription: bool,
+
+    /// Time between two polls of the chain tip. The value must be greater than 0.
+    ///
+    /// Each poll is one batched JSON-RPC request with three `eth_getBlockByNumber` calls
+    /// (latest, safe, finalized).
+    #[default(_code = "default_head_poll_interval()")]
+    #[serde(default = "default_head_poll_interval", with = "humantime_serde")]
+    pub head_poll_interval: Duration,
+}
+
+/// Configuration for the rule that gives the confirmed block.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, smart_default::SmartDefault)]
+#[serde(deny_unknown_fields)]
+pub struct IndexerConfirmationConfig {
+    /// Confirmation rule. The default is `depth` on all networks.
+    #[serde(default)]
+    pub mode: ConfirmationMode,
+
+    /// Number of blocks behind the latest block for `depth` and for the fallback of `safe_or_depth`.
+    ///
+    /// If it is not set, the network value applies. The value must be from 1 to 100.
+    #[serde(default)]
+    pub depth: Option<u16>,
+
+    /// If the gap from the latest block to the safe block is this value or more, FCR is degraded.
+    ///
+    /// The value must be at least 1.
+    #[default(_code = "default_max_safe_gap()")]
+    #[serde(default = "default_max_safe_gap")]
+    pub max_safe_gap: u64,
+
+    /// If `true`, post-finality verification compares indexed blocks with the canonical chain
+    /// after the blocks become final.
+    ///
+    /// The default is `true`.
+    #[default(true)]
+    #[serde(default = "default_true")]
+    pub verify_finalized: bool,
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, smart_default::SmartDefault)]
 #[serde(deny_unknown_fields)]
 pub struct IndexerConfig {
@@ -444,17 +725,95 @@ pub struct IndexerConfig {
 
     #[default(false)]
     #[serde(default = "default_false")]
-    pub enable_safe_indexing: bool,
-
-    #[default(false)]
-    #[serde(default = "default_false")]
     pub enable_curvy_indexing: bool,
 
     #[serde(default)]
     pub logs_snapshot_url: Option<String>,
 
+    /// Expected SHA-256 digest (64 hex characters) of the logs snapshot archive.
+    /// An archive with a different digest is rejected before extraction.
+    /// Required when `enable_logs_snapshot` is true or `logs_snapshot_url` is set.
+    #[serde(default)]
+    pub logs_snapshot_sha256: Option<String>,
+
     #[serde(default)]
     pub subscription: SubscriptionConfig,
+
+    /// Configuration for chain head tracking.
+    #[serde(default)]
+    pub head_tracking: HeadTrackingConfig,
+
+    /// Configuration for the confirmation rule.
+    #[serde(default)]
+    pub confirmation: IndexerConfirmationConfig,
+
+    #[serde(default)]
+    pub safe_tx_prefetch: SafeTxPrefetchConfig,
+}
+
+/// Tuning for the concurrent pre-fetch of transactions needed to decode Safe execution failures
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, smart_default::SmartDefault)]
+#[serde(deny_unknown_fields)]
+pub struct SafeTxPrefetchConfig {
+    /// Number of transaction hashes packed into a single batched JSON-RPC request
+    #[default(16)]
+    #[serde(default = "default_safe_tx_prefetch_batch_size")]
+    pub batch_size: usize,
+
+    /// Maximum number of batched requests in flight at once
+    #[default(8)]
+    #[serde(default = "default_safe_tx_prefetch_concurrency")]
+    pub concurrency: usize,
+}
+
+impl IndexerConfig {
+    /// Makes sure that the indexer configuration obeys these rules:
+    ///
+    /// - `head_tracking.head_poll_interval` must be greater than 0.
+    /// - If `confirmation.depth` is set, it must be from 1 to 100.
+    /// - `confirmation.max_safe_gap` must be at least 1.
+    /// - If `enable_logs_snapshot` is true or `logs_snapshot_url` is not empty, `logs_snapshot_sha256` must be set.
+    /// - If `logs_snapshot_sha256` is set, it must be a SHA-256 digest of 64 hex characters.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message about the first rule that the configuration does not obey.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.head_tracking.head_poll_interval.is_zero() {
+            return Err("indexer.head_tracking.head_poll_interval must be greater than 0".to_string());
+        }
+
+        if let Some(depth) = self.confirmation.depth
+            && !CONFIRMATION_DEPTH_RANGE.contains(&depth)
+        {
+            return Err(format!(
+                "indexer.confirmation.depth must be between {} and {}",
+                CONFIRMATION_DEPTH_RANGE.start(),
+                CONFIRMATION_DEPTH_RANGE.end()
+            ));
+        }
+
+        if self.confirmation.max_safe_gap == 0 {
+            return Err("indexer.confirmation.max_safe_gap must be at least 1".to_string());
+        }
+
+        let snapshot_url_set = self
+            .logs_snapshot_url
+            .as_deref()
+            .is_some_and(|url| !url.trim().is_empty());
+
+        match &self.logs_snapshot_sha256 {
+            None if self.enable_logs_snapshot || snapshot_url_set => Err("indexer.logs_snapshot_sha256 must be \
+                                                                          specified when \
+                                                                          indexer.enable_logs_snapshot is true or \
+                                                                          indexer.logs_snapshot_url is set"
+                .to_string()),
+            Some(digest) if normalize_sha256_hex(digest).is_none() => {
+                Err("indexer.logs_snapshot_sha256 must be a SHA-256 digest of 64 hex characters".to_string())
+            }
+            _ => Ok(()),
+        }
+    }
 }
 
 /// Configuration for GraphQL subscription behavior
@@ -472,12 +831,6 @@ pub struct SubscriptionConfig {
     #[default(10)]
     #[serde(default = "default_shutdown_signal_capacity")]
     pub shutdown_signal_capacity: usize,
-
-    /// Batch size for Phase 1 historical channel queries
-    /// Higher values fetch more data per query but may increase latency
-    #[default(100)]
-    #[serde(default = "default_batch_size")]
-    pub batch_size: usize,
 }
 
 #[serde_with::serde_as]
@@ -505,9 +858,21 @@ pub struct ApiConfig {
     #[serde(default = "default_api_min_priority_fee_per_gas")]
     pub min_priority_fee_per_gas: u64,
 
+    #[default(blokli_api::config::DEFAULT_MAX_PRIORITY_FEE_PER_GAS)]
+    #[serde(default = "default_api_max_priority_fee_per_gas")]
+    pub max_priority_fee_per_gas: u64,
+
     #[default(blokli_api::config::DEFAULT_MIN_MAX_FEE_PER_GAS)]
     #[serde(default = "default_api_min_max_fee_per_gas")]
     pub min_max_fee_per_gas: u64,
+
+    #[default(blokli_api::config::DEFAULT_MAX_MAX_FEE_PER_GAS)]
+    #[serde(default = "default_api_max_max_fee_per_gas")]
+    pub max_max_fee_per_gas: u64,
+
+    #[default(blokli_api::config::DEFAULT_BASE_FEE_HEADROOM_FACTOR)]
+    #[serde(default = "default_api_base_fee_headroom_factor")]
+    pub base_fee_headroom_factor: f64,
 
     #[serde(default)]
     pub sse_keepalive: SseKeepAliveConfig,
@@ -525,6 +890,27 @@ pub struct ApiConfig {
     #[default(500)]
     #[serde(default = "default_max_query_complexity")]
     pub max_query_complexity: usize,
+
+    /// Size of the API server's own PostgreSQL connection pool. The indexer keeps the pool sized
+    /// by `database.max_connections`, so API queries and subscriptions cannot take connections
+    /// away from indexing. Transaction submission and monitoring still look up Safes and channels
+    /// through the indexer's pool. Must be greater than 0.
+    /// SQLite and in-memory databases share the indexer's connections and ignore this setting.
+    #[default(10)]
+    #[serde(default = "default_api_database_max_connections")]
+    pub database_max_connections: u32,
+
+    /// Maximum number of subscription snapshots loaded from the database at the same time.
+    /// Must be greater than 0. Keep it below `database_max_connections` so that queries always
+    /// find a free connection.
+    #[default(8)]
+    #[serde(default = "default_max_concurrent_snapshots")]
+    pub max_concurrent_snapshots: usize,
+
+    /// How long a subscription waits for its turn to load a snapshot before it is ended.
+    #[default(_code = "Duration::from_secs(10)")]
+    #[serde(default = "default_snapshot_queue_timeout", with = "humantime_serde")]
+    pub snapshot_queue_timeout: Duration,
 }
 
 /// Configuration for transaction submission and optional Safe revert tracing.
@@ -544,6 +930,16 @@ pub struct TransactionConfig {
     #[serde(default = "default_max_submitted_transactions_per_identity")]
     pub max_submitted_transactions_per_identity: usize,
 
+    /// How long terminal transaction records remain queryable. `0s` disables TTL eviction.
+    #[default(_code = "Duration::from_secs(24 * 60 * 60)")]
+    #[serde(default = "default_terminal_transaction_ttl", with = "humantime_serde")]
+    pub terminal_transaction_ttl: Duration,
+
+    /// Maximum terminal transaction records retained in memory. `0` means unbounded.
+    #[default(10000)]
+    #[serde(default = "default_max_terminal_transactions")]
+    pub max_terminal_transactions: usize,
+
     /// Maximum number of optional Safe revert-reason trace jobs waiting to run. `0` means unbounded.
     #[default(128)]
     #[serde(default = "default_max_queued_trace_jobs")]
@@ -553,6 +949,33 @@ pub struct TransactionConfig {
     #[default(2)]
     #[serde(default = "default_max_concurrent_trace_jobs")]
     pub max_concurrent_trace_jobs: usize,
+
+    /// How long a submitted transaction may stay unmined before it is marked as timed out and
+    /// diagnosed. Must be greater than `0s`.
+    #[default(_code = "Duration::from_secs(45)")]
+    #[serde(default = "default_unmined_timeout", with = "humantime_serde")]
+    pub unmined_timeout: Duration,
+
+    /// Maximum time allowed for one transaction receipt RPC request. Must be greater than `0s`.
+    #[default(_code = "Duration::from_secs(30)")]
+    #[serde(default = "default_transaction_request_timeout", with = "humantime_serde")]
+    pub request_timeout: Duration,
+
+    /// Maximum time allowed to determine the inner outcome of a confirmed Safe transaction.
+    /// Must be greater than `0s`.
+    #[default(_code = "Duration::from_secs(30)")]
+    #[serde(default = "default_safe_inspection_timeout", with = "humantime_serde")]
+    pub safe_inspection_timeout: Duration,
+
+    /// Maximum time allowed for one optional Safe revert-reason trace. Must be greater than `0s`.
+    #[default(_code = "Duration::from_secs(30)")]
+    #[serde(default = "default_revert_reason_timeout", with = "humantime_serde")]
+    pub revert_reason_timeout: Duration,
+
+    /// Maximum number of transaction receipt checks running concurrently. Must be greater than `0`.
+    #[default(16)]
+    #[serde(default = "default_max_concurrent_checks")]
+    pub max_concurrent_checks: usize,
 
     /// Whether to request optional Safe revert reasons through debug tracing.
     #[default(true)]
@@ -600,10 +1023,6 @@ pub struct SseKeepAliveConfig {
     #[default(_code = "Duration::from_secs(15)")]
     #[serde(default = "default_sse_keepalive_interval", with = "humantime_serde")]
     pub interval: Duration,
-
-    #[default(_code = "default_sse_keepalive_text()")]
-    #[serde(default = "default_sse_keepalive_text")]
-    pub text: String,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, smart_default::SmartDefault)]
@@ -646,10 +1065,6 @@ fn default_shutdown_signal_capacity() -> usize {
     10
 }
 
-fn default_batch_size() -> usize {
-    100
-}
-
 fn default_sse_keepalive_enabled() -> bool {
     true
 }
@@ -662,16 +1077,24 @@ fn default_api_min_priority_fee_per_gas() -> u64 {
     blokli_api::config::DEFAULT_MIN_PRIORITY_FEE_PER_GAS
 }
 
+fn default_api_max_priority_fee_per_gas() -> u64 {
+    blokli_api::config::DEFAULT_MAX_PRIORITY_FEE_PER_GAS
+}
+
 fn default_api_min_max_fee_per_gas() -> u64 {
     blokli_api::config::DEFAULT_MIN_MAX_FEE_PER_GAS
 }
 
-fn default_sse_keepalive_interval() -> Duration {
-    Duration::from_secs(15)
+fn default_api_max_max_fee_per_gas() -> u64 {
+    blokli_api::config::DEFAULT_MAX_MAX_FEE_PER_GAS
 }
 
-fn default_sse_keepalive_text() -> String {
-    "keep-alive".to_string()
+fn default_api_base_fee_headroom_factor() -> f64 {
+    blokli_api::config::DEFAULT_BASE_FEE_HEADROOM_FACTOR
+}
+
+fn default_sse_keepalive_interval() -> Duration {
+    Duration::from_secs(15)
 }
 
 fn default_max_query_depth() -> usize {
@@ -682,12 +1105,52 @@ fn default_max_query_complexity() -> usize {
     500
 }
 
+fn default_api_database_max_connections() -> u32 {
+    10
+}
+
+fn default_max_concurrent_snapshots() -> usize {
+    8
+}
+
+fn default_snapshot_queue_timeout() -> Duration {
+    Duration::from_secs(10)
+}
+
 fn default_max_submitted_transactions() -> usize {
     1024
 }
 
 fn default_max_submitted_transactions_per_identity() -> usize {
     64
+}
+
+fn default_unmined_timeout() -> Duration {
+    Duration::from_secs(45)
+}
+
+fn default_transaction_request_timeout() -> Duration {
+    Duration::from_secs(30)
+}
+
+fn default_safe_inspection_timeout() -> Duration {
+    Duration::from_secs(30)
+}
+
+fn default_revert_reason_timeout() -> Duration {
+    Duration::from_secs(30)
+}
+
+fn default_max_concurrent_checks() -> usize {
+    16
+}
+
+fn default_terminal_transaction_ttl() -> Duration {
+    Duration::from_secs(24 * 60 * 60)
+}
+
+fn default_max_terminal_transactions() -> usize {
+    10_000
 }
 
 fn default_max_queued_trace_jobs() -> usize {
@@ -735,6 +1198,7 @@ mod tests {
     use std::{fs, path::PathBuf};
 
     use hopr_types::primitive::primitives::Address;
+    use validator::Validate;
 
     use super::*;
 
@@ -991,7 +1455,6 @@ mod tests {
         let cfg: Config = toml::from_str(config).expect("Failed to parse config");
         assert!(cfg.api.sse_keepalive.enabled);
         assert_eq!(cfg.api.sse_keepalive.interval, Duration::from_secs(15));
-        assert_eq!(cfg.api.sse_keepalive.text, "keep-alive");
     }
 
     #[test]
@@ -1000,7 +1463,6 @@ mod tests {
          [api.sse_keepalive]
          enabled = false
          interval = "5s"
-         text = "ping"
          [database]
          type = "sqlite"
          index_path = ":memory:"
@@ -1009,7 +1471,6 @@ mod tests {
         let cfg: Config = toml::from_str(config).expect("Failed to parse config");
         assert!(!cfg.api.sse_keepalive.enabled);
         assert_eq!(cfg.api.sse_keepalive.interval, Duration::from_secs(5));
-        assert_eq!(cfg.api.sse_keepalive.text, "ping");
     }
 
     #[test]
@@ -1052,9 +1513,14 @@ mod tests {
 
         // Check indexer config
         assert!(config.indexer.fast_sync);
-        assert!(!config.indexer.enable_safe_indexing);
         assert!(!config.indexer.enable_curvy_indexing);
         assert_eq!(config.indexer.subscription.event_bus_capacity, 1000);
+        assert!(config.indexer.head_tracking.head_subscription);
+        assert_eq!(config.indexer.head_tracking.head_poll_interval, Duration::from_secs(1));
+        assert_eq!(config.indexer.confirmation.mode, ConfirmationMode::Depth);
+        assert_eq!(config.indexer.confirmation.depth, None);
+        assert_eq!(config.indexer.confirmation.max_safe_gap, 32);
+        assert!(config.indexer.confirmation.verify_finalized);
 
         // Check API config
         assert!(config.api.enabled);
@@ -1063,9 +1529,90 @@ mod tests {
         assert_eq!(config.api.max_query_depth, 8);
         assert_eq!(config.api.max_query_complexity, 500);
 
+        // Transaction monitor limits documented in the example
+        assert_eq!(config.api.transactions.unmined_timeout, Duration::from_secs(45));
+        assert_eq!(config.api.transactions.request_timeout, Duration::from_secs(30));
+        assert_eq!(config.api.transactions.safe_inspection_timeout, Duration::from_secs(30));
+        assert_eq!(config.api.transactions.revert_reason_timeout, Duration::from_secs(30));
+        assert_eq!(config.api.transactions.max_concurrent_checks, 16);
+
         assert!(config.telemetry.otlp_endpoint.is_some());
         assert_eq!(config.telemetry.metric_export_interval, Duration::from_secs(60));
         assert_eq!(config.telemetry.otlp_signals, "metrics");
+    }
+
+    const MONITOR_LIMITS_DB: &str = r#"
+         [database]
+         type = "sqlite"
+         index_path = ":memory:"
+         logs_path = ":memory:"
+    "#;
+
+    #[test]
+    fn test_transaction_monitor_limits_default_when_absent() {
+        let config: Config = toml::from_str(MONITOR_LIMITS_DB).expect("config parses");
+        let tx = &config.api.transactions;
+        assert_eq!(tx.unmined_timeout, Duration::from_secs(45));
+        assert_eq!(TransactionConfig::default().unmined_timeout, tx.unmined_timeout);
+        let observed = (
+            tx.request_timeout,
+            tx.safe_inspection_timeout,
+            tx.revert_reason_timeout,
+            tx.max_concurrent_checks,
+        );
+        assert_eq!(
+            observed,
+            (
+                Duration::from_secs(30),
+                Duration::from_secs(30),
+                Duration::from_secs(30),
+                16
+            )
+        );
+        // An omitted rate limit stays `None`, which resolves to the 100 req/s default downstream.
+        assert_eq!(config.max_rpc_requests_per_sec, None);
+
+        // The serde defaults and `Default` must agree.
+        let default = TransactionConfig::default();
+        assert_eq!(default.request_timeout, tx.request_timeout);
+        assert_eq!(default.max_concurrent_checks, tx.max_concurrent_checks);
+    }
+
+    #[test]
+    fn test_transaction_monitor_limits_are_parsed() {
+        let config: Config = toml::from_str(&format!(
+            r#"
+            {MONITOR_LIMITS_DB}
+            [api.transactions]
+            unmined_timeout = "20s"
+            request_timeout = "5s"
+            safe_inspection_timeout = "1m"
+            revert_reason_timeout = "250ms"
+            max_concurrent_checks = 4
+            "#
+        ))
+        .expect("config parses");
+        let tx = &config.api.transactions;
+        assert_eq!(tx.unmined_timeout, Duration::from_secs(20));
+        assert_eq!(tx.request_timeout, Duration::from_secs(5));
+        assert_eq!(tx.safe_inspection_timeout, Duration::from_secs(60));
+        assert_eq!(tx.revert_reason_timeout, Duration::from_millis(250));
+        assert_eq!(tx.max_concurrent_checks, 4);
+    }
+
+    #[test]
+    fn test_transaction_monitor_limits_reject_invalid_values() {
+        let invalid = [
+            r#"request_timeout = "soon""#,
+            r#"unmined_timeout = "soon""#,
+            r#"max_concurrent_checks = -1"#,
+            r#"max_concurrent_checks = "many""#,
+        ];
+        for entry in invalid {
+            let parsed: Result<Config, _> =
+                toml::from_str(&format!("{MONITOR_LIMITS_DB}\n[api.transactions]\n{entry}\n"));
+            assert!(parsed.is_err(), "{entry} must not parse");
+        }
     }
 
     #[test]
@@ -1085,10 +1632,176 @@ mod tests {
         let cfg = res.unwrap();
         assert!(!cfg.indexer.fast_sync);
         assert!(!cfg.indexer.enable_logs_snapshot); // Default
-        assert!(!cfg.indexer.enable_safe_indexing); // Default
         assert!(!cfg.indexer.enable_curvy_indexing); // Default
         assert_eq!(cfg.indexer.subscription.event_bus_capacity, 1000); // Default
-        assert_eq!(cfg.indexer.subscription.batch_size, 100); // Default
+        assert!(cfg.indexer.head_tracking.head_subscription); // Default
+        assert_eq!(cfg.indexer.head_tracking.head_poll_interval, Duration::from_secs(1)); // Default
+        assert_eq!(cfg.indexer.confirmation.mode, ConfirmationMode::Depth);
+        assert_eq!(cfg.indexer.confirmation.depth, None); // Network-specific default
+        assert_eq!(cfg.indexer.confirmation.max_safe_gap, 32); // Default
+        assert!(cfg.indexer.confirmation.verify_finalized); // Default
+    }
+
+    #[test]
+    fn test_indexer_head_tracking_and_confirmation_config() {
+        let config = r#"
+         [indexer.head_tracking]
+         head_subscription = false
+         head_poll_interval = "2s"
+         [indexer.confirmation]
+         mode = "safe_or_depth"
+         depth = 5
+         max_safe_gap = 20
+         verify_finalized = false
+         [database]
+         type = "sqlite"
+         index_path = ":memory:"
+         logs_path = ":memory:"
+     "#;
+
+        let cfg: Config = toml::from_str(config).expect("head tracking and confirmation should parse");
+        assert!(!cfg.indexer.head_tracking.head_subscription);
+        assert_eq!(cfg.indexer.head_tracking.head_poll_interval, Duration::from_secs(2));
+        assert_eq!(cfg.indexer.confirmation.mode, ConfirmationMode::SafeOrDepth);
+        assert_eq!(cfg.indexer.confirmation.depth, Some(5));
+        assert_eq!(cfg.indexer.confirmation.max_safe_gap, 20);
+        assert!(!cfg.indexer.confirmation.verify_finalized);
+        assert!(cfg.indexer.validate().is_ok());
+    }
+
+    #[test]
+    fn test_rpc_ws_url_validation_and_redaction() {
+        let mut cfg: Config = toml::from_str(
+            r#"
+            rpc_url = "https://rpc.example.com"
+            rpc_ws_url = "wss://user:pass@rpc.example.com:8443/secret?token=abc"
+        "#,
+        )
+        .expect("config with rpc_ws_url should parse");
+        cfg.validate().expect("ws and wss URLs should validate");
+
+        let redacted = cfg.display_redacted();
+        assert!(redacted.contains("rpc_url: https://rpc.example.com"));
+        assert!(redacted.contains("rpc_ws_url: wss://rpc.example.com:8443/REDACTED"));
+
+        cfg.rpc_ws_url = Some("http://rpc.example.com".to_string());
+        assert!(cfg.validate().is_err(), "http must not be accepted as a WebSocket URL");
+    }
+
+    #[test]
+    fn test_rpc_ws_url_is_optional() {
+        let cfg: Config =
+            toml::from_str(r#"rpc_url = "https://rpc.example.com""#).expect("config without rpc_ws_url should parse");
+        assert!(cfg.rpc_ws_url.is_none());
+        cfg.validate().expect("an absent rpc_ws_url should validate");
+    }
+
+    #[test]
+    fn test_parsed_rpc_ws_url() {
+        let mut cfg = Config::default();
+        assert_eq!(cfg.parsed_rpc_ws_url(), Ok(None));
+
+        cfg.rpc_ws_url = Some("   ".to_string());
+        assert_eq!(cfg.parsed_rpc_ws_url(), Ok(None));
+
+        cfg.rpc_ws_url = Some(" wss://rpc.example.com/ws ".to_string());
+        assert_eq!(
+            cfg.parsed_rpc_ws_url(),
+            Ok(Some(Url::parse("wss://rpc.example.com/ws").expect("test URL is valid")))
+        );
+
+        cfg.rpc_ws_url = Some("not a url".to_string());
+        assert!(cfg.parsed_rpc_ws_url().is_err());
+    }
+
+    #[test]
+    fn test_indexer_confirmation_rejects_invalid_values() {
+        let invalid = [
+            r#"mode = "unknown""#,
+            r#"depth = 0"#,
+            r#"depth = 101"#,
+            r#"max_safe_gap = 0"#,
+        ];
+
+        for entry in invalid {
+            let config = format!(
+                "[indexer.confirmation]\n{entry}\n[database]\ntype = \"sqlite\"\nindex_path = \":memory:\"\nlogs_path \
+                 = \":memory:\"\n"
+            );
+            let parsed: Result<Config, _> = toml::from_str(&config);
+            let rejected = match parsed {
+                Err(_) => true,
+                Ok(cfg) => cfg.indexer.validate().is_err(),
+            };
+            assert!(rejected, "{entry} must be rejected");
+        }
+
+        let zero_interval = r#"
+         [indexer.head_tracking]
+         head_poll_interval = "0s"
+         [database]
+         type = "sqlite"
+         index_path = ":memory:"
+         logs_path = ":memory:"
+     "#;
+        let cfg: Config = toml::from_str(zero_interval).expect("zero interval should parse");
+        assert!(cfg.indexer.validate().is_err(), "zero poll interval must be rejected");
+    }
+
+    #[test]
+    fn test_indexer_logs_snapshot_sha256() {
+        let config = r#"
+         [indexer]
+         enable_logs_snapshot = true
+         logs_snapshot_url = "https://example.com/logs-snapshot.tar.xz"
+         logs_snapshot_sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+         [database]
+         type = "sqlite"
+         index_path = ":memory:"
+         logs_path = ":memory:"
+     "#;
+        let cfg: Config = toml::from_str(config).expect("config with logs_snapshot_sha256 should parse");
+        assert_eq!(
+            cfg.indexer.logs_snapshot_sha256.as_deref(),
+            Some("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+        );
+    }
+
+    #[test]
+    fn test_indexer_validate_requires_logs_snapshot_sha256() {
+        let digest = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
+        assert!(IndexerConfig::default().validate().is_ok(), "defaults need no digest");
+
+        let enabled = IndexerConfig {
+            enable_logs_snapshot: true,
+            logs_snapshot_url: Some("https://example.com/logs-snapshot.tar.xz".to_string()),
+            ..Default::default()
+        };
+        let error = enabled
+            .validate()
+            .expect_err("enabled snapshot without digest must fail");
+        assert!(error.contains("indexer.logs_snapshot_sha256"), "{error}");
+
+        let url_only = IndexerConfig {
+            logs_snapshot_url: Some("https://example.com/logs-snapshot.tar.xz".to_string()),
+            ..Default::default()
+        };
+        let error = url_only.validate().expect_err("snapshot URL without digest must fail");
+        assert!(error.contains("indexer.logs_snapshot_sha256"), "{error}");
+
+        let malformed = IndexerConfig {
+            logs_snapshot_sha256: Some("abc".to_string()),
+            ..url_only.clone()
+        };
+        let error = malformed.validate().expect_err("malformed digest must fail");
+        assert!(error.contains("indexer.logs_snapshot_sha256"), "{error}");
+
+        let valid = IndexerConfig {
+            logs_snapshot_sha256: Some(digest.to_string()),
+            ..enabled
+        };
+        assert!(valid.validate().is_ok());
     }
 
     #[test]
@@ -1111,7 +1824,10 @@ mod tests {
         assert_eq!(cfg.api.bind_address.to_string(), "127.0.0.1:8080"); // Default
         assert_eq!(cfg.api.gas_multiplier, 1.0); // Default
         assert_eq!(cfg.api.min_priority_fee_per_gas, 100); // Default
-        assert_eq!(cfg.api.min_max_fee_per_gas, 5_000_000); // Default
+        assert_eq!(cfg.api.max_priority_fee_per_gas, 1_000_000_000); // Default
+        assert_eq!(cfg.api.min_max_fee_per_gas, 500_000_000); // Default
+        assert_eq!(cfg.api.max_max_fee_per_gas, 1_000_000_000); // Default
+        assert_eq!(cfg.api.base_fee_headroom_factor, 8.0); // Default
         assert_eq!(cfg.api.health.max_indexer_lag, 10); // Default
         assert_eq!(cfg.api.health.timeout, Duration::from_millis(5000)); // Default
         assert!(cfg.database.is_some()); // Database was provided
@@ -1132,11 +1848,14 @@ mod tests {
     }
 
     #[test]
-    fn test_api_gas_fee_floors_override() {
+    fn test_api_gas_fee_policy_override() {
         let config = r#"
          [api]
          min_priority_fee_per_gas = 100000000
+         max_priority_fee_per_gas = 200000000
          min_max_fee_per_gas = 1000000000
+         max_max_fee_per_gas = 3000000000
+         base_fee_headroom_factor = 4.5
          [database]
          type = "sqlite"
          index_path = ":memory:"
@@ -1144,7 +1863,10 @@ mod tests {
      "#;
         let cfg: Config = toml::from_str(config).expect("Failed to parse config");
         assert_eq!(cfg.api.min_priority_fee_per_gas, 100_000_000);
+        assert_eq!(cfg.api.max_priority_fee_per_gas, 200_000_000);
         assert_eq!(cfg.api.min_max_fee_per_gas, 1_000_000_000);
+        assert_eq!(cfg.api.max_max_fee_per_gas, 3_000_000_000);
+        assert_eq!(cfg.api.base_fee_headroom_factor, 4.5);
     }
 
     #[test]
@@ -1177,6 +1899,136 @@ mod tests {
     }
 
     #[test]
+    fn test_api_database_and_snapshot_limits_defaults() {
+        let config = r#"
+         [database]
+         type = "sqlite"
+         index_path = ":memory:"
+         logs_path = ":memory:"
+     "#;
+        let cfg: Config = toml::from_str(config).expect("Failed to parse config");
+        assert_eq!(cfg.api.database_max_connections, 10);
+        assert_eq!(cfg.api.max_concurrent_snapshots, 8);
+        assert_eq!(cfg.api.snapshot_queue_timeout, Duration::from_secs(10));
+    }
+
+    #[test]
+    fn test_api_database_and_snapshot_limits_override() {
+        let config = r#"
+         [api]
+         database_max_connections = 20
+         max_concurrent_snapshots = 4
+         snapshot_queue_timeout = "3s"
+         [database]
+         type = "sqlite"
+         index_path = ":memory:"
+         logs_path = ":memory:"
+     "#;
+        let cfg: Config = toml::from_str(config).expect("Failed to parse config");
+        assert_eq!(cfg.api.database_max_connections, 20);
+        assert_eq!(cfg.api.max_concurrent_snapshots, 4);
+        assert_eq!(cfg.api.snapshot_queue_timeout, Duration::from_secs(3));
+    }
+
+    #[test]
+    fn test_api_database_and_snapshot_limits_reject_zero() {
+        let database_zero = Config {
+            api: ApiConfig {
+                database_max_connections: 0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let error = database_zero
+            .validate()
+            .expect_err("api.database_max_connections = 0 must be rejected");
+        assert!(error.to_string().contains("database_max_connections"), "{error}");
+
+        let snapshots_zero = Config {
+            api: ApiConfig {
+                max_concurrent_snapshots: 0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let error = snapshots_zero
+            .validate()
+            .expect_err("api.max_concurrent_snapshots = 0 must be rejected");
+        assert!(error.to_string().contains("max_concurrent_snapshots"), "{error}");
+    }
+
+    #[test]
+    fn test_api_database_and_snapshot_limits_accept_defaults() {
+        Config::default()
+            .validate()
+            .expect("the default API pool and snapshot limits must be accepted");
+    }
+
+    #[test]
+    fn test_api_database_and_snapshot_limits_are_displayed() {
+        let display = Config::default().display_redacted();
+
+        assert!(display.contains("  api.database_max_connections: 10\n"));
+        assert!(display.contains("  api.max_concurrent_snapshots: 8\n"));
+        assert!(display.contains("  api.snapshot_queue_timeout: 10s\n"));
+    }
+
+    #[test]
+    fn test_only_postgresql_gets_a_dedicated_api_pool() {
+        let postgresql: DatabaseConfig = toml::from_str(
+            r#"
+            type = "postgresql"
+            url = "postgres://user:pw@localhost:5432/db"
+        "#,
+        )
+        .expect("Failed to parse PostgreSQL config");
+        let sqlite: DatabaseConfig = toml::from_str(
+            r#"
+            type = "sqlite"
+            index_path = "data/index.db"
+            logs_path = "data/logs.db"
+        "#,
+        )
+        .expect("Failed to parse SQLite config");
+
+        assert!(postgresql.supports_dedicated_api_pool());
+        assert!(!sqlite.supports_dedicated_api_pool());
+    }
+
+    #[test]
+    fn test_pool_application_name_uses_role_and_hostname() {
+        temp_env::with_var("HOSTNAME", Some("bloklid-canary-7d9f8-x2k4q"), || {
+            assert_eq!(
+                pool_application_name(PoolRole::Indexer),
+                "bloklid-indexer@bloklid-canary-7d9f8-x2k4q"
+            );
+            assert_eq!(
+                pool_application_name(PoolRole::Api),
+                "bloklid-api@bloklid-canary-7d9f8-x2k4q"
+            );
+        });
+    }
+
+    #[test]
+    fn test_pool_application_name_without_hostname_is_the_role() {
+        temp_env::with_var("HOSTNAME", None::<&str>, || {
+            assert_eq!(pool_application_name(PoolRole::Api), "bloklid-api");
+        });
+    }
+
+    #[test]
+    fn test_pool_application_name_fits_the_postgresql_identifier_limit() {
+        let hostname = "h".repeat(200);
+
+        temp_env::with_var("HOSTNAME", Some(hostname.as_str()), || {
+            let name = pool_application_name(PoolRole::Indexer);
+
+            assert_eq!(name.len(), 63);
+            assert!(name.starts_with("bloklid-indexer@hhh"));
+        });
+    }
+
+    #[test]
     fn test_partial_subscription_config() {
         // Only set event_bus_capacity, other fields should use defaults
         let config = r#"
@@ -1193,7 +2045,46 @@ mod tests {
         let cfg = res.unwrap();
         assert_eq!(cfg.indexer.subscription.event_bus_capacity, 500);
         assert_eq!(cfg.indexer.subscription.shutdown_signal_capacity, 10); // Default
-        assert_eq!(cfg.indexer.subscription.batch_size, 100); // Default
+    }
+
+    #[test]
+    fn test_partial_safe_tx_prefetch_config() {
+        // Only set batch_size; concurrency must fall back to its default.
+        let config = r#"
+         [indexer.safe_tx_prefetch]
+         batch_size = 32
+         [database]
+         type = "sqlite"
+         index_path = ":memory:"
+         logs_path = ":memory:"
+     "#;
+        let res: Result<Config, _> = toml::from_str(config);
+        assert!(res.is_ok(), "Should allow partial prefetch config: {:?}", res.err());
+
+        let cfg = res.unwrap();
+        assert_eq!(cfg.indexer.safe_tx_prefetch.batch_size, 32);
+        assert_eq!(cfg.indexer.safe_tx_prefetch.concurrency, 8); // Default
+    }
+
+    #[test]
+    fn test_safe_tx_prefetch_config_rejects_unknown_fields() {
+        // `SafeTxPrefetchConfig` is `deny_unknown_fields`, so a misspelled key must fail loudly
+        // rather than being ignored and leaving the setting at its default.
+        let config = r#"
+         [indexer.safe_tx_prefetch]
+         batch_size = 32
+         concurrancy = 4
+         [database]
+         type = "sqlite"
+         index_path = ":memory:"
+         logs_path = ":memory:"
+     "#;
+        let res: Result<Config, _> = toml::from_str(config);
+        let error = res.expect_err("an unknown prefetch field must be rejected").to_string();
+        assert!(
+            error.contains("concurrancy"),
+            "error should name the offending key: {error}"
+        );
     }
 
     #[test]

@@ -110,7 +110,7 @@ To push daemon telemetry to an OpenTelemetry collector, configure the `[telemetr
 
 ## Testing
 
-Blokli has comprehensive test coverage for temporal queries, blockchain reorganization handling, subscriptions, and edge cases.
+Blokli has comprehensive test coverage for state history, blockchain reorganization handling, subscriptions, and edge cases.
 
 ### Quick Test Commands
 
@@ -119,7 +119,7 @@ Blokli has comprehensive test coverage for temporal queries, blockchain reorgani
 just test
 
 # Run specific package tests
-just test-package blokli-db             # Database and temporal query tests
+just test-package blokli-db             # Database and state history tests
 just test-package blokli-chain-indexer  # Indexer and reorg handling tests
 
 # Run tests with debug output (single-threaded, shows println!)
@@ -193,11 +193,11 @@ Blokli implements a temporal database system for tracking blockchain state chang
 
 ### Key Features
 
-- **Temporal Queries**: Query state at any point in blockchain history using `(block, tx_index, log_index)` positions
+- **State History**: Every state change is stored with its `(block, tx_index, log_index)` position
 - **Reorg Handling**: Preserves audit trail during blockchain reorganizations with corrective states
 - **Never-Delete Principle**: Historical data never deleted, only corrective states added
-- **Position Ordering**: Lexicographic ordering ensures correct temporal queries
-- **Performance**: Efficient point-in-time queries using database indexes
+- **Position Ordering**: Lexicographic ordering of positions determines the latest state
+- **Performance**: Latest-state lookups use indexed position columns
 
 ## Repository Layout
 
@@ -233,9 +233,14 @@ To generate a template configuration file:
 bloklid generate-config config.toml
 ```
 
-For fast-sync bootstrap, configure `indexer.fast_sync = true`, `indexer.enable_logs_snapshot = true`, and `indexer.logs_snapshot_url` to a
-`.tar.xz` archive that contains `hopr_logs.sql`. On an empty node, `bloklid` imports that file into the raw logs tables, rebuilds derived
-state locally, and then resumes normal RPC catch-up from the snapshot end. If the configured snapshot restore fails, startup fails.
+For fast-sync bootstrap, configure `indexer.fast_sync = true`, `indexer.enable_logs_snapshot = true`, `indexer.logs_snapshot_url` to a
+`.tar.xz` archive that contains `hopr_logs.sql`, and `indexer.logs_snapshot_sha256` to that archive's SHA-256 digest. On an empty node,
+`bloklid` imports that file into the raw logs tables, rebuilds derived state locally, and then resumes normal RPC catch-up from the snapshot
+end. If the configured snapshot restore fails, startup fails.
+
+`indexer.logs_snapshot_sha256` is required whenever `indexer.enable_logs_snapshot = true` or `indexer.logs_snapshot_url` is set, and startup
+fails without it. Use the archive's SHA-256 digest (for example from `sha256sum logs-snapshot.tar.xz`); a tampered or swapped archive is
+rejected before extraction.
 
 For a complete example with comments, see [`bloklid/example-config.toml`](bloklid/example-config.toml). Duration values use human-readable
 syntax such as `500ms`, `15s`, and `1m`.
@@ -255,13 +260,15 @@ priority over their canonical database aliases when both are set. Boolean enviro
 
 #### Root Configuration
 
-| Config Key                 | Default                 | Environment Variable              | Description                                                               |
-| :------------------------- | :---------------------- | :-------------------------------- | :------------------------------------------------------------------------ |
-| `data_directory`           | `data`                  | `BLOKLI_DATA_DIRECTORY`           | Directory for daemon data                                                 |
-| `network`                  | `jura-dev`              | `BLOKLI_NETWORK`                  | `jura-dev`, `jura-prod`, or `anvil-localhost` (`localhost` is an alias)   |
-| `rpc_url`                  | `http://localhost:8545` | `BLOKLI_RPC_URL`                  | Chain JSON-RPC endpoint                                                   |
-| `max_rpc_requests_per_sec` | `100`                   | `BLOKLI_MAX_RPC_REQUESTS_PER_SEC` | Maximum request rate; `0` means unlimited                                 |
-| `max_block_range`          | `10000`                 | `BLOKLI_MAX_BLOCK_RANGE`          | Ceiling for adaptive `eth_getLogs` ranges; `0` auto-discovers up to 10000 |
+| Config Key                     | Default                 | Environment Variable                  | Description                                                                                                               |
+| :----------------------------- | :---------------------- | :------------------------------------ | :------------------------------------------------------------------------------------------------------------------------ |
+| `data_directory`               | `data`                  | `BLOKLI_DATA_DIRECTORY`               | Directory for daemon data                                                                                                 |
+| `network`                      | `jura-dev`              | `BLOKLI_NETWORK`                      | `jura-dev`, `jura-prod`, or `anvil-localhost` (`localhost` is an alias)                                                   |
+| `rpc_url`                      | `http://localhost:8545` | `BLOKLI_RPC_URL`                      | Chain JSON-RPC endpoint                                                                                                   |
+| `rpc_ws_url`                   | derived from `rpc_url`  | `BLOKLI_RPC_WS_URL`                   | WebSocket endpoint for `newHeads`. The default is `rpc_url` with `http(s)` replaced by `ws(s)`                            |
+| `max_rpc_requests_per_sec`     | `100`                   | `BLOKLI_MAX_RPC_REQUESTS_PER_SEC`     | Hard cap on RPC requests per second (token bucket, retries count); `0` means unlimited                                    |
+| `max_block_range`              | `10000`                 | `BLOKLI_MAX_BLOCK_RANGE`              | Ceiling for adaptive `eth_getLogs` ranges; `0` auto-discovers up to 10000                                                 |
+| `block_range_reprobe_interval` | `100`                   | `BLOKLI_BLOCK_RANGE_REPROBE_INTERVAL` | Successful `eth_getLogs` requests spanning the full reduced range before a larger range is probed again; `0` never probes |
 
 The daemon also requires a `[database]` table or equivalent database environment variables.
 
@@ -285,15 +292,20 @@ fields. SQLite uses separate index and raw-log databases.
 
 #### Indexer Configuration
 
-| Config Key                                      | Default | Environment Variable                                   | Description                                           |
-| :---------------------------------------------- | :------ | :----------------------------------------------------- | :---------------------------------------------------- |
-| `indexer.fast_sync`                             | `true`  | `BLOKLI_INDEXER_FAST_SYNC`                             | Enables the fast initial synchronization path         |
-| `indexer.enable_logs_snapshot`                  | `false` | `BLOKLI_INDEXER_ENABLE_LOGS_SNAPSHOT`                  | Restores raw logs from a snapshot before catch-up     |
-| `indexer.enable_safe_indexing`                  | `false` | `BLOKLI_INDEXER_ENABLE_SAFE_INDEXING`                  | Indexes Safe events after Safe discovery              |
-| `indexer.logs_snapshot_url`                     | unset   | `BLOKLI_INDEXER_LOGS_SNAPSHOT_URL`                     | URL of a `.tar.xz` archive containing `hopr_logs.sql` |
-| `indexer.subscription.event_bus_capacity`       | `1000`  | `BLOKLI_INDEXER_SUBSCRIPTION_EVENT_BUS_CAPACITY`       | Channel-event bus capacity                            |
-| `indexer.subscription.shutdown_signal_capacity` | `10`    | `BLOKLI_INDEXER_SUBSCRIPTION_SHUTDOWN_SIGNAL_CAPACITY` | Shutdown signal buffer capacity                       |
-| `indexer.subscription.batch_size`               | `100`   | `BLOKLI_INDEXER_SUBSCRIPTION_BATCH_SIZE`               | Historical subscription query batch size              |
+| Config Key                                      | Default | Environment Variable                                   | Description                                            |
+| :---------------------------------------------- | :------ | :----------------------------------------------------- | :----------------------------------------------------- |
+| `indexer.fast_sync`                             | `true`  | `BLOKLI_INDEXER_FAST_SYNC`                             | Enables the fast initial synchronization path          |
+| `indexer.enable_logs_snapshot`                  | `false` | `BLOKLI_INDEXER_ENABLE_LOGS_SNAPSHOT`                  | Restores raw logs from a snapshot before catch-up      |
+| `indexer.logs_snapshot_url`                     | unset   | `BLOKLI_INDEXER_LOGS_SNAPSHOT_URL`                     | URL of a `.tar.xz` archive containing `hopr_logs.sql`  |
+| `indexer.logs_snapshot_sha256`                  | unset   | `BLOKLI_INDEXER_LOGS_SNAPSHOT_SHA256`                  | SHA-256 hex digest of the archive (required with URL)  |
+| `indexer.head_tracking.head_subscription`       | `true`  | `BLOKLI_INDEXER_HEAD_TRACKING_HEAD_SUBSCRIPTION`       | Uses `newHeads` over WebSocket. `false` forces polling |
+| `indexer.head_tracking.head_poll_interval`      | `1s`    | `BLOKLI_INDEXER_HEAD_TRACKING_HEAD_POLL_INTERVAL`      | Polling interval for the head source fallback          |
+| `indexer.confirmation.mode`                     | `depth` | `BLOKLI_INDEXER_CONFIRMATION_MODE`                     | `depth`, `safe_or_depth`, `safe` or `finalized`        |
+| `indexer.confirmation.depth`                    | network | `BLOKLI_INDEXER_CONFIRMATION_DEPTH`                    | Blocks behind the latest block in depth-based modes    |
+| `indexer.confirmation.max_safe_gap`             | `32`    | `BLOKLI_INDEXER_CONFIRMATION_MAX_SAFE_GAP`             | Minimum gap from latest to safe that degrades FCR      |
+| `indexer.confirmation.verify_finalized`         | `true`  | `BLOKLI_INDEXER_CONFIRMATION_VERIFY_FINALIZED`         | Re-checks indexed logs. Needs a `finalized` block      |
+| `indexer.subscription.event_bus_capacity`       | `1000`  | `BLOKLI_INDEXER_SUBSCRIPTION_EVENT_BUS_CAPACITY`       | Channel-event bus capacity                             |
+| `indexer.subscription.shutdown_signal_capacity` | `10`    | `BLOKLI_INDEXER_SUBSCRIPTION_SHUTDOWN_SIGNAL_CAPACITY` | Shutdown signal buffer capacity                        |
 
 #### API Configuration
 
@@ -303,19 +315,52 @@ fields. SQLite uses separate index and raw-log databases.
 | `api.bind_address`                    | `127.0.0.1:8080` | `BLOKLI_API_BIND_ADDRESS`                    | API listen address                            |
 | `api.playground_enabled`              | `false`          | `BLOKLI_API_PLAYGROUND_ENABLED`              | Enables GraphQL Playground                    |
 | `api.gas_multiplier`                  | `1.0`            | `BLOKLI_API_GAS_MULTIPLIER`                  | Finite EIP-1559 fee multiplier, minimum `1.0` |
+| `api.min_priority_fee_per_gas`        | `100`            | `BLOKLI_API_MIN_PRIORITY_FEE_PER_GAS`        | Minimum priority fee in wei                   |
+| `api.max_priority_fee_per_gas`        | `1000000000`     | `BLOKLI_API_MAX_PRIORITY_FEE_PER_GAS`        | Maximum priority fee in wei (1 gwei)          |
+| `api.min_max_fee_per_gas`             | `500000000`      | `BLOKLI_API_MIN_MAX_FEE_PER_GAS`             | Minimum max fee in wei (0.5 gwei)             |
+| `api.max_max_fee_per_gas`             | `1000000000`     | `BLOKLI_API_MAX_MAX_FEE_PER_GAS`             | Maximum max fee in wei (1 gwei)               |
+| `api.base_fee_headroom_factor`        | `8.0`            | `BLOKLI_API_BASE_FEE_HEADROOM_FACTOR`        | Base fee multiple in max fee, minimum `1.0`   |
 | `api.max_query_depth`                 | `8`              | —                                            | Maximum GraphQL nesting depth                 |
 | `api.max_query_complexity`            | `500`            | —                                            | Maximum GraphQL complexity budget             |
+| `api.database_max_connections`        | `10`             | —                                            | Size of the API's own PostgreSQL pool         |
+| `api.max_concurrent_snapshots`        | `8`              | —                                            | Subscription snapshots loaded at once         |
+| `api.snapshot_queue_timeout`          | `10s`            | —                                            | Longest wait for a snapshot load slot         |
+| `api.transactions.unmined_timeout`    | `45s`            | `BLOKLI_API_TRANSACTIONS_UNMINED_TIMEOUT`    | Unmined time before a transaction times out   |
 | `api.sse_keepalive.enabled`           | `true`           | `BLOKLI_API_SSE_KEEPALIVE_ENABLED`           | Enables SSE keep-alive events                 |
 | `api.sse_keepalive.interval`          | `15s`            | `BLOKLI_API_SSE_KEEPALIVE_INTERVAL`          | Keep-alive interval                           |
-| `api.sse_keepalive.text`              | `keep-alive`     | `BLOKLI_API_SSE_KEEPALIVE_TEXT`              | Keep-alive payload                            |
 | `api.health.max_indexer_lag`          | `10`             | `BLOKLI_API_HEALTH_MAX_INDEXER_LAG`          | Maximum finality-adjusted lag for readiness   |
 | `api.health.timeout`                  | `5s`             | `BLOKLI_API_HEALTH_TIMEOUT`                  | Readiness query timeout                       |
 | `api.health.readiness_check_interval` | `60s`            | `BLOKLI_API_HEALTH_READINESS_CHECK_INTERVAL` | Cached readiness refresh interval             |
 
 GraphQL subscriptions stream over SSE and send periodic keep-alive events to prevent idle connection timeouts. Keep-alive is enabled by
-default with a 15s interval and `keep-alive` payload, and can be customized via the `api.sse_keepalive.*` settings. `api.gas_multiplier`
-(default `1.0`, minimum `1.0`) scales `chainInfo.maxFeePerGas` and `chainInfo.maxPriorityFeePerGas` (rounded up to whole wei).
+default with a 15s interval, and can be customized via the `api.sse_keepalive.*` settings. `api.gas_multiplier` (default `1.0`, minimum
+`1.0`) scales the base fee and tip estimates behind `chainInfo.maxFeePerGas` and `chainInfo.maxPriorityFeePerGas` (rounded up to whole wei).
 `chainInfo.gasPrice` is not scaled.
+
+`chainInfo.maxPriorityFeePerGas` is the scaled recent median tip from `eth_feeHistory`, clamped to `api.min_priority_fee_per_gas` and
+`api.max_priority_fee_per_gas`. `chainInfo.maxFeePerGas` is that tip plus the scaled next-block base fee times
+`api.base_fee_headroom_factor`, raised to `api.min_max_fee_per_gas` and capped at `api.max_max_fee_per_gas`, so the effective base fee
+headroom is `api.gas_multiplier` times `api.base_fee_headroom_factor`. If `eth_feeHistory` is unavailable, the latest block's base fee and
+the node's tip estimate (`eth_maxPriorityFeePerGas`, or `eth_gasPrice` minus the base fee) are used instead, with the same formulas and
+bounds. The cap and ceiling are applied after the multiplier and always win. If `api.max_max_fee_per_gas` is below the scaled next-block
+base fee, the capped max fee could not be included in the next block, so `chainInfo` returns no `maxFeePerGas` and `maxPriorityFeePerGas`
+(null) until the base fee drops. Nodes pay base fee plus tip, not the max fee; the balance they reserve is gas limit times max fee, which
+`api.max_max_fee_per_gas` bounds.
+
+The tip floor `api.min_priority_fee_per_gas` is paid in full on every transaction, so it should stay near the real minimum (default `100`
+wei); the max fee floor and ceiling, the headroom factor and the tip cap are caps that are paid only when the base fee or market tip
+actually reaches them.
+
+Upgrading: the tip cap and the max fee ceiling both default to `1000000000` wei (the tip cap was `50000000` before), and startup fails when
+a floor is above its ceiling. A configuration that sets `api.min_priority_fee_per_gas` or `api.min_max_fee_per_gas` above `1000000000` (for
+example `2000000000`) must either lower the floor, or set `api.max_priority_fee_per_gas` and `api.max_max_fee_per_gas` at or above the
+floors. In TOML set the keys under `[api]`, as environment variables set `BLOKLI_API_MAX_PRIORITY_FEE_PER_GAS` and
+`BLOKLI_API_MAX_MAX_FEE_PER_GAS`, and in Helm set `config.api.maxPriorityFeePerGas` and `config.api.maxMaxFeePerGas`.
+
+`api.transactions.unmined_timeout` now defaults to `45s` (it was `300s`): 9 Gnosis blocks, three times the finality window, so the unmined
+diagnosis is available before the connector gives up after 30s (normal transactions) or 60s (tickets). Set
+`api.transactions.unmined_timeout` (`BLOKLI_API_TRANSACTIONS_UNMINED_TIMEOUT`, Helm `config.api.transactions.unminedTimeout`) to keep a
+longer window.
 
 #### Telemetry Configuration
 

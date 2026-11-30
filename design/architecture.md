@@ -122,6 +122,8 @@ BlokliChain
 
 - **Indexer Process**: Continuous blockchain event ingestion with finality awareness
 - **TransactionMonitor Process**: Background transaction confirmation tracking and status updates
+  - Retains completed transaction results only for a bounded in-memory retention window, while preserving all pending transactions until
+    they reach a terminal outcome
 
 ### 3. Indexer - Blockchain Event Processing
 
@@ -180,8 +182,17 @@ RPC Endpoint
 
 - **Fast Sync**: Downloads an archive containing `hopr_logs.sql`, imports the raw logs tables, rebuilds derived state locally, and then
   catches up over RPC from the snapshot watermark for faster initial sync
-- **Finality Awareness**: Only processes blocks after configured confirmation count to avoid reorg complications
+- **Finality Awareness**: Processes blocks only up to the confirmed tip of the configured confirmation rule. The indexer indexes
+  fast-confirmed blocks as soon as the chain reports them. Depth-based deployments keep their fixed wait
+- **Chain Tip Tracking**: One background task reads the chain head, derives the confirmed block and publishes it with the health of the Fast
+  Confirmation Rule (FCR). FCR is a consensus client feature that reports the fast-confirmed `safe` block
 - **Reorg Handling**: Detects blockchain reorganizations by tracking block hashes and marks affected logs as removed
+- **Post-Finality Verification**: Re-checks each block that the indexer indexed before it was final, after the chain reports it as final. It
+  fetches the logs of the finalized range again through the same endpoint and compares them with the stored logs. If a second comparison
+  finds the same difference, the indexer halts, the service reports not ready, and a metric counts the event. The indexer retries a failed
+  fetch on the next tip update. The check has three limits: operators can disable it, it stays idle while the endpoint reports no finalized
+  block, and canonical logs of Safe contracts that the indexer discovers at runtime are exempt from the missing-from-store check. The check
+  still verifies stored Safe logs strictly.
 - **Watermark Tracking**: Maintains precise last processed position using (block, tx_index, log_index) triplet for exact resume capability
 - **Dual Database Support**: Separates logs (high write volume) from indexed state (frequent reads) to reduce contention
 
@@ -236,9 +247,8 @@ The database implements an event sourcing pattern with temporal versioning:
 
 **Database Views** (for efficient current-state access):
 
-- **account_current**: Returns one row per account with the latest `account_state`, using `ROW_NUMBER()` window function partitioned by
-  account ID and ordered by position tuple descending
-- **channel_current**: Returns one row per channel with the latest `channel_state`, using the same window function pattern
+- **account_current**: Returns one row per account with the latest `account_state`, using a position-ordered correlated lookup
+- **channel_current**: Returns one row per channel with the latest `channel_state`, using the same lookup pattern
 
 These views shift the "latest state" selection logic into the database engine, replacing application-level `ORDER BY ... LIMIT 1`
 subqueries. They simplify query code and enable the database to optimize current-state retrieval internally.
@@ -261,12 +271,21 @@ contention in SQLite's locking model.
 
 - **Event Sourcing**: State tables maintain complete version history with position-based ordering
 - **Temporal Queries**: Query state at any historical point using position coordinates
+- **Lookup Indexes**: State history indexes support both latest-state resolution and common identity predicates such as Safe-address filters
 - **Optimistic Locking**: Position-based unique constraints prevent duplicate event processing
 - **Binary Storage**: Large integers stored as binary to preserve full precision across language boundaries
 - **Watermark Pattern**: Tracks exact last processed position for reliable resume after restarts
 
 **SeaORM Integration**: The database layer uses SeaORM for type-safe database access with auto-generated entity models, migration
 management, and connection pooling. The trait-based design allows transaction-agnostic APIs.
+
+**Connection Pools**: On PostgreSQL one process holds two pools: one for the indexer and everything else that writes chain state, and one
+for the queries and subscriptions of the API server. They are sized independently, so a burst of queries or subscriptions can exhaust only
+the API pool and never takes a connection the indexer needs to keep up with the chain. Transaction submission and monitoring are the
+exception: their Safe and channel lookups are short single-row reads through the indexer's pool. Each pool reports its role and host to
+PostgreSQL as its application name, which makes its backends attributable. SQLite and in-memory databases keep a single shared set of
+connections. The indexer repeats a failed read that precedes a block's writes a few times before it gives up, so a short database outage
+does not end the process.
 
 ### 5. GraphQL API Server
 
@@ -330,7 +349,7 @@ The schema is organized into three root types following GraphQL best practices:
 
 - Fire-and-forget: Returns transaction hash immediately, no tracking
 - Async: Returns UUID for status tracking, background monitoring
-- Sync: Waits for blockchain confirmations before returning
+- Sync: Waits for the configured or requested number of confirmations before returning
 
 **Subscription Operations** (via SSE):
 
@@ -338,7 +357,7 @@ The schema is organized into three root types following GraphQL best practices:
 - Channel updates: Real-time changes to payment channel states
 - Safe deployments: Real-time notifications when new Safe contracts are deployed
 - Safe token approvals: Current wxHOPR allowance to Channels from RPC, followed by matching committed Approval updates
-- Network topology: Opened channel graph updates for routing decisions
+- Network topology: Opened channel graph updates for routing decisions, resumable from a cursor
 - Service registry updates: snapshot-first streams of entries, service types and registry-wide configuration followed by live changes
 - Transaction updates: Status changes for submitted transactions
 - Curvy events: Historical-to-live streams for pending notes, committed notes, and committed nullifiers
@@ -356,6 +375,12 @@ strings preserve the same full precision and currency format as balance and allo
 the snapshot because current RPC state can be ahead of finalized indexing; consumers must re-read current allowance before acting. Initial
 RPC failures are returned to the client. Lag returns an explicit error and terminates the stream, while reorganization and channel closure
 also terminate it, including reorganization during the initial read. Reconnecting starts with a fresh snapshot.
+
+The opened channel graph subscription is resumable. Every entry it sends after the snapshot, and the last snapshot entry, carries a cursor:
+the chain position of the channel state it describes. A client that reconnects passes its last cursor and receives, instead of the snapshot
+of open channels, the latest state of every channel that changed after that position, closed channels included and oldest change first,
+followed by live changes. Channel state history is append-only (reorganizations add correcting states at a later position), so a cursor
+stays valid. This keeps a client from missing a closure while it was disconnected, which a snapshot of open channels cannot show.
 
 **Error Handling**: Uses GraphQL union types to return domain-specific error types (InvalidAddressError, ContractNotAllowedError, etc.)
 alongside success types, providing structured error responses with codes and context.
@@ -388,13 +413,22 @@ transaction signatures are verified by Ethereum consensus—only successfully mi
 recovered from the transaction's ECDSA signature by the blockchain itself.
 
 **Configuration Parameters**: The RPC layer is configured with network-specific parameters including chain ID, contract addresses, expected
-block time for polling intervals, transaction polling configuration, finality depth, and a maximum block range ceiling for log fetching.
+block time for polling intervals, transaction polling configuration, the confirmation rule and depth, and a maximum block range ceiling for
+log fetching.
 
 **Adaptive Log Range Discovery**: The configured log block range is a ceiling, not a fixed request size. The RPC layer treats real
 `eth_getLogs` requests as observations: it starts with the ceiling, records successful ranges, records rejected ranges, and uses binary
-search to converge on the largest working range. Once a stable range is found, it is reused continuously. If the endpoint later rejects that
-stable range, the previous result is discarded and the same request-driven search moves downward again. If even single-block log requests
-are rejected, the RPC layer stays in single-block mode and surfaces the underlying RPC error while warning that this mode is very slow.
+search to converge on the largest working range. Endpoints report oversized ranges in many ways (dedicated error codes, HTTP 413, gateway
+timeouts, generic server errors), so a failed multi-block request is treated as a rejection and retried with a smaller range instead of
+failing the indexer when it used the full current range or was larger than any range known to work. A failed smaller request within the
+proven range, such as one near the chain head, is first retried unchanged: if it succeeds, the failure was transient and the range is kept;
+if it fails again, it is treated as a rejection. Either way the indexer's failure handling is not involved. A failure that persists down to
+a single block indicates an outage and restarts the discovery from the ceiling instead of leaving the range at a single block. Once a stable
+range is found, it is reused continuously. If the endpoint later rejects that stable range, for example because a region of the chain
+contains many logs, the previous result is discarded and the same request-driven search moves downward again. A stable range below the
+configured ceiling is periodically probed upward again, keeping it as the known-good lower bound, so the range recovers after a dense region
+or a transient failure. If even single-block log requests are rejected with a range limit error, the RPC layer uses single-block mode until
+the next upward probe and surfaces the underlying RPC error while warning that this mode is very slow.
 
 **Retry Strategy**: Implements exponential backoff with jitter for transient failures, distinguishes between retryable errors (network, rate
 limit) and non-retryable errors (invalid transaction), and respects rate limits through request throttling.
@@ -414,8 +448,15 @@ selectors against permitted operations. Prevents submission of malicious or unin
 2. **Async Mode**: Submits transaction, stores record with generated UUID, returns immediately. Background monitor tracks confirmation.
    Suitable for most applications needing status tracking.
 
-3. **Sync Mode**: Submits transaction and waits for specified number of confirmations before returning. Highest certainty, suitable for
-   critical operations requiring immediate confirmation.
+3. **Sync Mode**: Submits a transaction and waits before it returns. It waits until the current confirmation height of the chain tip tracker
+   reaches the receipt block. As an alternative, the caller can request a number of blocks. In that count, the inclusion block is the first
+   block. Without an explicit depth, sync mode uses the same confirmation rule as the indexer. Thus callers get the same latency gain. The
+   sync call and the indexer share that rule, but this is not an end-to-end guarantee against reorganization. The wait restarts only when
+   the height falls below the receipt block or becomes unknown. A drop that stays at or above the receipt block does not restart it. The
+   wait reads the receipt again at each poll interval. Thus, if a reorganization moves the transaction to another block, the wait follows
+   the new inclusion block. If a receipt lookup fails temporarily, the wait retries it until the confirmation deadline. It does not report
+   the accepted transaction as failed. In a mode other than finalized, a later reorganization can still invalidate a block that the rule
+   confirmed.
 
 **TransactionStore**: In-memory storage using concurrent hash map (DashMap) for thread-safe access. Tracks transaction records with UUID
 identifiers, maintains status lifecycle, and provides query interface for GraphQL resolvers.
@@ -465,6 +506,12 @@ guaranteeing no events are emitted between reading watermark and subscribing.
 
 **Guarantee**: No events can be missed between reading the watermark and subscribing to the event bus, ensuring complete event delivery to
 all subscriptions.
+
+**Bounded Reads**: Block processing waits for every holder of the read lock, so a database read made while holding it is bounded in time. A
+read that cannot complete, for instance because no connection is free, fails the request instead of holding up the indexer.
+
+**Reorganization Epoch**: The IndexerState counts the reorganizations it has signaled. The indexer returns to block numbers it has already
+indexed when it handles one, so a block number alone does not identify a state of the index; the block together with the epoch does.
 
 **Event Types**: The event bus carries structured variants for account, channel, balance, Safe, ticket, transaction, and Curvy changes.
 Curvy variants contain one normalized non-padding note or nullifier and its complete chain position. Subscribers select the variants
@@ -570,6 +617,16 @@ Client receives structured account data with all related entities
 flexibility. Current state is retrieved via the `account_current` view, which encapsulates the "latest by position" logic in the database
 layer.
 
+**Batched Chain Key Lookups**: A client can ask for many accounts in one request by repeating the account query once per chain key, and the
+API resolves those lookups concurrently. Lookups that filter by chain key alone are therefore collected for a very short window and served
+together, by one read of the accounts and one read of their announcements, whatever the number of lookups. The window spans requests, so
+parallel requests that arrive together share a batch too. Nothing is cached between batches, so every lookup reads the current state. The
+trade-offs: a lookup waits up to the length of the window, and a failed batch fails every lookup in it. Lookups that combine several filters
+are not batched.
+
+Channel lookups that filter by safe address alone are batched the same way: one read resolves the accounts of every safe in the batch, and
+one read fetches the channels of all those accounts.
+
 **Required Filters**: To prevent exposing entire account database, at least one identity filter (keyid, packet_key, or chain_key) must be
 provided. This protects against excessive data exposure.
 
@@ -615,6 +672,23 @@ synchronization prevents gaps or duplicates between phases.
 
 **Phase 1 Ordering**: The historical snapshot emits entries in randomized order. Clients must not rely on any specific ordering of Phase 1
 results. Reconnecting clients will receive entries in a different order each time.
+
+**Snapshot Admission**: Loading a snapshot is the most expensive part of a subscription, and clients tend to subscribe together, for example
+all at once after a restart. The number of snapshots loaded from the database at the same time is therefore limited by a configurable bound.
+The bound is not enforced against the size of the API pool: the default is below it, the operator keeps it below so that queries always find
+a free connection, and a setting at or above the pool size is warned about at startup. Further loads wait their turn. A Curvy history is
+read in pages, and each page counts against the same limit only while it is loaded; its rows are handed to the client after the page load
+has finished. A subscription that waits too long ends: one that loads its snapshot before the stream starts returns a timeout error, while
+`channelUpdated`, `openedChannelGraphUpdated` and `accountUpdated` end their stream without an error payload. The timeout is logged and
+counted in `blokli_errors_total`, and clients are expected to reconnect with jittered backoff.
+
+**Shared Snapshots**: The unfiltered channel graph snapshot and the unfiltered account snapshot are loaded once per indexed watermark and
+shared by every subscription that starts at that watermark, so a burst of such subscriptions costs one load rather than one per client. A
+snapshot is identified by the reorganization epoch and the whole watermark (block, transaction and log index) it was read at. The number of
+blocks whose indexed-block update failed after their writes completed is part of that identification too. That keeps a snapshot from being
+served for a different point: after a reorganization the indexer reaches the same block number again with different content, and within a
+block each later transaction or log can change it further. Each subscription still receives its entries in its own random order, followed by
+every change after its own watermark. Filtered and resumed subscriptions load their own snapshot.
 
 **SSE Streaming**: Server-Sent Events provide one-way streaming from server to client over HTTP. Each event is a JSON-encoded GraphQL
 response. Periodic keep-alive events keep idle connections from timing out while the stream stays open.
@@ -720,7 +794,7 @@ Blockchain RPC
       ▼
 ┌─────────────────┐
 │  Block Indexer  │
-│  - Fetch blocks │  Streams blocks respecting finality depth
+│  - Fetch blocks │  Streams blocks respecting the confirmed tip
 │  - Decode logs  │  Applies filter sets for HOPR contracts
 └─────────────────┘
       │
@@ -785,23 +859,17 @@ Historical catch-up uses a phased strategy instead of a single monolithic filter
 - Safe-address filters are intentionally excluded during this pass.
 - New Safes found during historical sync are recorded in the database, but do not trigger live filter refreshes yet.
 
-**Phase 2: Safe Backfill**
+**Phase 2: Continuous Mode**
 
-- After the discovery pass reaches the current historical head, the indexer runs a second historical pass using only address-scoped Safe
-  filters for the Safes already known in the database.
-- This phase reconstructs Safe-specific history such as setup, owner changes, threshold changes, and execution activity without broad
-  topic-only Safe scans.
-- Historical phase finalization updates log checksums and advances the persisted indexer position only after the phase completes.
-
-**Phase 3: Continuous Mode**
-
-- Once both historical phases complete, the indexer switches to continuous streaming mode.
+- Historical phase finalization updates log checksums and advances the persisted indexer position, then the indexer switches to continuous
+  streaming mode.
 - Continuous mode combines the static HOPR contract filters with the current Safe-address filters.
-- When a new Safe is discovered in continuous mode, the indexer performs a targeted backfill for that Safe on the discovery block, then
-  refreshes the active Safe filter set from the next block onward.
+- At the switch, owners and threshold of all known Safes are read from the chain (pinned at the last processed block) while the stream
+  already runs.
+- When a new Safe is discovered in continuous mode, its owners and threshold are read pinned at the discovery block, then the active Safe
+  filter set is refreshed from the next block onward.
 
-This split reduces the cost of historical syncing on Safe-heavy chains by avoiding repeated filter refreshes and repeated Safe backfills
-while the indexer is still catching up.
+Historical sync therefore only discovers Safes and never scans Safe logs.
 
 ### Transaction Submission Flow
 
@@ -904,7 +972,8 @@ Database operations:
         * Chain key (owner)
         * Event position (block, tx_index, log_index)
     ↓
-Publish SafeDeployed event to IndexerState event bus
+Publish SafeDeployed event to IndexerState event bus (for a Safe discovered while synced, only once its first
+owner snapshot is stored, so subscribers see the owners and threshold)
     ↓
 GraphQL safeDeployed subscription receives event:
     - Queries database for full Safe details
@@ -922,8 +991,9 @@ Clients can query Safe contracts through three methods:
    failed redemption amounts and counts for the selected Safe and/or node
 
 Successful ticket redemptions update a dedicated aggregate table keyed by `(safe_address, node_address)` during `ChannelBalanceDecreased`
-processing. Failed Safe module ticket redemptions update the same aggregate table only by incrementing aggregate counters and amounts when
-the indexer observes `ExecutionFromModuleFailure` and decodes the rejected outer transaction as a `redeemTicket` call. Query behavior is:
+processing. The rejection counters and amounts (`rejectionCount`, `rejectedAmount`) are deprecated: the indexer no longer subscribes to
+`ExecutionFromModuleFailure` (it required one `eth_getTransactionByHash` call per event), so they stay at 0 for newly built indexes. Values
+written by earlier versions remain in existing databases. Query behavior is:
 
 - safe-only filter aggregates all rows for that safe
 - node-only filter aggregates all rows for that node
@@ -936,22 +1006,35 @@ The unique constraint on `(deployed_block, deployed_tx_index, deployed_log_index
 
 **Safe Contract Event Indexing**:
 
-In addition to HOPR contract events, the indexer subscribes to the Safe event topics `SafeSetup`, `AddedOwner`, `RemovedOwner`,
-`ChangedThreshold`, `ExecutionSuccess`, `ExecutionFailure`, and `ExecutionFromModuleFailure` through address-scoped filters built from the
-current set of indexed Safe contracts. Unknown Safe addresses are not streamed globally.
+Safe owners and threshold are not rebuilt from Safe logs. Historical sync only discovers Safes (stake factory, node-safe registry, v3 CSV
+preseed) and requests no Safe event topics.
 
-When a Safe becomes known during block processing, the indexer refreshes its Safe-address filter set and performs a targeted RPC backfill
-for the discovery block so setup and owner-management events emitted earlier in that same block are still indexed. Historical Safe backfill
-for already-known Safes is also run as a dedicated sync phase using the current indexed Safe address set.
+- At every switch to continuous mode (including each restart) the indexer lists the Safes without a snapshot at the last processed block and
+  hands them to a background refresh task. The task only performs RPC reads (batched through Multicall3 where deployed, otherwise bounded
+  concurrent calls; bounded batch size and concurrency; pinned at the latest processed block and re-pinned on pruned-state errors) and sends
+  the results to the indexing loop, which stores them between blocks. The task never touches the database.
+- Block processing never calls the RPC node while its database transaction is open. A Safe discovered live, and an owner or threshold event
+  of a Safe without a snapshot, only report the Safe and the block to the refresh task; the event is skipped, and the task reads the Safe
+  pinned at or above that block.
+- A Safe that cannot be read (or whose result cannot be stored) is retried with backoff for the life of the indexer, on its own so a
+  gas-burning contract cannot fail the Safes it was batched with, with a long-tail interval for Safes that keep failing. The refresh task is
+  restarted (bounded) if it panics, and the indexer fails like for any other unrecoverable background failure if it cannot be kept alive.
+  The gauge `blokli_indexer_safe_owner_snapshots_pending` counts the Safes whose snapshot has been requested and not stored yet.
+- A read pinned before an owner or threshold event that has been processed since is dropped and re-read at a newer block, and a stored
+  snapshot is never replaced by an older one.
+- In continuous mode the indexer subscribes to `SafeSetup`, `AddedOwner`, `RemovedOwner` and `ChangedThreshold` through address-scoped
+  filters built from the indexed Safe contracts. Unknown Safe addresses are not streamed globally.
+- When a Safe becomes known while live, owners and threshold are read pinned at the discovery block and the Safe filter set is refreshed.
+- `hopr_safe_contract_state.owners_synced_block` is the block the snapshot is pinned at. Live owner and threshold events at or below it are
+  ignored; events above it are applied.
 
-Decoded Safe events are persisted into dedicated index tables:
+Current state tables:
 
-- `hopr_safe_owner_state` stores temporal owner membership changes
-- `safe_owner_current` exposes the current owner set
-- `hopr_safe_event` stores the shared event header and ordering metadata for all indexed Safe events
-- `hopr_safe_setup_event`, `hopr_safe_setup_owner`, `hopr_safe_owner_change_event`, `hopr_safe_threshold_change_event`, and
-  `hopr_safe_execution_event` store typed Safe event payloads without sparse nullable columns
-- `hopr_safe_threshold_state` stores temporal threshold state, and `safe_threshold_current` exposes the latest threshold per Safe
+- `hopr_safe_owner_state` holds one row per `(safe, owner)` with a position guard (older events are ignored). Removed owners stay as
+  `is_current_owner = false` so a replayed `AddedOwner` cannot revive them. `safe_owner_current` exposes the current owner set.
+- `hopr_safe_threshold_state` holds one row per Safe with the same guard, and `safe_threshold_current` exposes it.
+
+Reorgs do not revert owner and threshold rows written from orphaned blocks. The next snapshot refresh (next start) corrects them.
 
 ### Subscription Event Bus
 
@@ -1040,8 +1123,9 @@ buffered in the channel.
 
 **Overflow Handling**:
 
-Event channels use `async-broadcast` with bounded capacity. Slow subscribers that can't keep up will receive `RecvError::Lagged(n)` and skip
-old messages. This prevents fast producers from being blocked by slow consumers.
+Event channels use `async-broadcast` with bounded capacity so slow consumers do not block producers. When a subscriber falls behind, the
+server ends its stream. The client reconnects to receive a fresh snapshot or resume from its last processed position, avoiding silent loss
+of updates.
 
 **Reorg Safety**:
 
@@ -1254,7 +1338,7 @@ Lightweight deployment using SQLite with separated databases:
 - RPC endpoint rate limits and response latency
 - Database write throughput and transaction commit time
 - Event handler processing complexity per event type
-- Configured finality depth (confirmation blocks required)
+- Configured confirmation rule and depth
 
 **Optimization Strategies**:
 
@@ -1274,7 +1358,7 @@ minutes. Real-time indexing typically processes blocks within seconds of finalit
 
 - Required filters prevent full table scans and accidental exposure of entire dataset
 - Batch loading pattern for related entities reduces N+1 query problems
-- Temporal queries leverage indexed position columns for efficient lookups
+- Latest-state lookups at a watermark leverage indexed position columns
 - Account aggregation uses optimized join strategy with four separate queries
 - Database connection pooling amortizes connection overhead
 
@@ -1499,34 +1583,90 @@ Health check configuration:
 - `max_indexer_lag` - Maximum allowed lag before readiness fails
 - `timeout_ms` - Timeout for health check operations
 
+### Chain Tip Tracking and Confirmation Modes
+
+A single background task in the RPC layer owns the view of the chain tip. This task is the chain tip tracker (the tracker). It reads the
+latest, safe and finalized block numbers from the endpoint. It derives the confirmed block, also called the confirmed tip, from the
+configured rule. It publishes the result, together with the health of the Fast Confirmation Rule (FCR), on a watch channel. A watch channel
+holds only the latest value. The indexer and the readiness checks read that channel and never derive a confirmed height of their own.
+
+The tracker prefers a WebSocket `newHeads` subscription as its head source. Each new header starts one batched read of the safe and
+finalized headers. At that moment, the fork choice of the consensus client for that head is up to date. The tracker polls the same batch at
+a short fixed interval in three cases: the endpoint cannot serve the subscription, the subscription is disabled, or the socket goes silent.
+While it polls, the tracker reconnects in the background.
+
+At startup, a probe compares the chain identifier and the block hash of the first header with the HTTP endpoint. The probe detects
+disagreement at the probed block. It does not prove that both URLs lead to the same node. If the probe finds mismatched observations, or if
+the subscription is not supported, the tracker uses polling only. The tracker retries a connection failure with backoff.
+
+The confirmed block follows one of four rules:
+
+- `depth`: The latest block minus the configured depth. This is a fixed confirmation count with no formal guarantee.
+- `safe_or_depth`: While FCR is healthy, the higher of the safe block and the latest block minus the depth. While FCR is degraded or
+  unavailable, the latest block minus the depth. The lag behind latest never exceeds the depth. The indexer indexes blocks above the depth
+  only when they are fast-confirmed.
+- `safe`: The safe block only, with no depth fallback. If the safe block is slow (FCR stalled), the lag grows, up to about one epoch. If the
+  endpoint never reports a safe block, the tracker publishes no tip. Then the indexer does not advance, and readiness reports not ready
+  because the RPC check fails. If the safe tag disappears later, the confirmed block stays at its last value and readiness reports not
+  ready. Safe is weaker than finalized. The safe block is the fast-confirmed block.
+- `finalized`: The finalized block only. A missing tag has the same effect as in `safe` mode. Finalized is the strongest rule and allows no
+  reorganization.
+
+The FCR health has three states. FCR is healthy while the gap between latest and safe stays below the configured limit. It is degraded when
+the gap is at or above that limit. It is unavailable when the endpoint exposes no safe block.
+
+The tracker rejects an observation where safe is above latest or finalized is above safe. In that case, it keeps the previous tip. The
+confirmed block never moves backwards. When the safe block regresses, the tracker keeps the previous value and counts the event.
+Post-finality verification then decides if the regression affected blocks that the indexer already indexed.
+
+The indexer waits for the next published confirmed tip instead of sleeping for a fixed block time. Then it fetches logs up to that block.
+Readiness and the GraphQL server read the same cached confirmed block. Thus they measure lag against confirmed blocks without an additional
+RPC call. The `chainInfo` GraphQL field reports the configured mode and the live FCR status. Clients can see from it which rule is in
+effect.
+
+Post-finality verification is a background task of the indexer. It reads indexed ranges again after the tracker reports them as final. It
+compares the canonical logs with the stored logs on block number, block hash, transaction hash and log index. A failed read causes a retry
+on the next tip update.
+
+The start point of verification depends on the index. If an index exists at startup, the in-memory cursor starts a short lookback behind the
+committed watermark. Thus one range fetch checks again the blocks that the daemon indexed shortly before a clean restart and that finalized
+while the daemon was down. On an empty index, the cursor starts at the first finalized block.
+
+A range that differs gets a second comparison on the next tip update. The reason is that a load-balanced or lagging backend can return an
+empty or partial result without an error. If both comparisons find the same difference, the indexer persists the failure marker in the index
+database and stops advancing. Readiness reads both the in-memory flag and the persisted marker in the database. Thus single-process daemons
+and standalone API replicas both report the failure across restarts, until an operator restores or rebuilds the index.
+
+The set of Safe contract addresses grows during indexing. For this reason, canonical Safe logs are exempt from the missing-from-store check.
+Verification checks all stored logs, Safe logs included, strictly against the canonical chain. It checks logs of static contracts in both
+directions.
+
 ### Finality Handling in Readiness Checks
 
 The readiness check automatically accounts for blockchain finality to prevent false-positive "ready" states:
 
-**Block Number Finality Adjustment**: RPC block heights are treated as confirmed by subtracting the configured finality depth. For example,
-with a finality depth of 3, a chain head at block 1000 yields a confirmed height of 997, so only blocks with 3+ confirmations count as
-confirmed.
+Readiness uses the confirmed block from the chain tip tracker, not the latest block that the RPC endpoint reports. The confirmation rule
+determines how far the confirmed block trails the chain head.
 
-**Readiness Calculation**: Readiness compares the confirmed height with the indexer watermark. If the lag in confirmed blocks is within
-`max_indexer_lag`, readiness passes.
+Readiness compares the confirmed block with the indexer watermark. If the lag in confirmed blocks is within the maximum indexer lag, the lag
+check passes. Readiness as a whole also needs a passing database check, a passing RPC check and no verification failure.
 
-**Effective Threshold**: Because readiness uses confirmed height (not chain head), the indexer can be up to `max_indexer_lag + finality`
-behind the tip while still reporting ready.
+Readiness uses the confirmed block, not the chain head. Thus the indexer can pass the lag check while it is behind the tip by up to the
+maximum indexer lag plus the confirmation distance of the active rule.
 
-**Example (Gnosis Chain)**:
+The example below uses Gnosis Chain in depth mode, with a maximum indexer lag of 10 blocks and a confirmation depth of 1 block:
 
-- Configuration: `max_indexer_lag=10`, `finality=3`
 - Latest RPC block: 1000
-- Confirmed RPC block: 997
-- Indexed block: 987
+- Confirmed block: 999
+- Indexed block: 989
 - Calculated lag: 10 blocks
-- Result: READY
+- Result: the lag check passes
 
-The indexer is actually 13 blocks behind the RPC chain head (1000 - 987), but only 10 blocks behind confirmed blocks—within the acceptable
-threshold.
+The indexer is 11 blocks behind the RPC chain head (1000 - 989). But it is only 10 blocks behind the confirmed block, which is within the
+acceptable threshold.
 
-**Configuration Flow**: Finality is defined by the selected network, propagated through runtime configuration into the RPC layer, and reused
-by the readiness checks.
+If the operator selects no other rule, all networks use depth mode. The network supplies the default depth. The indexer and readiness checks
+use the same confirmed tip.
 
 ## Local Contract Deployment Variants
 

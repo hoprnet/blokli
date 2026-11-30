@@ -2,7 +2,7 @@ use std::{path::Path, time::Duration};
 
 use blokli_db_entity::{
     chain_info,
-    prelude::{Account, Announcement, ChainInfo, ServiceRegistryConfig},
+    prelude::{ChainInfo, ServiceRegistryConfig},
     service_registry_config,
 };
 use migration::{Migrator, MigratorChainLogs, MigratorIndex, MigratorTrait};
@@ -16,9 +16,7 @@ use validator::Validate;
 
 use crate::{
     BlokliDbAllOperations, BlokliDbGeneralModelOperations, SINGULAR_TABLE_FIXED_ID,
-    accounts::model_to_account_entry,
     errors::{DbSqlError, Result},
-    events::EventBus,
     safe_contracts::BlokliDbSafeContractOperations,
     version,
 };
@@ -31,6 +29,9 @@ pub struct BlokliDbConfig {
     pub log_slow_queries: Duration,
     #[default("jura-prod")]
     pub network_name: String,
+    /// Name the pool's connections report to PostgreSQL (`pg_stat_activity.application_name`),
+    /// which tells the backends of one pool or process apart from those of another.
+    pub application_name: Option<String>,
 }
 
 /// Build [`ConnectOptions`] for a PostgreSQL connection with consistent pool sizing and
@@ -49,12 +50,26 @@ pub fn build_connect_options(url: &str, cfg: &BlokliDbConfig) -> ConnectOptions 
         .max_lifetime(Duration::from_secs(1800))
         .sqlx_logging(true)
         .sqlx_logging_level(LevelFilter::Debug);
+    if let Some(application_name) = &cfg.application_name {
+        opt.set_application_name(application_name);
+    }
     // A zero duration means slow-query warnings are disabled; leave the setting at
     // its default (Off) rather than warning on every statement.
     if !cfg.log_slow_queries.is_zero() {
         opt.sqlx_slow_statements_logging_settings(LevelFilter::Warn, cfg.log_slow_queries);
     }
     opt
+}
+
+/// Open a connection pool of its own to the database at `url`, sized and named by `cfg`.
+///
+/// [`BlokliDb`] owns the pool the indexer writes through. A caller that must not compete with
+/// the indexer for connections (the API server) opens a separate pool with this function, so
+/// that exhausting one pool leaves the other untouched. No migrations are run.
+pub async fn connect_pool(url: &str, cfg: &BlokliDbConfig) -> Result<sea_orm::DatabaseConnection> {
+    Database::connect(build_connect_options(url, cfg))
+        .await
+        .map_err(|e| DbSqlError::Construction(format!("failed to connect to database: {e}")))
 }
 
 /// Main database handle for HOPR node operations.
@@ -76,9 +91,6 @@ pub struct BlokliDb {
     /// Logs database connection (only used for SQLite, None for PostgreSQL)
     pub(crate) logs_db: Option<sea_orm::DatabaseConnection>,
 
-    /// Event bus for broadcasting state changes
-    pub(crate) event_bus: EventBus,
-
     #[allow(dead_code)]
     pub(crate) cfg: BlokliDbConfig,
 }
@@ -88,7 +100,6 @@ impl std::fmt::Debug for BlokliDb {
         f.debug_struct("BlokliDb")
             .field("db", &self.db)
             .field("logs_db", &self.logs_db)
-            .field("event_bus_subscribers", &self.event_bus.subscriber_count())
             .field("cfg", &self.cfg)
             .finish()
     }
@@ -110,7 +121,7 @@ impl BlokliDb {
     /// 1. Validates configuration
     /// 2. Establishes connection pool(s) to database(s)
     /// 3. Runs migrations for index and logs tables (on separate databases for SQLite)
-    /// 4. Initializes account KeyId mappings
+    /// 4. Loads the preseeded Safes (skipped for in-memory databases)
     ///
     /// # Returns
     ///
@@ -122,7 +133,7 @@ impl BlokliDb {
     /// - Configuration validation fails
     /// - Cannot connect to database
     /// - Migrations fail to apply
-    /// - Account initialization encounters errors
+    /// - Loading the preseeded Safes fails
     pub async fn new(database_url: &str, logs_database_url: Option<&str>, cfg: BlokliDbConfig) -> Result<Self> {
         cfg.validate()
             .map_err(|e| DbSqlError::Construction(format!("failed configuration validation: {e}")))?;
@@ -242,35 +253,13 @@ impl BlokliDb {
             tracing::warn!("Database data was reset due to schema version change");
         }
 
-        // Initialize event bus with capacity for 1000 events per subscriber
-        let event_bus = EventBus::new(1000);
-
-        let db_instance = Self {
-            db,
-            logs_db,
-            event_bus,
-            cfg,
-        };
+        let db_instance = Self { db, logs_db, cfg };
 
         if !database_url.contains(":memory:") {
             db_instance
                 .load_preseeded_safes(None, &db_instance.cfg.network_name)
                 .await?;
         }
-
-        // Initialize KeyId mapping for accounts
-        Account::find()
-            .find_with_related(Announcement)
-            .all(&db_instance.db)
-            .await?
-            .into_iter()
-            .try_for_each(|(a, b)| match model_to_account_entry(a, None, b) {
-                Ok(_account) => Ok::<(), DbSqlError>(()),
-                Err(error) => {
-                    tracing::error!(%error, "undecodeable account");
-                    Ok(())
-                }
-            })?;
 
         Ok(db_instance)
     }
@@ -356,24 +345,6 @@ impl BlokliDb {
 
         Ok(())
     }
-
-    /// Get a reference to the event bus for subscribing to state changes.
-    ///
-    /// Subscribers will receive real-time notifications when account or channel state changes.
-    ///
-    /// # Example
-    ///
-    /// ```rust,ignore
-    /// let mut subscriber = db.event_bus().subscribe();
-    /// tokio::spawn(async move {
-    ///     while let Ok(event) = subscriber.recv().await {
-    ///         // Handle state change event
-    ///     }
-    /// });
-    /// ```
-    pub fn event_bus(&self) -> &EventBus {
-        &self.event_bus
-    }
 }
 
 impl BlokliDbAllOperations for BlokliDb {}
@@ -384,7 +355,57 @@ mod tests {
     use migration::{Migrator, MigratorTrait};
     use sea_orm::{EntityTrait, PaginatorTrait};
 
-    use crate::{BlokliDbGeneralModelOperations, SINGULAR_TABLE_FIXED_ID, TargetDb, db::BlokliDb};
+    use crate::{
+        BlokliDbGeneralModelOperations, SINGULAR_TABLE_FIXED_ID, TargetDb,
+        db::{BlokliDb, BlokliDbConfig, build_connect_options, connect_pool},
+    };
+
+    const POSTGRES_URL: &str = "postgres://user:pw@127.0.0.1/blokli";
+
+    #[test]
+    fn test_connect_options_carry_the_configured_application_name() {
+        let cfg = BlokliDbConfig {
+            application_name: Some("bloklid-api@pod-1".to_string()),
+            ..Default::default()
+        };
+
+        let options = format!("{:?}", build_connect_options(POSTGRES_URL, &cfg));
+
+        assert!(options.contains(r#"application_name: Some("bloklid-api@pod-1")"#));
+    }
+
+    #[test]
+    fn test_connect_options_have_no_application_name_by_default() {
+        let options = format!("{:?}", build_connect_options(POSTGRES_URL, &BlokliDbConfig::default()));
+
+        assert!(options.contains("application_name: None"));
+    }
+
+    #[test]
+    fn test_connect_options_use_the_configured_pool_size() {
+        let cfg = BlokliDbConfig {
+            max_connections: 3,
+            ..Default::default()
+        };
+
+        assert_eq!(build_connect_options(POSTGRES_URL, &cfg).get_max_connections(), Some(3));
+    }
+
+    #[tokio::test]
+    async fn test_connect_pool_opens_a_usable_pool() -> anyhow::Result<()> {
+        let pool = connect_pool("sqlite::memory:", &BlokliDbConfig::default()).await?;
+
+        pool.ping().await?;
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_connect_pool_reports_an_unreachable_database() {
+        let result = connect_pool("sqlite:///nonexistent-dir/blokli.db", &BlokliDbConfig::default()).await;
+
+        assert!(result.is_err());
+    }
 
     #[tokio::test]
     async fn test_basic_db_init() -> anyhow::Result<()> {

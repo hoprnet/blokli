@@ -1,6 +1,7 @@
 use std::{ffi::OsString, path::PathBuf};
 
 use ::config as config_rs;
+use blokli_api::schema::GasFeePolicy;
 use blokli_chain_types::{AlloyAddressExt, ChainConfig};
 use clap::{Parser, Subcommand};
 use hopr_types::primitive::primitives::Address;
@@ -90,8 +91,18 @@ impl Args {
             ("BLOKLI_DATA_DIRECTORY", "data_directory"),
             ("BLOKLI_NETWORK", "network"),
             ("BLOKLI_RPC_URL", "rpc_url"),
+            ("BLOKLI_RPC_WS_URL", "rpc_ws_url"),
             ("BLOKLI_MAX_RPC_REQUESTS_PER_SEC", "max_rpc_requests_per_sec"),
             ("BLOKLI_MAX_BLOCK_RANGE", "max_block_range"),
+            (
+                "BLOKLI_INDEXER_SAFE_TX_PREFETCH_BATCH_SIZE",
+                "indexer.safe_tx_prefetch.batch_size",
+            ),
+            (
+                "BLOKLI_INDEXER_SAFE_TX_PREFETCH_CONCURRENCY",
+                "indexer.safe_tx_prefetch.concurrency",
+            ),
+            ("BLOKLI_BLOCK_RANGE_REPROBE_INTERVAL", "block_range_reprobe_interval"),
             ("BLOKLI_CURVY_AGGREGATOR", "curvy_aggregator"),
             ("DATABASE_URL", "database.url"),
             ("PGHOST", "database.host"),
@@ -116,9 +127,27 @@ impl Args {
             ("BLOKLI_DATABASE_LOGS_PATH", "database.logs_path"),
             ("BLOKLI_INDEXER_FAST_SYNC", "indexer.fast_sync"),
             ("BLOKLI_INDEXER_ENABLE_LOGS_SNAPSHOT", "indexer.enable_logs_snapshot"),
-            ("BLOKLI_INDEXER_ENABLE_SAFE_INDEXING", "indexer.enable_safe_indexing"),
             ("BLOKLI_INDEXER_ENABLE_CURVY_INDEXING", "indexer.enable_curvy_indexing"),
             ("BLOKLI_INDEXER_LOGS_SNAPSHOT_URL", "indexer.logs_snapshot_url"),
+            ("BLOKLI_INDEXER_LOGS_SNAPSHOT_SHA256", "indexer.logs_snapshot_sha256"),
+            (
+                "BLOKLI_INDEXER_HEAD_TRACKING_HEAD_SUBSCRIPTION",
+                "indexer.head_tracking.head_subscription",
+            ),
+            (
+                "BLOKLI_INDEXER_HEAD_TRACKING_HEAD_POLL_INTERVAL",
+                "indexer.head_tracking.head_poll_interval",
+            ),
+            ("BLOKLI_INDEXER_CONFIRMATION_MODE", "indexer.confirmation.mode"),
+            ("BLOKLI_INDEXER_CONFIRMATION_DEPTH", "indexer.confirmation.depth"),
+            (
+                "BLOKLI_INDEXER_CONFIRMATION_MAX_SAFE_GAP",
+                "indexer.confirmation.max_safe_gap",
+            ),
+            (
+                "BLOKLI_INDEXER_CONFIRMATION_VERIFY_FINALIZED",
+                "indexer.confirmation.verify_finalized",
+            ),
             (
                 "BLOKLI_INDEXER_SUBSCRIPTION_EVENT_BUS_CAPACITY",
                 "indexer.subscription.event_bus_capacity",
@@ -127,16 +156,15 @@ impl Args {
                 "BLOKLI_INDEXER_SUBSCRIPTION_SHUTDOWN_SIGNAL_CAPACITY",
                 "indexer.subscription.shutdown_signal_capacity",
             ),
-            (
-                "BLOKLI_INDEXER_SUBSCRIPTION_BATCH_SIZE",
-                "indexer.subscription.batch_size",
-            ),
             ("BLOKLI_API_ENABLED", "api.enabled"),
             ("BLOKLI_API_BIND_ADDRESS", "api.bind_address"),
             ("BLOKLI_API_PLAYGROUND_ENABLED", "api.playground_enabled"),
             ("BLOKLI_API_GAS_MULTIPLIER", "api.gas_multiplier"),
             ("BLOKLI_API_MIN_PRIORITY_FEE_PER_GAS", "api.min_priority_fee_per_gas"),
+            ("BLOKLI_API_MAX_PRIORITY_FEE_PER_GAS", "api.max_priority_fee_per_gas"),
             ("BLOKLI_API_MIN_MAX_FEE_PER_GAS", "api.min_max_fee_per_gas"),
+            ("BLOKLI_API_MAX_MAX_FEE_PER_GAS", "api.max_max_fee_per_gas"),
+            ("BLOKLI_API_BASE_FEE_HEADROOM_FACTOR", "api.base_fee_headroom_factor"),
             (
                 "BLOKLI_API_TRANSACTIONS_MAX_SUBMITTED_TRANSACTIONS",
                 "api.transactions.max_submitted_transactions",
@@ -144,6 +172,18 @@ impl Args {
             (
                 "BLOKLI_API_TRANSACTIONS_MAX_SUBMITTED_TRANSACTIONS_PER_IDENTITY",
                 "api.transactions.max_submitted_transactions_per_identity",
+            ),
+            (
+                "BLOKLI_API_TRANSACTIONS_TERMINAL_TRANSACTION_TTL",
+                "api.transactions.terminal_transaction_ttl",
+            ),
+            (
+                "BLOKLI_API_TRANSACTIONS_UNMINED_TIMEOUT",
+                "api.transactions.unmined_timeout",
+            ),
+            (
+                "BLOKLI_API_TRANSACTIONS_MAX_TERMINAL_TRANSACTIONS",
+                "api.transactions.max_terminal_transactions",
             ),
             (
                 "BLOKLI_API_TRANSACTIONS_MAX_QUEUED_TRACE_JOBS",
@@ -175,7 +215,6 @@ impl Args {
             ),
             ("BLOKLI_API_SSE_KEEPALIVE_ENABLED", "api.sse_keepalive.enabled"),
             ("BLOKLI_API_SSE_KEEPALIVE_INTERVAL", "api.sse_keepalive.interval"),
-            ("BLOKLI_API_SSE_KEEPALIVE_TEXT", "api.sse_keepalive.text"),
             ("BLOKLI_API_HEALTH_MAX_INDEXER_LAG", "api.health.max_indexer_lag"),
             ("BLOKLI_API_HEALTH_TIMEOUT", "api.health.timeout"),
             (
@@ -226,8 +265,9 @@ impl Args {
         let boolean_keys = [
             "indexer.fast_sync",
             "indexer.enable_logs_snapshot",
-            "indexer.enable_safe_indexing",
             "indexer.enable_curvy_indexing",
+            "indexer.head_tracking.head_subscription",
+            "indexer.confirmation.verify_finalized",
             "api.enabled",
             "api.playground_enabled",
             "api.transactions.enable_revert_reason_tracing",
@@ -235,9 +275,14 @@ impl Args {
             "api.sse_keepalive.enabled",
         ];
 
+        // Values that must stay strings even when they look numeric (e.g. an all-digit SHA-256 digest).
+        let string_keys = ["indexer.logs_snapshot_url", "indexer.logs_snapshot_sha256"];
+
         for (env_var, config_key) in env_mappings {
             if let Ok(val) = std::env::var(env_var) {
-                let override_val: config_rs::Value = if boolean_keys.contains(&config_key) {
+                let override_val: config_rs::Value = if string_keys.contains(&config_key) {
+                    val.into()
+                } else if boolean_keys.contains(&config_key) {
                     if let Ok(flag) = val.parse::<bool>() {
                         flag.into()
                     } else if let Ok(num) = val.parse::<u64>() {
@@ -262,23 +307,22 @@ impl Args {
         }
 
         let config_rs_config = builder.build().map_err(|error| ConfigError::Parse(error.to_string()))?;
+
         let mut config: Config = config_rs_config
             .try_deserialize()
             .map_err(|error| ConfigError::Parse(error.to_string()))?;
 
-        if !config.api.gas_multiplier.is_finite() || config.api.gas_multiplier < 1.0 {
-            return Err(ConfigError::Parse(
-                "api.gas_multiplier must be a finite number greater than or equal to 1".to_string(),
-            )
-            .into());
-        }
-
-        if config.api.min_max_fee_per_gas < config.api.min_priority_fee_per_gas {
-            return Err(ConfigError::Parse(
-                "api.min_max_fee_per_gas must be greater than or equal to api.min_priority_fee_per_gas".to_string(),
-            )
-            .into());
-        }
+        blokli_api::config::validate_fee_settings(
+            config.api.gas_multiplier,
+            GasFeePolicy {
+                min_priority_fee_per_gas: u128::from(config.api.min_priority_fee_per_gas),
+                max_priority_fee_per_gas: u128::from(config.api.max_priority_fee_per_gas),
+                min_max_fee_per_gas: u128::from(config.api.min_max_fee_per_gas),
+                max_max_fee_per_gas: u128::from(config.api.max_max_fee_per_gas),
+                base_fee_headroom_factor: config.api.base_fee_headroom_factor,
+            },
+        )
+        .map_err(ConfigError::Parse)?;
 
         if config
             .telemetry
@@ -312,6 +356,7 @@ impl Args {
             tx_polling_interval: config.network.tx_polling_interval(),
             confirmations: config.network.confirmations(),
             max_block_range: config.max_block_range,
+            block_range_reprobe_interval: config.block_range_reprobe_interval,
             channel_contract_deploy_block: network_config.indexer_start_block_number,
             max_requests_per_sec: config.max_rpc_requests_per_sec,
             expected_block_time: config.network.expected_block_time(),
@@ -361,6 +406,17 @@ impl Args {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{Mutex, MutexGuard};
+
+    /// Serialises the tests that read or mutate the process environment.
+    ///
+    /// `load_config` layers environment variables over the config file, so a `temp_env` mutation
+    /// in a concurrently running test would otherwise be observed here and change the result.
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    fn env_guard() -> MutexGuard<'static, ()> {
+        ENV_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
     use std::{io::Write, os::unix::ffi::OsStringExt, time::Duration};
 
     use super::*;
@@ -427,6 +483,7 @@ mod tests {
 
     #[test]
     fn test_env_var_override() {
+        let _env = env_guard();
         let mut file = tempfile::Builder::new().suffix(".toml").tempfile().unwrap();
         writeln!(
             file,
@@ -460,7 +517,50 @@ mod tests {
     }
 
     #[test]
+    fn test_env_var_override_safe_tx_prefetch() {
+        // These two mappings target a nested section, so a typo in the dotted key would leave the
+        // override silently inert. Assert both actually reach the config.
+        let _env = env_guard();
+        let mut file = tempfile::Builder::new().suffix(".toml").tempfile().unwrap();
+        writeln!(
+            file,
+            r#"
+            network = "jura-dev"
+            rpc_url = "http://localhost:8545"
+            [indexer.safe_tx_prefetch]
+            batch_size = 16
+            concurrency = 8
+            [database]
+            type = "postgresql"
+            url = "postgres://file:5432/db"
+        "#
+        )
+        .unwrap();
+        let path = file.path().to_path_buf();
+
+        temp_env::with_vars(
+            [
+                ("BLOKLI_INDEXER_SAFE_TX_PREFETCH_BATCH_SIZE", Some("64")),
+                ("BLOKLI_INDEXER_SAFE_TX_PREFETCH_CONCURRENCY", Some("2")),
+            ],
+            || {
+                let args = Args {
+                    verbose: 0,
+                    config: Some(path),
+                    command: None,
+                };
+
+                let config = args.load_config(false).expect("Failed to load config");
+
+                assert_eq!(config.indexer.safe_tx_prefetch.batch_size, 64);
+                assert_eq!(config.indexer.safe_tx_prefetch.concurrency, 2);
+            },
+        );
+    }
+
+    #[test]
     fn test_curvy_aggregator_is_resolved_without_full_contract_override() {
+        let _env = env_guard();
         let mut file = tempfile::Builder::new().suffix(".toml").tempfile().unwrap();
         writeln!(
             file,
@@ -488,6 +588,7 @@ mod tests {
 
     #[test]
     fn test_explicit_zero_curvy_aggregator_is_rejected() {
+        let _env = env_guard();
         let mut file = tempfile::Builder::new().suffix(".toml").tempfile().unwrap();
         writeln!(
             file,
@@ -515,7 +616,51 @@ mod tests {
     }
 
     #[test]
+    fn test_confirmation_settings_env_overrides() {
+        let _env = env_guard();
+        let mut file = tempfile::Builder::new().suffix(".toml").tempfile().unwrap();
+        writeln!(
+            file,
+            r#"
+            network = "jura-dev"
+            rpc_url = "http://localhost:8545"
+            [database]
+            type = "postgresql"
+            url = "postgres://file:5432/db"
+        "#
+        )
+        .unwrap();
+        let args = Args {
+            verbose: 0,
+            config: Some(file.path().to_path_buf()),
+            command: None,
+        };
+
+        temp_env::with_vars(
+            [
+                ("BLOKLI_INDEXER_CONFIRMATION_DEPTH", Some("5")),
+                ("BLOKLI_INDEXER_CONFIRMATION_MAX_SAFE_GAP", Some("20")),
+            ],
+            || {
+                let config = args.load_config(false).expect("whole number settings should load");
+
+                assert_eq!(config.indexer.confirmation.depth, Some(5));
+                assert_eq!(
+                    config.chain_network.unwrap().confirmations,
+                    config.network.confirmations()
+                );
+                assert_eq!(config.indexer.confirmation.max_safe_gap, 20);
+            },
+        );
+
+        let config = args.load_config(false).expect("omitted settings should load");
+        assert_eq!(config.indexer.confirmation.depth, None);
+        assert_eq!(config.indexer.confirmation.max_safe_gap, 32);
+    }
+
+    #[test]
     fn test_canonical_env_var_override() {
+        let _env = env_guard();
         let mut file = tempfile::Builder::new().suffix(".toml").tempfile().unwrap();
         writeln!(
             file,
@@ -550,6 +695,7 @@ mod tests {
 
     #[test]
     fn test_env_only_database_config() {
+        let _env = env_guard();
         let mut file = tempfile::Builder::new().suffix(".toml").tempfile().unwrap();
         writeln!(
             file,
@@ -590,6 +736,7 @@ mod tests {
 
     #[test]
     fn test_missing_database_config_fails() {
+        let _env = env_guard();
         let mut file = tempfile::Builder::new().suffix(".toml").tempfile().unwrap();
         writeln!(
             file,
@@ -621,6 +768,7 @@ mod tests {
 
     #[test]
     fn test_env_var_string_values_are_parsed_by_config_rs() {
+        let _env = env_guard();
         let mut file = tempfile::Builder::new().suffix(".toml").tempfile().unwrap();
         writeln!(
             file,
@@ -653,6 +801,7 @@ mod tests {
 
     #[test]
     fn test_database_config_defaults_max_connections_to_10() {
+        let _env = env_guard();
         let mut file = tempfile::Builder::new().suffix(".toml").tempfile().unwrap();
         writeln!(
             file,
@@ -687,6 +836,7 @@ mod tests {
 
     #[test]
     fn test_database_config_max_connections_from_config_file() {
+        let _env = env_guard();
         let mut file = tempfile::Builder::new().suffix(".toml").tempfile().unwrap();
         writeln!(
             file,
@@ -725,6 +875,7 @@ mod tests {
 
     #[test]
     fn test_sqlite_database_config_max_connections_defaults() {
+        let _env = env_guard();
         let mut file = tempfile::Builder::new().suffix(".toml").tempfile().unwrap();
         writeln!(
             file,
@@ -760,6 +911,7 @@ mod tests {
 
     #[test]
     fn test_env_var_blokli_database_max_connections_integer_casting() {
+        let _env = env_guard();
         let mut file = tempfile::Builder::new().suffix(".toml").tempfile().unwrap();
         writeln!(
             file,
@@ -797,6 +949,7 @@ mod tests {
 
     #[test]
     fn test_env_var_blokli_database_max_connections_for_sqlite() {
+        let _env = env_guard();
         let mut file = tempfile::Builder::new().suffix(".toml").tempfile().unwrap();
         writeln!(
             file,
@@ -835,6 +988,7 @@ mod tests {
 
     #[test]
     fn test_boolean_env_var_with_true_string() {
+        let _env = env_guard();
         let mut file = tempfile::Builder::new().suffix(".toml").tempfile().unwrap();
         writeln!(
             file,
@@ -868,6 +1022,7 @@ mod tests {
 
     #[test]
     fn test_boolean_env_var_with_digit_one() {
+        let _env = env_guard();
         let mut file = tempfile::Builder::new().suffix(".toml").tempfile().unwrap();
         writeln!(
             file,
@@ -901,6 +1056,7 @@ mod tests {
 
     #[test]
     fn test_boolean_env_var_with_digit_zero() {
+        let _env = env_guard();
         let mut file = tempfile::Builder::new().suffix(".toml").tempfile().unwrap();
         writeln!(
             file,
@@ -934,6 +1090,7 @@ mod tests {
 
     #[test]
     fn test_boolean_env_var_false_string() {
+        let _env = env_guard();
         let mut file = tempfile::Builder::new().suffix(".toml").tempfile().unwrap();
         writeln!(
             file,
@@ -966,40 +1123,8 @@ mod tests {
     }
 
     #[test]
-    fn test_enable_safe_indexing_env_var_true_string() {
-        let mut file = tempfile::Builder::new().suffix(".toml").tempfile().unwrap();
-        writeln!(
-            file,
-            r#"
-            network = "jura-dev"
-            rpc_url = "http://localhost:8545"
-            [database]
-            type = "postgresql"
-            url = "postgres://file:5432/db"
-            [indexer]
-            enable_safe_indexing = false
-        "#
-        )
-        .unwrap();
-        let path = file.path().to_path_buf();
-
-        temp_env::with_var("BLOKLI_INDEXER_ENABLE_SAFE_INDEXING", Some("true"), || {
-            let args = Args {
-                verbose: 0,
-                config: Some(path),
-                command: None,
-            };
-
-            let config = args.load_config(false).expect("Failed to load config");
-            assert!(
-                config.indexer.enable_safe_indexing,
-                "BLOKLI_INDEXER_ENABLE_SAFE_INDEXING should be parsed as bool"
-            );
-        });
-    }
-
-    #[test]
     fn test_numeric_env_var_still_parsed_as_integer() {
+        let _env = env_guard();
         let mut file = tempfile::Builder::new().suffix(".toml").tempfile().unwrap();
         writeln!(
             file,
@@ -1033,6 +1158,7 @@ mod tests {
 
     #[test]
     fn test_float_env_var_parsed_as_f64() {
+        let _env = env_guard();
         let mut file = tempfile::Builder::new().suffix(".toml").tempfile().unwrap();
         writeln!(
             file,
@@ -1066,6 +1192,7 @@ mod tests {
 
     #[test]
     fn test_invalid_gas_multiplier_rejected() {
+        let _env = env_guard();
         let mut file = tempfile::Builder::new().suffix(".toml").tempfile().unwrap();
         writeln!(
             file,
@@ -1144,7 +1271,178 @@ mod tests {
     }
 
     #[test]
+    fn test_max_priority_fee_below_min_priority_fee_rejected() {
+        let mut file = tempfile::Builder::new().suffix(".toml").tempfile().unwrap();
+        writeln!(
+            file,
+            r#"
+            network = "jura-dev"
+            rpc_url = "http://localhost:8545"
+            [database]
+            type = "postgresql"
+            url = "postgres://file:5432/db"
+            [api]
+            min_priority_fee_per_gas = 2000
+            max_priority_fee_per_gas = 1000
+        "#
+        )
+        .unwrap();
+        let path = file.path().to_path_buf();
+
+        temp_env::with_vars(
+            [
+                ("BLOKLI_API_MIN_PRIORITY_FEE_PER_GAS", None::<&str>),
+                ("BLOKLI_API_MAX_PRIORITY_FEE_PER_GAS", None::<&str>),
+            ],
+            || {
+                let args = Args {
+                    verbose: 0,
+                    config: Some(path),
+                    command: None,
+                };
+                let error = args
+                    .load_config(false)
+                    .expect_err("a max priority fee below the min priority fee should be invalid");
+                assert!(
+                    error.to_string().contains(
+                        "api.max_priority_fee_per_gas must be greater than or equal to api.min_priority_fee_per_gas"
+                    ),
+                    "unexpected error: {error}"
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn test_max_max_fee_below_min_max_fee_rejected() {
+        let mut file = tempfile::Builder::new().suffix(".toml").tempfile().unwrap();
+        writeln!(
+            file,
+            r#"
+            network = "jura-dev"
+            rpc_url = "http://localhost:8545"
+            [database]
+            type = "postgresql"
+            url = "postgres://file:5432/db"
+            [api]
+            min_max_fee_per_gas = 2000
+            max_max_fee_per_gas = 1000
+        "#
+        )
+        .unwrap();
+        let path = file.path().to_path_buf();
+
+        temp_env::with_vars(
+            [
+                ("BLOKLI_API_MIN_PRIORITY_FEE_PER_GAS", None::<&str>),
+                ("BLOKLI_API_MIN_MAX_FEE_PER_GAS", None::<&str>),
+                ("BLOKLI_API_MAX_MAX_FEE_PER_GAS", None::<&str>),
+            ],
+            || {
+                let args = Args {
+                    verbose: 0,
+                    config: Some(path),
+                    command: None,
+                };
+                let error = args
+                    .load_config(false)
+                    .expect_err("a max fee ceiling below the max fee floor should be invalid");
+                assert!(
+                    error
+                        .to_string()
+                        .contains("api.max_max_fee_per_gas must be greater than or equal to api.min_max_fee_per_gas"),
+                    "unexpected error: {error}"
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn test_max_max_fee_below_max_priority_fee_rejected() {
+        let mut file = tempfile::Builder::new().suffix(".toml").tempfile().unwrap();
+        writeln!(
+            file,
+            r#"
+            network = "jura-dev"
+            rpc_url = "http://localhost:8545"
+            [database]
+            type = "postgresql"
+            url = "postgres://file:5432/db"
+            [api]
+            min_priority_fee_per_gas = 10
+            min_max_fee_per_gas = 100
+            max_priority_fee_per_gas = 2000
+            max_max_fee_per_gas = 1000
+        "#
+        )
+        .unwrap();
+        let path = file.path().to_path_buf();
+
+        temp_env::with_vars(
+            [
+                ("BLOKLI_API_MIN_PRIORITY_FEE_PER_GAS", None::<&str>),
+                ("BLOKLI_API_MAX_MAX_FEE_PER_GAS", None::<&str>),
+                ("BLOKLI_API_MAX_PRIORITY_FEE_PER_GAS", None::<&str>),
+                ("BLOKLI_API_MIN_MAX_FEE_PER_GAS", None::<&str>),
+            ],
+            || {
+                let args = Args {
+                    verbose: 0,
+                    config: Some(path),
+                    command: None,
+                };
+                let error = args
+                    .load_config(false)
+                    .expect_err("a max fee ceiling below the tip cap should be invalid");
+                assert!(
+                    error.to_string().contains(
+                        "api.max_max_fee_per_gas must be greater than or equal to api.max_priority_fee_per_gas"
+                    ),
+                    "unexpected error: {error}"
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn test_base_fee_headroom_factor_below_one_rejected() {
+        let mut file = tempfile::Builder::new().suffix(".toml").tempfile().unwrap();
+        writeln!(
+            file,
+            r#"
+            network = "jura-dev"
+            rpc_url = "http://localhost:8545"
+            [database]
+            type = "postgresql"
+            url = "postgres://file:5432/db"
+            [api]
+            base_fee_headroom_factor = 0.5
+        "#
+        )
+        .unwrap();
+        let path = file.path().to_path_buf();
+
+        temp_env::with_vars([("BLOKLI_API_BASE_FEE_HEADROOM_FACTOR", None::<&str>)], || {
+            let args = Args {
+                verbose: 0,
+                config: Some(path),
+                command: None,
+            };
+            let error = args
+                .load_config(false)
+                .expect_err("a headroom factor below 1 should be invalid");
+            assert!(
+                error
+                    .to_string()
+                    .contains("api.base_fee_headroom_factor must be a finite number greater than or equal to 1"),
+                "unexpected error: {error}"
+            );
+        });
+    }
+
+    #[test]
     fn test_max_block_range_default() {
+        let _env = env_guard();
         let mut file = tempfile::Builder::new().suffix(".toml").tempfile().unwrap();
         writeln!(
             file,
@@ -1159,20 +1457,28 @@ mod tests {
         .unwrap();
         let path = file.path().to_path_buf();
 
-        temp_env::with_var("BLOKLI_MAX_BLOCK_RANGE", None::<&str>, || {
-            let args = Args {
-                verbose: 0,
-                config: Some(path),
-                command: None,
-            };
+        temp_env::with_vars(
+            [
+                ("BLOKLI_MAX_BLOCK_RANGE", None::<&str>),
+                ("BLOKLI_BLOCK_RANGE_REPROBE_INTERVAL", None::<&str>),
+            ],
+            || {
+                let args = Args {
+                    verbose: 0,
+                    config: Some(path),
+                    command: None,
+                };
 
-            let config = args.load_config(false).expect("Failed to load config");
-            assert_eq!(config.max_block_range, 10000, "max_block_range should default to 10000");
-        });
+                let config = args.load_config(false).expect("Failed to load config");
+                assert_eq!(config.max_block_range, 10000, "max_block_range should default to 10000");
+                assert_eq!(config.block_range_reprobe_interval, 100);
+            },
+        );
     }
 
     #[test]
     fn test_max_block_range_from_config_file() {
+        let _env = env_guard();
         let mut file = tempfile::Builder::new().suffix(".toml").tempfile().unwrap();
         writeln!(
             file,
@@ -1205,6 +1511,7 @@ mod tests {
 
     #[test]
     fn test_max_block_range_env_override() {
+        let _env = env_guard();
         let mut file = tempfile::Builder::new().suffix(".toml").tempfile().unwrap();
         writeln!(
             file,
@@ -1236,7 +1543,41 @@ mod tests {
     }
 
     #[test]
+    fn test_block_range_reprobe_interval_from_config_file_and_env() {
+        let mut file = tempfile::Builder::new().suffix(".toml").tempfile().unwrap();
+        writeln!(
+            file,
+            r#"
+            network = "jura-dev"
+            rpc_url = "http://localhost:8545"
+            block_range_reprobe_interval = 25
+            [database]
+            type = "postgresql"
+            url = "postgres://file:5432/db"
+        "#
+        )
+        .unwrap();
+        let path = file.path().to_path_buf();
+        let args = Args {
+            verbose: 0,
+            config: Some(path),
+            command: None,
+        };
+
+        temp_env::with_var("BLOKLI_BLOCK_RANGE_REPROBE_INTERVAL", None::<&str>, || {
+            let config = args.load_config(false).expect("Failed to load config");
+            assert_eq!(config.block_range_reprobe_interval, 25);
+        });
+
+        temp_env::with_var("BLOKLI_BLOCK_RANGE_REPROBE_INTERVAL", Some("0"), || {
+            let config = args.load_config(false).expect("Failed to load config");
+            assert_eq!(config.block_range_reprobe_interval, 0);
+        });
+    }
+
+    #[test]
     fn test_max_block_range_zero_enables_auto_mode() {
+        let _env = env_guard();
         let mut file = tempfile::Builder::new().suffix(".toml").tempfile().unwrap();
         writeln!(
             file,
@@ -1266,6 +1607,7 @@ mod tests {
 
     #[test]
     fn test_max_rpc_requests_per_sec_zero_from_config() {
+        let _env = env_guard();
         let mut file = tempfile::Builder::new().suffix(".toml").tempfile().unwrap();
         writeln!(
             file,
@@ -1299,6 +1641,7 @@ mod tests {
 
     #[test]
     fn test_max_rpc_requests_per_sec_env_override_zero() {
+        let _env = env_guard();
         let mut file = tempfile::Builder::new().suffix(".toml").tempfile().unwrap();
         writeln!(
             file,
@@ -1332,6 +1675,7 @@ mod tests {
 
     #[test]
     fn test_telemetry_env_overrides() {
+        let _env = env_guard();
         let mut file = tempfile::Builder::new().suffix(".toml").tempfile().unwrap();
         writeln!(
             file,
@@ -1369,6 +1713,7 @@ mod tests {
 
     #[test]
     fn test_blokli_config_path_env_var_used_when_no_config_flag() {
+        let _env = env_guard();
         let mut file = tempfile::Builder::new().suffix(".toml").tempfile().unwrap();
         writeln!(
             file,
@@ -1402,6 +1747,7 @@ mod tests {
 
     #[test]
     fn test_blokli_config_path_takes_precedence_over_config_flag() {
+        let _env = env_guard();
         let mut flag_file = tempfile::Builder::new().suffix(".toml").tempfile().unwrap();
         writeln!(
             flag_file,
@@ -1450,6 +1796,7 @@ mod tests {
 
     #[test]
     fn test_blokli_config_path_empty_string_is_treated_as_unset() {
+        let _env = env_guard();
         temp_env::with_var("BLOKLI_CONFIG_PATH", Some(""), || {
             let args = Args {
                 verbose: 0,
@@ -1482,6 +1829,8 @@ mod tests {
             [api.transactions]
             max_submitted_transactions = 200
             max_submitted_transactions_per_identity = 20
+            terminal_transaction_ttl = "12h"
+            max_terminal_transactions = 2000
             max_queued_trace_jobs = 40
             max_concurrent_trace_jobs = 3
             enable_revert_reason_tracing = false
@@ -1497,6 +1846,8 @@ mod tests {
                     "BLOKLI_API_TRANSACTIONS_MAX_SUBMITTED_TRANSACTIONS_PER_IDENTITY",
                     Some("30"),
                 ),
+                ("BLOKLI_API_TRANSACTIONS_TERMINAL_TRANSACTION_TTL", Some("24h")),
+                ("BLOKLI_API_TRANSACTIONS_MAX_TERMINAL_TRANSACTIONS", Some("3000")),
                 ("BLOKLI_API_TRANSACTIONS_MAX_QUEUED_TRACE_JOBS", Some("50")),
                 ("BLOKLI_API_TRANSACTIONS_MAX_CONCURRENT_TRACE_JOBS", Some("4")),
                 ("BLOKLI_API_TRANSACTIONS_ENABLE_REVERT_REASON_TRACING", Some("true")),
@@ -1513,9 +1864,111 @@ mod tests {
                     .expect("Failed to load transaction configuration");
                 assert_eq!(config.api.transactions.max_submitted_transactions, 300);
                 assert_eq!(config.api.transactions.max_submitted_transactions_per_identity, 30);
+                assert_eq!(
+                    config.api.transactions.terminal_transaction_ttl,
+                    Duration::from_secs(24 * 60 * 60)
+                );
+                assert_eq!(config.api.transactions.max_terminal_transactions, 3000);
                 assert_eq!(config.api.transactions.max_queued_trace_jobs, 50);
                 assert_eq!(config.api.transactions.max_concurrent_trace_jobs, 4);
                 assert!(config.api.transactions.enable_revert_reason_tracing);
+            },
+        );
+    }
+
+    fn snapshot_config_file(indexer: &str) -> tempfile::NamedTempFile {
+        let mut file = tempfile::Builder::new().suffix(".toml").tempfile().unwrap();
+        writeln!(
+            file,
+            r#"
+            network = "jura-dev"
+            rpc_url = "http://localhost:8545"
+            [database]
+            type = "postgresql"
+            url = "postgres://file:5432/db"
+            [indexer]
+            {indexer}
+        "#
+        )
+        .unwrap();
+        file
+    }
+
+    fn assert_snapshot_sha256_rejected(file: &tempfile::NamedTempFile) {
+        let path = file.path().to_path_buf();
+        temp_env::with_vars(
+            [
+                ("BLOKLI_INDEXER_ENABLE_LOGS_SNAPSHOT", None::<&str>),
+                ("BLOKLI_INDEXER_LOGS_SNAPSHOT_URL", None),
+                ("BLOKLI_INDEXER_LOGS_SNAPSHOT_SHA256", None),
+            ],
+            || {
+                let args = Args {
+                    verbose: 0,
+                    config: Some(path),
+                    command: None,
+                };
+
+                let result = args.load_config(false);
+                assert!(
+                    matches!(
+                        &result,
+                        Err(BloklidError::Config(ConfigError::Validation(errors)))
+                            if errors.to_string().contains("indexer.logs_snapshot_sha256")
+                    ),
+                    "expected a logs_snapshot_sha256 error, got {result:?}"
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn test_enabled_logs_snapshot_without_sha256_is_rejected() {
+        let file = snapshot_config_file(
+            r#"enable_logs_snapshot = true
+            logs_snapshot_url = "https://example.com/logs-snapshot.tar.xz""#,
+        );
+        assert_snapshot_sha256_rejected(&file);
+    }
+
+    #[test]
+    fn test_logs_snapshot_url_without_sha256_is_rejected() {
+        let file = snapshot_config_file(r#"logs_snapshot_url = "https://example.com/logs-snapshot.tar.xz""#);
+        assert_snapshot_sha256_rejected(&file);
+    }
+
+    #[test]
+    fn test_malformed_logs_snapshot_sha256_is_rejected() {
+        let file = snapshot_config_file(
+            r#"logs_snapshot_url = "https://example.com/logs-snapshot.tar.xz"
+            logs_snapshot_sha256 = "abc""#,
+        );
+        assert_snapshot_sha256_rejected(&file);
+    }
+
+    #[test]
+    fn test_all_digit_logs_snapshot_sha256_env_override_stays_a_string() {
+        let digest = "0123456789".repeat(6) + "0123";
+        let file = snapshot_config_file("enable_logs_snapshot = true");
+        let path = file.path().to_path_buf();
+
+        temp_env::with_vars(
+            [
+                (
+                    "BLOKLI_INDEXER_LOGS_SNAPSHOT_URL",
+                    Some("https://example.com/logs-snapshot.tar.xz"),
+                ),
+                ("BLOKLI_INDEXER_LOGS_SNAPSHOT_SHA256", Some(digest.as_str())),
+            ],
+            || {
+                let args = Args {
+                    verbose: 0,
+                    config: Some(path),
+                    command: None,
+                };
+
+                let config = args.load_config(false).expect("all-digit digest should load");
+                assert_eq!(config.indexer.logs_snapshot_sha256.as_deref(), Some(digest.as_str()));
             },
         );
     }

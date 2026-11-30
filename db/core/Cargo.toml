@@ -18,7 +18,6 @@ telemetry     = ["dep:lazy_static"]
 traits        = []
 
 [dependencies]
-async-broadcast = { workspace = true }
 async-trait = { workspace = true }
 chrono = { workspace = true }
 futures = { workspace = true }
@@ -50,6 +49,7 @@ hopr-types = { workspace = true, features = [
 
 [dev-dependencies]
 anyhow      = { workspace = true }
+criterion   = { workspace = true }
 hex-literal = { workspace = true }
 lazy_static = { workspace = true }
 rand        = { workspace = true }
@@ -63,6 +63,10 @@ hopr-types = { workspace = true, features = [
   "primitive",
   "random",
 ] }
+
+[[bench]]
+harness = false
+name    = "db_hotpaths"
 
 [package.metadata.cargo-machete]
 ignored = ["blokli-db-migration"]

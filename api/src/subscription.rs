@@ -1,14 +1,15 @@
 //! GraphQL subscription root and resolver implementations
 
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{collections::HashMap, future::Future, sync::Arc, time::Duration};
 
 use async_broadcast::Receiver;
 use async_graphql::{Context, ID, Result, Subscription};
 use async_stream::{stream, try_stream};
 use blokli_api_types::{
-    Account, Channel, ChannelUpdate, CurvyCommittedNote, CurvyCommittedNullifier, CurvyEventPosition, CurvyPendingNote,
-    OpenedChannelsGraphEntry, RedeemTicketDetails, Safe, SafeHoprApproval, ServiceRegistryConfig, ServiceTypeUpdate,
-    ServiceTypeUpdateKind, ServiceUpdate, ServiceUpdateKind, TicketParameters, TokenValueString, Transaction, UInt64,
+    Account, Channel, ChannelStateCursor, ChannelStatePosition, ChannelUpdate, CurvyCommittedNote,
+    CurvyCommittedNullifier, CurvyEventPosition, CurvyPendingNote, OpenedChannelsGraphEntry, RedeemTicketDetails, Safe,
+    SafeHoprApproval, ServiceRegistryConfig, ServiceTypeUpdate, ServiceTypeUpdateKind, ServiceUpdate,
+    ServiceUpdateKind, TicketParameters, TokenValueString, Transaction, UInt64,
 };
 use blokli_chain_api::transaction_store::{
     TransactionEvent, TransactionStatus as StoreTransactionStatus, TransactionStore,
@@ -43,24 +44,107 @@ use hopr_types::{
     },
 };
 use rand::seq::SliceRandom;
-use sea_orm::{ColumnTrait, Condition, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder, Select};
+use sea_orm::{
+    ColumnTrait, Condition, DatabaseConnection, EntityTrait, ExprTrait, QueryFilter, QueryOrder, QuerySelect, Select,
+    sea_query::{Alias, Expr, Order, Query, SubQueryStatement},
+};
 use tokio::time::{MissedTickBehavior, interval};
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
 use self::approval::safe_hopr_approval_stream;
 use crate::{
+    SYNCHRONIZED_READ_TIMEOUT,
     conversions::{
         service_entry_from_aggregate, service_registry_config_from_model, service_type_from_aggregate,
         transaction_from_record,
     },
-    curvy, errors,
+    curvy::{self, CurvyEventTable},
+    errors,
     query::owners_for_safe,
     readiness::{ReadinessChecker, ReadinessState},
+    snapshot::{SnapshotLimiter, SnapshotPoint, SubscriptionSnapshots},
     validation::{parse_service_type, validate_eth_address},
 };
 
 mod approval;
+
+/// Builds the error for a read that held the indexer's watermark lock for too long
+fn synchronized_read_timed_out(operation: &str) -> async_graphql::Error {
+    async_graphql::Error::new(errors::messages::synchronized_read_timed_out(
+        operation,
+        SYNCHRONIZED_READ_TIMEOUT,
+    ))
+}
+
+/// Runs the database load of a snapshot once the limiter admits it
+///
+/// Every multi-row load a subscription starts with goes through here, so that subscriptions
+/// arriving together queue for the database instead of each taking a connection at once. A Curvy
+/// history reads one page at a time under the same limiter and releases it before yielding the
+/// rows.
+async fn load_snapshot<T>(limiter: &SnapshotLimiter, load: impl Future<Output = Result<T>>) -> Result<T> {
+    let _permit = limiter.acquire().await.map_err(errors::graphql_error)?;
+    load.await
+}
+
+/// Waits for a Phase 1 load, returning `None` when a reorganization ends the subscription first
+async fn load_phase1<T>(
+    load: impl Future<Output = Result<T>>,
+    shutdown_receiver: &mut Receiver<()>,
+) -> Option<Result<T>> {
+    tokio::pin!(load);
+    loop {
+        tokio::select! {
+            biased;
+            shutdown_result = shutdown_receiver.recv() => {
+                match shutdown_result {
+                    Ok(_) => {
+                        info!("Subscription shutting down due to reorg");
+                        return None;
+                    }
+                    Err(async_broadcast::RecvError::Closed) => {
+                        warn!("Shutdown channel closed");
+                        return None;
+                    }
+                    Err(async_broadcast::RecvError::Overflowed(n)) => {
+                        warn!("Shutdown signal overflowed, missed {} signals", n);
+                    }
+                }
+            }
+            result = &mut load => return Some(result),
+        }
+    }
+}
+
+/// Tells whether a reorganization is already waiting before a Phase 1 row is emitted
+fn phase1_shutdown_requested(shutdown_receiver: &mut Receiver<()>) -> bool {
+    match shutdown_receiver.try_recv() {
+        Err(async_broadcast::TryRecvError::Empty) => false,
+        Ok(_) => {
+            info!("Subscription shutting down due to reorg");
+            true
+        }
+        Err(async_broadcast::TryRecvError::Closed) => {
+            warn!("Shutdown channel closed");
+            true
+        }
+        Err(async_broadcast::TryRecvError::Overflowed(n)) => {
+            warn!("Shutdown signal overflowed, missed {} signals", n);
+            true
+        }
+    }
+}
+
+/// Returns the positions of `len` rows in random order
+///
+/// Snapshots are emitted in random order so that clients do not come to rely on one. A shared
+/// snapshot cannot be shuffled in place, hence the order is drawn separately per subscription.
+fn shuffled_order(len: usize) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..len).collect();
+    order.shuffle(&mut rand::rng());
+    order
+}
 
 /// Captures the current registry-wide configuration and subscribes to later changes atomically.
 ///
@@ -70,25 +154,30 @@ mod approval;
 async fn capture_service_registry_config_synchronized(
     indexer_state: &IndexerState,
     db: &DatabaseConnection,
-) -> Result<(ServiceRegistryConfig, Receiver<IndexerEvent>, Receiver<()>)> {
-    let _lock = indexer_state.acquire_watermark_lock().await;
+) -> Result<(ServiceRegistryConfig, Receiver<Arc<IndexerEvent>>, Receiver<()>)> {
+    indexer_state
+        .read_synchronized(SYNCHRONIZED_READ_TIMEOUT, async {
+            let model = ServiceRegistryConfigEntity::find()
+                .one(db)
+                .await
+                .map_err(|e| {
+                    async_graphql::Error::new(errors::messages::query_error("service registry config query", e))
+                })?
+                .ok_or_else(|| {
+                    async_graphql::Error::new(errors::messages::not_found(
+                        "service_registry_config",
+                        "not initialized",
+                    ))
+                })?;
+            let config = service_registry_config_from_model(model).map_err(|e| async_graphql::Error::new(e.message))?;
 
-    let model = ServiceRegistryConfigEntity::find()
-        .one(db)
+            let event_receiver = indexer_state.subscribe_to_events();
+            let shutdown_receiver = indexer_state.subscribe_to_shutdown();
+
+            Ok((config, event_receiver, shutdown_receiver))
+        })
         .await
-        .map_err(|e| async_graphql::Error::new(errors::messages::query_error("service registry config query", e)))?
-        .ok_or_else(|| {
-            async_graphql::Error::new(errors::messages::not_found(
-                "service_registry_config",
-                "not initialized",
-            ))
-        })?;
-    let config = service_registry_config_from_model(model).map_err(|e| async_graphql::Error::new(e.message))?;
-
-    let event_receiver = indexer_state.subscribe_to_events();
-    let shutdown_receiver = indexer_state.subscribe_to_shutdown();
-
-    Ok((config, event_receiver, shutdown_receiver))
+        .map_err(|_| synchronized_read_timed_out("service registry config query"))?
 }
 
 async fn query_service_entries_at_watermark(
@@ -123,30 +212,35 @@ async fn capture_service_types_synchronized(
     indexer_state: &IndexerState,
     db: &DatabaseConnection,
     service_type: Option<&ServiceType>,
-) -> Result<(Vec<ServiceTypeUpdate>, Receiver<IndexerEvent>, Receiver<()>)> {
-    let _lock = indexer_state.acquire_watermark_lock().await;
-    let aggregates = match service_type {
-        Some(service_type) => fetch_service_types_by_id(db, &[service_type.as_ref().to_vec()]).await,
-        None => fetch_service_types(db).await,
-    }
-    .map_err(|e| async_graphql::Error::new(errors::messages::query_error("service type snapshot", e)))?;
+) -> Result<(Vec<ServiceTypeUpdate>, Receiver<Arc<IndexerEvent>>, Receiver<()>)> {
+    indexer_state
+        .read_synchronized(SYNCHRONIZED_READ_TIMEOUT, async {
+            let aggregates = match service_type {
+                Some(service_type) => fetch_service_types_by_id(db, &[service_type.as_ref().to_vec()]).await,
+                None => fetch_service_types(db).await,
+            }
+            .map_err(|e| async_graphql::Error::new(errors::messages::query_error("service type snapshot", e)))?;
 
-    let mut initial = Vec::with_capacity(aggregates.len());
-    for aggregate in aggregates {
-        let config = service_type_from_aggregate(aggregate).map_err(|e| async_graphql::Error::new(e.message))?;
-        initial.push(ServiceTypeUpdate {
-            kind: ServiceTypeUpdateKind::Registered,
-            service_type: Some(config.service_type.clone()),
-            config: Some(config),
-            registry_config: None,
-        });
-    }
+            let mut initial = Vec::with_capacity(aggregates.len());
+            for aggregate in aggregates {
+                let config =
+                    service_type_from_aggregate(aggregate).map_err(|e| async_graphql::Error::new(e.message))?;
+                initial.push(ServiceTypeUpdate {
+                    kind: ServiceTypeUpdateKind::Registered,
+                    service_type: Some(config.service_type.clone()),
+                    config: Some(config),
+                    registry_config: None,
+                });
+            }
 
-    Ok((
-        initial,
-        indexer_state.subscribe_to_events(),
-        indexer_state.subscribe_to_shutdown(),
-    ))
+            Ok((
+                initial,
+                indexer_state.subscribe_to_events(),
+                indexer_state.subscribe_to_shutdown(),
+            ))
+        })
+        .await
+        .map_err(|_| synchronized_read_timed_out("service type snapshot"))?
 }
 
 /// Watermark representing the last fully processed blockchain position
@@ -189,100 +283,240 @@ pub struct Watermark {
 async fn capture_watermark_synchronized(
     indexer_state: &IndexerState,
     db: &DatabaseConnection,
-) -> Result<(Watermark, Receiver<IndexerEvent>, Receiver<()>)> {
-    // Acquire read lock - this waits for any in-progress block processing to complete
-    let _lock = indexer_state.acquire_watermark_lock().await;
-
-    // Query the current watermark from chain_info table
-    let chain_info = ChainInfoEntity::find()
-        .one(db)
+) -> Result<(Watermark, Receiver<Arc<IndexerEvent>>, Receiver<()>)> {
+    capture_snapshot_point_synchronized(indexer_state, db)
         .await
-        .map_err(|e| async_graphql::Error::new(errors::messages::query_error("chain_info query", e)))?
-        .ok_or_else(|| async_graphql::Error::new(errors::messages::not_found("chain_info", "not initialized")))?;
+        .map(|(watermark, _, event_receiver, shutdown_receiver)| (watermark, event_receiver, shutdown_receiver))
+}
 
-    let watermark = Watermark {
-        block: chain_info.last_indexed_block,
-        tx_index: chain_info.last_indexed_tx_index.unwrap_or(0),
-        log_index: chain_info.last_indexed_log_index.unwrap_or(0),
-    };
+/// Captures the watermark like [`capture_watermark_synchronized`], together with the
+/// [`SnapshotPoint`] it belongs to
+///
+/// The point is what a snapshot shared between subscriptions is keyed by. It is read under the
+/// same lock as the watermark: a reorganization signaled in between would otherwise pair the
+/// block of one fork with the epoch of the next.
+async fn capture_snapshot_point_synchronized(
+    indexer_state: &IndexerState,
+    db: &DatabaseConnection,
+) -> Result<(Watermark, SnapshotPoint, Receiver<Arc<IndexerEvent>>, Receiver<()>)> {
+    // Acquire read lock - this waits for any in-progress block processing to complete.
+    // The read is bounded: the indexer cannot process a block while the lock is held.
+    indexer_state
+        .read_synchronized(SYNCHRONIZED_READ_TIMEOUT, async {
+            // Query the current watermark from chain_info table
+            let chain_info = ChainInfoEntity::find()
+                .one(db)
+                .await
+                .map_err(|e| async_graphql::Error::new(errors::messages::query_error("chain_info query", e)))?
+                .ok_or_else(|| {
+                    async_graphql::Error::new(errors::messages::not_found("chain_info", "not initialized"))
+                })?;
 
-    // Subscribe to event bus and shutdown signal while still holding the lock
-    // This ensures no events can be published between reading watermark and subscribing
-    let event_receiver = indexer_state.subscribe_to_events();
-    let shutdown_receiver = indexer_state.subscribe_to_shutdown();
+            let watermark = Watermark {
+                block: chain_info.last_indexed_block,
+                tx_index: chain_info.last_indexed_tx_index.unwrap_or(0),
+                log_index: chain_info.last_indexed_log_index.unwrap_or(0),
+            };
 
-    // Lock is automatically released when _lock goes out of scope
-    Ok((watermark, event_receiver, shutdown_receiver))
+            // Subscribe to event bus and shutdown signal while still holding the lock
+            // This ensures no events can be published between reading watermark and subscribing
+            let event_receiver = indexer_state.subscribe_to_events();
+            let shutdown_receiver = indexer_state.subscribe_to_shutdown();
+
+            let point = SnapshotPoint {
+                reorg_epoch: indexer_state.reorg_epoch(),
+                block: watermark.block,
+                tx_index: watermark.tx_index,
+                log_index: watermark.log_index,
+                failed_indexed_block_updates: indexer_state.failed_indexed_block_updates(),
+            };
+
+            // Lock is automatically released when the synchronized read returns
+            Ok((watermark, point, event_receiver, shutdown_receiver))
+        })
+        .await
+        .map_err(|_| synchronized_read_timed_out("chain_info query"))?
 }
 
 /// Queries all non-closed channels at a specific watermark
 ///
 /// This implements the Phase 1 historical snapshot by querying all channels
-/// that were open or pending-to-close at the watermark position. Uses temporal
-/// queries to get the state as it existed at that exact point in time.
-///
-/// Channels are returned in batches for efficient processing.
+/// that were open or pending-to-close at the watermark position, using the latest
+/// state of each channel published up to the watermark block.
 ///
 /// # Arguments
 ///
 /// * `db` - Database connection
 /// * `watermark` - Point in time to query channels at
-/// * `batch_size` - Number of channels to process per batch
 ///
 /// # Returns
 ///
 /// Vector of ChannelUpdate objects with complete channel and account information
-async fn query_channels_at_watermark(
+async fn query_channels_at_watermark(db: &DatabaseConnection, watermark: &Watermark) -> Result<Vec<ChannelUpdate>> {
+    // Only the latest state of each channel is read; CLOSED channels (status 0) are left out
+    let non_closed = latest_channel_states(
+        db,
+        watermark,
+        Condition::all(),
+        Condition::all().add(channel_state::Column::Status.ne(0)),
+    )
+    .await?;
+
+    channel_updates_from_states(db, non_closed).await
+}
+
+/// Maximum number of channel state ids bound into one query, well below the bind parameter limits of
+/// PostgreSQL (65535) and SQLite (32766)
+const CHANNEL_STATE_ID_CHUNK: usize = 10_000;
+
+/// Reads the latest state, published up to `watermark`, of each channel matching `channels`, together
+/// with its channel, keeping the states that match `states`
+///
+/// The latest state ids are resolved first, with a correlated top-one subquery per channel served by
+/// `idx_channel_state_position`, and the states are then fetched by primary key. The cost therefore
+/// follows the number of channels rather than the length of their state history: in a single statement
+/// PostgreSQL hash-joins the ids against the whole `channel_state` table instead. A channel's states
+/// have unique positions, so the position alone orders them.
+async fn latest_channel_states(
     db: &DatabaseConnection,
     watermark: &Watermark,
-    _batch_size: usize, // Reserved for future pagination implementation
-) -> Result<Vec<ChannelUpdate>> {
-    // Query all channels (identity table has no temporal component)
-    let channels = channel::Entity::find()
+    channels: Condition,
+    states: Condition,
+) -> Result<Vec<(channel::Model, channel_state::Model)>> {
+    let latest = Alias::new("latest_channel_state");
+    let latest_state_id = Query::select()
+        .column((latest.clone(), channel_state::Column::Id))
+        .from_as(channel_state::Entity, latest.clone())
+        .and_where(
+            Expr::col((latest.clone(), channel_state::Column::ChannelId))
+                .equals((channel::Entity, channel::Column::Id)),
+        )
+        .and_where(Expr::col((latest.clone(), channel_state::Column::PublishedBlock)).lte(watermark.block))
+        .order_by((latest.clone(), channel_state::Column::PublishedBlock), Order::Desc)
+        .order_by((latest.clone(), channel_state::Column::PublishedTxIndex), Order::Desc)
+        .order_by((latest, channel_state::Column::PublishedLogIndex), Order::Desc)
+        .limit(1)
+        .to_owned();
+
+    // A channel without any state up to the watermark yields NULL
+    let latest_state_ids: Vec<i64> = channel::Entity::find()
+        .select_only()
+        .expr(Expr::from(SubQueryStatement::from(latest_state_id)))
+        .filter(channels)
+        .into_tuple::<Option<i64>>()
         .all(db)
         .await
-        .map_err(|e| async_graphql::Error::new(errors::messages::query_error("channels query", e)))?;
+        .map_err(|e| async_graphql::Error::new(errors::messages::query_error("channel_state id query", e)))?
+        .into_iter()
+        .flatten()
+        .collect();
 
-    if channels.is_empty() {
-        return Ok(Vec::new());
+    let mut latest_states = Vec::with_capacity(latest_state_ids.len());
+    for ids in latest_state_ids.chunks(CHANNEL_STATE_ID_CHUNK) {
+        let rows = channel_state::Entity::find()
+            .filter(channel_state::Column::Id.is_in(ids.iter().copied()))
+            .filter(states.clone())
+            .find_also_related(channel::Entity)
+            .all(db)
+            .await
+            .map_err(|e| async_graphql::Error::new(errors::messages::query_error("channel_state query", e)))?;
+        latest_states.extend(
+            rows.into_iter()
+                .filter_map(|(state, channel)| channel.map(|channel| (channel, state))),
+        );
     }
 
-    let channel_ids: Vec<i64> = channels.iter().map(|c| c.id).collect();
+    Ok(latest_states)
+}
 
-    // Query channel_state for all channels, filtered by watermark
-    // Only get states published at or before the watermark
-    let channel_states_query = channel_state::Entity::find()
-        .filter(channel_state::Column::ChannelId.is_in(channel_ids.clone()))
-        .filter(watermark_condition(watermark))
+/// Queries the latest state of every channel that changed after `after`, up to the watermark
+///
+/// This is phase 1 of a resumed graph subscription. Unlike the snapshot, closed channels are included: a client
+/// that resumes must also learn about channels that closed while it was disconnected.
+///
+/// The result is ordered by the position of each channel's latest state, oldest first, so a client cut off part
+/// way can resume from the cursor of the last entry it received without skipping any channel.
+async fn query_channel_changes_after(
+    db: &DatabaseConnection,
+    after: &Watermark,
+    until: &Watermark,
+) -> Result<Vec<ChannelUpdate>> {
+    // A correlated top-one query works on both PostgreSQL and SQLite. Apply the watermark inside it so
+    // a newer state committed during phase 1 cannot hide the state that belongs to this resume window.
+    let latest = Alias::new("latest_channel_state");
+    let latest_state_id = Query::select()
+        .column((latest.clone(), channel_state::Column::Id))
+        .from_as(channel_state::Entity, latest.clone())
+        .and_where(
+            Expr::col((latest.clone(), channel_state::Column::ChannelId))
+                .equals((channel_state::Entity, channel_state::Column::ChannelId)),
+        )
+        .and_where(Expr::col((latest.clone(), channel_state::Column::PublishedBlock)).lte(until.block))
+        .order_by((latest.clone(), channel_state::Column::PublishedBlock), Order::Desc)
+        .order_by((latest.clone(), channel_state::Column::PublishedTxIndex), Order::Desc)
+        .order_by((latest.clone(), channel_state::Column::PublishedLogIndex), Order::Desc)
+        .order_by((latest, channel_state::Column::Id), Order::Desc)
+        .limit(1)
+        .to_owned();
+
+    let changed_states = channel_state::Entity::find()
+        .filter(channel_state::Column::Id.in_subquery(latest_state_id))
+        .filter(position_after_condition(after))
+        .filter(watermark_condition(until))
         .order_by_desc(channel_state::Column::PublishedBlock)
         .order_by_desc(channel_state::Column::PublishedTxIndex)
-        .order_by_desc(channel_state::Column::PublishedLogIndex);
-
-    let channel_states = channel_states_query
+        .order_by_desc(channel_state::Column::PublishedLogIndex)
+        .order_by_desc(channel_state::Column::Id)
         .all(db)
         .await
         .map_err(|e| async_graphql::Error::new(errors::messages::query_error("channel_state query", e)))?;
 
-    // Build map of channel_id -> latest state (first occurrence due to ordering)
-    let mut state_map: HashMap<i64, channel_state::Model> = HashMap::new();
-    for state in channel_states {
-        state_map.entry(state.channel_id).or_insert(state);
+    // The database returns at most one state per channel; index them for the identity lookup.
+    let mut state_map: HashMap<i64, channel_state::Model> = changed_states
+        .into_iter()
+        .map(|state| (state.channel_id, state))
+        .collect();
+    if state_map.is_empty() {
+        return Ok(Vec::new());
     }
 
-    // Filter out CLOSED channels (status != 0)
-    let non_closed_channels: Vec<_> = channels
-        .into_iter()
-        .filter(|c| state_map.get(&c.id).map(|s| s.status != 0).unwrap_or(false))
-        .collect();
+    let channels = channel::Entity::find()
+        .filter(channel::Column::Id.is_in(state_map.keys().copied().collect::<Vec<_>>()))
+        .all(db)
+        .await
+        .map_err(|e| async_graphql::Error::new(errors::messages::query_error("channels query", e)))?;
 
-    if non_closed_channels.is_empty() {
+    let mut changed: Vec<_> = channels
+        .into_iter()
+        .filter_map(|channel| state_map.remove(&channel.id).map(|state| (channel, state)))
+        .collect();
+    changed.sort_by_key(|(_, state)| {
+        (
+            state.published_block,
+            state.published_tx_index,
+            state.published_log_index,
+            state.id,
+        )
+    });
+
+    channel_updates_from_states(db, changed).await
+}
+
+/// Builds the [`ChannelUpdate`] of each channel and state, fetching all their accounts in one batch
+///
+/// The order of `channels` is kept.
+async fn channel_updates_from_states(
+    db: &DatabaseConnection,
+    channels: Vec<(channel::Model, channel_state::Model)>,
+) -> Result<Vec<ChannelUpdate>> {
+    if channels.is_empty() {
         return Ok(Vec::new());
     }
 
     // Collect all unique account IDs we need to fetch
-    let mut account_ids: Vec<i64> = non_closed_channels
+    let mut account_ids: Vec<i64> = channels
         .iter()
-        .flat_map(|c| vec![c.source, c.destination])
+        .flat_map(|(c, _)| vec![c.source, c.destination])
         .collect();
     account_ids.sort_unstable();
     account_ids.dedup();
@@ -296,25 +530,30 @@ async fn query_channels_at_watermark(
     let account_map: HashMap<_, _> = accounts_result.into_iter().map(|a| (a.keyid, a)).collect();
 
     // Build ChannelUpdate objects
-    let mut results = Vec::new();
-    for channel in non_closed_channels {
-        let state = match state_map.get(&channel.id) {
-            Some(s) => s,
-            None => {
-                error!(
-                    "Channel {} missing state after filtering - data inconsistency",
-                    channel.id
-                );
-                continue; // Skip this channel instead of panicking
-            }
-        };
-
+    let mut results = Vec::with_capacity(channels.len());
+    for (channel, state) in channels {
         let source_account = account_map
             .get(&channel.source)
             .ok_or_else(|| async_graphql::Error::new(errors::messages::not_found("Source account", channel.source)))?;
 
         let dest_account = account_map.get(&channel.destination).ok_or_else(|| {
             async_graphql::Error::new(errors::messages::not_found("Destination account", channel.destination))
+        })?;
+
+        let position = ChannelStatePosition::from_published(
+            state.published_block,
+            state.published_tx_index,
+            state.published_log_index,
+        )
+        .map_err(|e| {
+            async_graphql::Error::new(errors::messages::conversion_error(
+                "i64",
+                "u64",
+                format!(
+                    "channel state position ({}, {}, {}) ({})",
+                    state.published_block, state.published_tx_index, state.published_log_index, e
+                ),
+            ))
         })?;
 
         // Convert to GraphQL types
@@ -361,6 +600,7 @@ async fn query_channels_at_watermark(
             channel: channel_gql,
             source: source_gql,
             destination: dest_gql,
+            position: Some(position),
         });
     }
 
@@ -399,68 +639,33 @@ async fn query_channels_at_watermark_with_filters(
     // Convert GraphQL ChannelStatus to internal status code (i16)
     let status_code: Option<i16> = status.map(|s| s.into());
 
-    // Build query with filters
-    let mut query = channel::Entity::find();
+    // Select the channels to look at, then read only the latest state of each
+    let mut channels = Condition::all();
 
     if let Some(src) = source_i64 {
-        query = query.filter(channel::Column::Source.eq(src));
+        channels = channels.add(channel::Column::Source.eq(src));
     }
 
     if let Some(dst) = dest_i64 {
-        query = query.filter(channel::Column::Destination.eq(dst));
+        channels = channels.add(channel::Column::Destination.eq(dst));
     }
 
     if let Some(ch_id) = concrete_channel_id.as_ref() {
         // Normalize channel ID by stripping 0x prefix
         let normalized_id = ch_id.strip_prefix("0x").unwrap_or(ch_id);
-        query = query.filter(channel::Column::ConcreteChannelId.eq(normalized_id.to_string()));
+        channels = channels.add(channel::Column::ConcreteChannelId.eq(normalized_id.to_string()));
     }
 
-    let channels = query
-        .all(db)
-        .await
-        .map_err(|e| async_graphql::Error::new(errors::messages::query_error("channels query", e)))?;
-
-    if channels.is_empty() {
-        return Ok(Vec::new());
+    let mut states = Condition::all();
+    if let Some(status_filter) = status_code {
+        states = states.add(channel_state::Column::Status.eq(status_filter));
     }
 
-    let channel_ids: Vec<i64> = channels.iter().map(|c| c.id).collect();
+    let channel_states = latest_channel_states(db, watermark, channels, states).await?;
 
-    // Query channel_state for all channels, filtered by watermark
-    let channel_states_query = channel_state::Entity::find()
-        .filter(channel_state::Column::ChannelId.is_in(channel_ids))
-        .filter(watermark_condition(watermark))
-        .order_by_desc(channel_state::Column::PublishedBlock)
-        .order_by_desc(channel_state::Column::PublishedTxIndex)
-        .order_by_desc(channel_state::Column::PublishedLogIndex);
-
-    let channel_states = channel_states_query
-        .all(db)
-        .await
-        .map_err(|e| async_graphql::Error::new(errors::messages::query_error("channel_state query", e)))?;
-
-    // Build map of channel_id -> latest state
-    let mut state_map: HashMap<i64, channel_state::Model> = HashMap::new();
-    for state in channel_states {
-        state_map.entry(state.channel_id).or_insert(state);
-    }
-
-    // Filter channels by status and build result
-    let mut results = Vec::new();
-    for channel in channels {
-        let state = match state_map.get(&channel.id) {
-            Some(s) => s,
-            None => continue, // Skip channels without state
-        };
-
-        // Apply status filter if provided
-        if let Some(status_filter) = status_code
-            && state.status != status_filter
-        {
-            continue;
-        }
-
+    // Build result
+    let mut results = Vec::with_capacity(channel_states.len());
+    for (channel, state) in channel_states {
         // Convert to GraphQL Channel type
         let channel_gql = Channel {
             concrete_channel_id: channel.concrete_channel_id,
@@ -501,6 +706,44 @@ fn watermark_condition(watermark: &Watermark) -> Condition {
     Condition::all().add(channel_state::Column::PublishedBlock.lte(watermark.block))
 }
 
+/// Selects channel states published strictly after `after`, ordered by block, then transaction, then log
+fn position_after_condition(after: &Watermark) -> Condition {
+    Condition::any()
+        .add(channel_state::Column::PublishedBlock.gt(after.block))
+        .add(
+            Condition::all()
+                .add(channel_state::Column::PublishedBlock.eq(after.block))
+                .add(channel_state::Column::PublishedTxIndex.gt(after.tx_index)),
+        )
+        .add(
+            Condition::all()
+                .add(channel_state::Column::PublishedBlock.eq(after.block))
+                .add(channel_state::Column::PublishedTxIndex.eq(after.tx_index))
+                .add(channel_state::Column::PublishedLogIndex.gt(after.log_index)),
+        )
+}
+
+/// Turns a resume cursor from a client into a database position
+fn cursor_to_watermark(cursor: ChannelStateCursor) -> Result<Watermark> {
+    let convert = |value: UInt64| {
+        i64::try_from(value.0).map_err(|_| {
+            errors::graphql_error(errors::invalid_pagination("after exceeds the supported database range"))
+        })
+    };
+    Ok(Watermark {
+        block: convert(cursor.block)?,
+        tx_index: convert(cursor.transaction_index)?,
+        log_index: convert(cursor.log_index)?,
+    })
+}
+
+/// The cursor of the last snapshot entry: everything up to the watermark has been sent
+fn watermark_position(watermark: &Watermark) -> Option<ChannelStatePosition> {
+    ChannelStatePosition::from_published(watermark.block, watermark.tx_index, watermark.log_index)
+        .inspect_err(|error| warn!(?watermark, %error, "failed to convert channel graph watermark to cursor"))
+        .ok()
+}
+
 trait CurvyPositioned {
     fn position(&self) -> &CurvyEventPosition;
 }
@@ -523,9 +766,26 @@ impl CurvyPositioned for CurvyCommittedNullifier {
     }
 }
 
+/// Number of Curvy history rows loaded while holding one snapshot permit.
+const CURVY_HISTORY_PAGE_SIZE: usize = 500;
+
+/// Columns and row accessor that locate a Curvy history row in chain order
+struct CurvyHistoryPosition<E: EntityTrait> {
+    columns: [E::Column; 4],
+    of: fn(&E::Model) -> [i64; 4],
+}
+
+/// Reads a Curvy history page by page, ordered by chain position
+///
+/// Each page acquires a snapshot permit, loads at most `page_size` rows into memory and releases
+/// the permit and the connection before its rows are yielded. The next page starts strictly after
+/// the last row of the previous one, and a page shorter than `page_size` ends the history.
 fn curvy_history_stream<E, T, F>(
+    limiter: SnapshotLimiter,
     db: DatabaseConnection,
     query: Select<E>,
+    position: CurvyHistoryPosition<E>,
+    page_size: usize,
     operation: &'static str,
     convert: F,
 ) -> impl Stream<Item = Result<T>>
@@ -536,20 +796,56 @@ where
     F: Fn(E::Model) -> std::result::Result<T, blokli_api_types::QueryFailedError> + Send + Sync + 'static,
 {
     try_stream! {
-        let mut rows = query
-            .stream(&db)
-            .await
-            .map_err(|error| errors::graphql_error(errors::query_failed(operation, error)))?;
-        while let Some(row) = rows.next().await {
-            let model = row.map_err(|error| errors::graphql_error(errors::query_failed(operation, error)))?;
-            yield convert(model).map_err(errors::graphql_error)?;
+        let CurvyHistoryPosition { columns, of } = position;
+        let [block, transaction_index, log_index, event_item_index] = columns;
+        let mut after: Option<[i64; 4]> = None;
+        loop {
+            let mut page_query = query.clone();
+            if let Some([block_position, tx_position, log_position, item_position]) = after {
+                page_query = page_query.filter(curvy::event_cursor_condition(
+                    block,
+                    transaction_index,
+                    log_index,
+                    event_item_index,
+                    curvy::DatabaseEventCursor {
+                        block: block_position,
+                        transaction_index: tx_position,
+                        log_index: log_position,
+                        event_item_index: item_position,
+                        block_hash: None,
+                    },
+                ));
+            }
+
+            let page = {
+                let _permit = limiter.acquire().await.map_err(errors::graphql_error)?;
+                page_query
+                    .limit(u64::try_from(page_size).unwrap_or(u64::MAX))
+                    .all(&db)
+                    .await
+                    .map_err(|error| errors::graphql_error(errors::query_failed(operation, error)))?
+            };
+            let page_len = page.len();
+            let next_after = page.last().map(of);
+
+            for model in page {
+                yield convert(model).map_err(errors::graphql_error)?;
+            }
+
+            if page_len < page_size {
+                break;
+            }
+            match next_after {
+                Some(next_after) => after = Some(next_after),
+                None => break,
+            }
         }
     }
 }
 
 fn curvy_event_stream<T, H, F>(
     historical: H,
-    mut event_receiver: Receiver<IndexerEvent>,
+    mut event_receiver: Receiver<Arc<IndexerEvent>>,
     mut shutdown_receiver: Receiver<()>,
     start_block: Option<u64>,
     select: F,
@@ -557,7 +853,7 @@ fn curvy_event_stream<T, H, F>(
 where
     T: CurvyPositioned + Send + 'static,
     H: Stream<Item = Result<T>> + Send + 'static,
-    F: Fn(IndexerEvent) -> Option<T> + Send + Sync + 'static,
+    F: Fn(&IndexerEvent) -> Option<T> + Send + Sync + 'static,
 {
     try_stream! {
         pin_mut!(historical);
@@ -609,7 +905,7 @@ where
                     }
                 }
             }?;
-            if let Some(event) = select(event)
+            if let Some(event) = select(&event)
                 && start_block.is_none_or(|start_block| event.position().block.0 >= start_block)
             {
                 yield event;
@@ -708,6 +1004,7 @@ impl SubscriptionRoot {
     ) -> Result<impl Stream<Item = Result<CurvyPendingNote>>> {
         let db = ctx.data::<DatabaseConnection>()?.clone();
         let indexer_state = ctx.data::<IndexerState>()?.clone();
+        let snapshots = ctx.data::<SubscriptionSnapshots>()?.clone();
         let (watermark, event_receiver, shutdown_receiver) =
             capture_watermark_synchronized(&indexer_state, &db).await?;
         let start_block = curvy_start_block(from_block)?;
@@ -717,12 +1014,25 @@ impl SubscriptionRoot {
             query = query.filter(curvy_pending_note::Column::PublishedBlock.gte(start_block.database));
         }
         let historical = curvy_history_stream(
+            snapshots.limiter.clone(),
             db,
             query
                 .order_by_asc(curvy_pending_note::Column::PublishedBlock)
                 .order_by_asc(curvy_pending_note::Column::PublishedTxIndex)
                 .order_by_asc(curvy_pending_note::Column::PublishedLogIndex)
                 .order_by_asc(curvy_pending_note::Column::EventItemIndex),
+            CurvyHistoryPosition {
+                columns: curvy_pending_note::Entity::POSITION,
+                of: |row| {
+                    [
+                        row.published_block,
+                        row.published_tx_index,
+                        row.published_log_index,
+                        row.event_item_index,
+                    ]
+                },
+            },
+            CURVY_HISTORY_PAGE_SIZE,
             "fetch Curvy pending-note history",
             curvy::pending_note,
         );
@@ -732,7 +1042,7 @@ impl SubscriptionRoot {
             shutdown_receiver,
             start_block.map(|start_block| start_block.api),
             |event| match event {
-                IndexerEvent::CurvyPendingNote(event) => Some(event),
+                IndexerEvent::CurvyPendingNote(event) => Some(event.clone()),
                 _ => None,
             },
         ))
@@ -751,6 +1061,7 @@ impl SubscriptionRoot {
     ) -> Result<impl Stream<Item = Result<CurvyCommittedNote>>> {
         let db = ctx.data::<DatabaseConnection>()?.clone();
         let indexer_state = ctx.data::<IndexerState>()?.clone();
+        let snapshots = ctx.data::<SubscriptionSnapshots>()?.clone();
         let (watermark, event_receiver, shutdown_receiver) =
             capture_watermark_synchronized(&indexer_state, &db).await?;
         let start_block = curvy_start_block(from_block)?;
@@ -760,12 +1071,25 @@ impl SubscriptionRoot {
             query = query.filter(curvy_committed_note::Column::PublishedBlock.gte(start_block.database));
         }
         let historical = curvy_history_stream(
+            snapshots.limiter.clone(),
             db,
             query
                 .order_by_asc(curvy_committed_note::Column::PublishedBlock)
                 .order_by_asc(curvy_committed_note::Column::PublishedTxIndex)
                 .order_by_asc(curvy_committed_note::Column::PublishedLogIndex)
                 .order_by_asc(curvy_committed_note::Column::EventItemIndex),
+            CurvyHistoryPosition {
+                columns: curvy_committed_note::Entity::POSITION,
+                of: |row| {
+                    [
+                        row.published_block,
+                        row.published_tx_index,
+                        row.published_log_index,
+                        row.event_item_index,
+                    ]
+                },
+            },
+            CURVY_HISTORY_PAGE_SIZE,
             "fetch Curvy committed-note history",
             curvy::committed_note,
         );
@@ -775,7 +1099,7 @@ impl SubscriptionRoot {
             shutdown_receiver,
             start_block.map(|start_block| start_block.api),
             |event| match event {
-                IndexerEvent::CurvyCommittedNote(event) => Some(event),
+                IndexerEvent::CurvyCommittedNote(event) => Some(event.clone()),
                 _ => None,
             },
         ))
@@ -794,6 +1118,7 @@ impl SubscriptionRoot {
     ) -> Result<impl Stream<Item = Result<CurvyCommittedNullifier>>> {
         let db = ctx.data::<DatabaseConnection>()?.clone();
         let indexer_state = ctx.data::<IndexerState>()?.clone();
+        let snapshots = ctx.data::<SubscriptionSnapshots>()?.clone();
         let (watermark, event_receiver, shutdown_receiver) =
             capture_watermark_synchronized(&indexer_state, &db).await?;
         let start_block = curvy_start_block(from_block)?;
@@ -803,12 +1128,25 @@ impl SubscriptionRoot {
             query = query.filter(curvy_committed_nullifier::Column::PublishedBlock.gte(start_block.database));
         }
         let historical = curvy_history_stream(
+            snapshots.limiter.clone(),
             db,
             query
                 .order_by_asc(curvy_committed_nullifier::Column::PublishedBlock)
                 .order_by_asc(curvy_committed_nullifier::Column::PublishedTxIndex)
                 .order_by_asc(curvy_committed_nullifier::Column::PublishedLogIndex)
                 .order_by_asc(curvy_committed_nullifier::Column::EventItemIndex),
+            CurvyHistoryPosition {
+                columns: curvy_committed_nullifier::Entity::POSITION,
+                of: |row| {
+                    [
+                        row.published_block,
+                        row.published_tx_index,
+                        row.published_log_index,
+                        row.event_item_index,
+                    ]
+                },
+            },
+            CURVY_HISTORY_PAGE_SIZE,
             "fetch Curvy committed-nullifier history",
             curvy::committed_nullifier,
         );
@@ -818,7 +1156,7 @@ impl SubscriptionRoot {
             shutdown_receiver,
             start_block.map(|start_block| start_block.api),
             |event| match event {
-                IndexerEvent::CurvyCommittedNullifier(event) => Some(event),
+                IndexerEvent::CurvyCommittedNullifier(event) => Some(event.clone()),
                 _ => None,
             },
         ))
@@ -906,33 +1244,45 @@ impl SubscriptionRoot {
             .map_err(|e| async_graphql::Error::new(errors::messages::context_error("IndexerState", e.message)))?
             .clone();
 
+        let snapshots = ctx.data::<SubscriptionSnapshots>()?.clone();
+
         // Capture watermark and subscribe to event bus (synchronized)
         let (watermark, mut event_receiver, mut shutdown_receiver) =
             capture_watermark_synchronized(&indexer_state, &db).await?;
 
         Ok(stream! {
             // Phase 1: Stream historical snapshot of all matching channels at watermark
-            match query_channels_at_watermark_with_filters(
-                &db,
-                &watermark,
-                source_key_id,
-                destination_key_id,
-                concrete_channel_id.clone(),
-                status,
+            match load_phase1(
+                load_snapshot(
+                    &snapshots.limiter,
+                    query_channels_at_watermark_with_filters(
+                        &db,
+                        &watermark,
+                        source_key_id,
+                        destination_key_id,
+                        concrete_channel_id.clone(),
+                        status,
+                    ),
+                ),
+                &mut shutdown_receiver,
             )
             .await
             {
-                Ok(mut historical_channels) => {
+                Some(Ok(mut historical_channels)) => {
                     historical_channels.shuffle(&mut rand::rng());
                     debug!("Phase 1: Yielding {} historical channels", historical_channels.len());
                     for channel in historical_channels {
+                        if phase1_shutdown_requested(&mut shutdown_receiver) {
+                            return;
+                        }
                         yield channel;
                     }
                 }
-                Err(e) => {
+                Some(Err(e)) => {
                     error!(error = ?e, "failed to query historical channels");
                     return; // Terminate subscription on error
                 }
+                None => return,
             }
 
             debug!("Phase 2: Listening for channel update events");
@@ -961,7 +1311,7 @@ impl SubscriptionRoot {
 
                     // Receive event from event bus
                     event_result = event_receiver.recv() => {
-                        match event_result {
+                        match event_result.as_deref() {
                             Ok(IndexerEvent::ChannelUpdated(channel_update)) => {
                                 // Extract channel from event
                                 let channel = &channel_update.channel;
@@ -1001,8 +1351,12 @@ impl SubscriptionRoot {
                                 return;
                             }
                             Err(async_broadcast::RecvError::Overflowed(n)) => {
-                                warn!("Event bus overflowed ({}); channelUpdated may miss events - client should reconnect", n);
-                                // Continue but log warning - client may need to reconnect
+                                warn!(
+                                    subscription = "channelUpdated",
+                                    missed = n,
+                                    "event bus overflowed, ending subscription so the client reconnects"
+                                );
+                                return;
                             }
                         }
                     }
@@ -1044,10 +1398,18 @@ impl SubscriptionRoot {
     ///
     /// **Note:** This is a directed graph. Bidirectional communication requires
     /// channels in both directions, each emitted as a separate entry.
+    ///
+    /// **Resuming:**
+    /// Entries carry a `cursor` (every live update, and the last snapshot entry). A client that reconnects passes
+    /// the last cursor it received as `after`. Instead of the snapshot, it then receives the latest state of every
+    /// channel that changed after that cursor, closed channels included and oldest change first, followed by live
+    /// updates. No change is lost while the client was disconnected.
     #[graphql(name = "openedChannelGraphUpdated")]
     async fn opened_channel_graph_updated(
         &self,
         ctx: &Context<'_>,
+        #[graphql(desc = "Cursor of the last entry received; resumes with every channel change after it")]
+        after: Option<ChannelStateCursor>,
     ) -> Result<impl Stream<Item = OpenedChannelsGraphEntry>> {
         // Get dependencies from context
         let db = ctx.data::<DatabaseConnection>()?.clone();
@@ -1056,26 +1418,71 @@ impl SubscriptionRoot {
             .map_err(|e| async_graphql::Error::new(errors::messages::context_error("IndexerState", e.message)))?
             .clone();
 
-        // Capture watermark and subscribe to event bus (synchronized)
-        let (watermark, mut event_receiver, mut shutdown_receiver) =
-            capture_watermark_synchronized(&indexer_state, &db).await?;
+        let snapshots = ctx.data::<SubscriptionSnapshots>()?.clone();
 
-        // Configuration for Phase 1 batch size
-        const BATCH_SIZE: usize = 100;
+        let after = after.map(cursor_to_watermark).transpose()?;
+
+        // Capture watermark and subscribe to event bus (synchronized)
+        let (watermark, point, mut event_receiver, mut shutdown_receiver) =
+            capture_snapshot_point_synchronized(&indexer_state, &db).await?;
 
         Ok(stream! {
-            // Phase 1: Stream historical snapshot of all non-closed channels at watermark
-            match query_channels_at_watermark(&db, &watermark, BATCH_SIZE).await {
-                Ok(mut historical_channels) => {
-                    historical_channels.shuffle(&mut rand::rng());
-                    for channel_update in historical_channels {
-                        yield channel_update_to_graph_entry(channel_update);
+            match after {
+                // Phase 1, resumed: every channel that changed after the client's cursor, closed ones included
+                Some(after) => match load_phase1(
+                    load_snapshot(
+                        &snapshots.limiter,
+                        query_channel_changes_after(&db, &after, &watermark),
+                    ),
+                    &mut shutdown_receiver,
+                )
+                .await
+                {
+                    Some(Ok(changed_channels)) => {
+                        for channel_update in changed_channels {
+                            if phase1_shutdown_requested(&mut shutdown_receiver) {
+                                return;
+                            }
+                            let cursor = channel_update.position;
+                            yield channel_update_to_graph_entry(channel_update, cursor);
+                        }
                     }
-                }
-                Err(e) => {
-                    error!(error = ?e, "failed to query historical channels");
-                    return; // Terminate subscription on error
-                }
+                    Some(Err(e)) => {
+                        error!(error = ?e, "failed to query channel changes to resume from");
+                        return; // Terminate subscription on error
+                    }
+                    None => return,
+                },
+                // Phase 1: Stream historical snapshot of all non-closed channels at watermark.
+                // Every subscription that starts at the same point gets the same rows, so they are
+                // loaded once and shared.
+                None => match load_phase1(
+                    snapshots.channel_graph.get_or_load(point, {
+                        let (db, limiter) = (db.clone(), snapshots.limiter.clone());
+                        async move { load_snapshot(&limiter, query_channels_at_watermark(&db, &watermark)).await }
+                    }),
+                    &mut shutdown_receiver,
+                )
+                .await
+                {
+                    Some(Ok(historical_channels)) => {
+                        // Only the last entry carries a cursor: a client cut off earlier has not seen the whole
+                        // snapshot, so it must start over rather than resume.
+                        let last = historical_channels.len().saturating_sub(1);
+                        for (index, row) in shuffled_order(historical_channels.len()).into_iter().enumerate() {
+                            if phase1_shutdown_requested(&mut shutdown_receiver) {
+                                return;
+                            }
+                            let cursor = (index == last).then(|| watermark_position(&watermark)).flatten();
+                            yield channel_update_to_graph_entry(historical_channels[row].clone(), cursor);
+                        }
+                    }
+                    Some(Err(e)) => {
+                        error!(error = ?e, "failed to query historical channels");
+                        return; // Terminate subscription on error
+                    }
+                    None => return,
+                },
             }
 
             // Phase 2: Stream real-time updates from event bus
@@ -1103,10 +1510,11 @@ impl SubscriptionRoot {
 
                     // Receive event from event bus
                     event_result = event_receiver.recv() => {
-                        match event_result {
+                        match event_result.as_deref() {
                             Ok(IndexerEvent::ChannelUpdated(channel_update)) => {
                                 // Convert from ChannelUpdate (internal) to OpenedChannelsGraphEntry (API)
-                                yield channel_update_to_graph_entry(*channel_update);
+                                let cursor = channel_update.position;
+                                yield channel_update_to_graph_entry(ChannelUpdate::clone(channel_update), cursor);
                             }
                             Ok(IndexerEvent::AccountUpdated(_)) => {
                                 // Account updates don't affect this subscription
@@ -1133,8 +1541,12 @@ impl SubscriptionRoot {
                                 return;
                             }
                             Err(async_broadcast::RecvError::Overflowed(n)) => {
-                                warn!("Event bus overflowed, missed {} events - consider increasing buffer", n);
-                                // Continue but log warning - client may need to reconnect
+                                warn!(
+                                    subscription = "openedChannelGraphUpdated",
+                                    missed = n,
+                                    "event bus overflowed, ending subscription so the client reconnects"
+                                );
+                                return;
                             }
                         }
                     }
@@ -1171,6 +1583,7 @@ impl SubscriptionRoot {
             .data::<IndexerState>()
             .map_err(|e| async_graphql::Error::new(errors::messages::context_error("IndexerState", e.message)))?
             .clone();
+        let snapshots = ctx.data::<SubscriptionSnapshots>()?.clone();
 
         Ok(stream! {
             // Subscribe to events and shutdown first to avoid missing events
@@ -1178,16 +1591,37 @@ impl SubscriptionRoot {
             let mut shutdown_receiver = indexer_state.subscribe_to_shutdown();
 
             // Emit initial matching accounts
-            match Self::fetch_filtered_accounts(&db, keyid, packet_key.clone(), chain_key.clone()).await {
-                Ok(mut accounts) => {
-                    accounts.shuffle(&mut rand::rng());
-                    for account in accounts {
-                        yield account;
+            let is_unfiltered = keyid.is_none() && packet_key.is_none() && chain_key.is_none();
+            let initial_accounts = load_phase1(
+                async {
+                    if is_unfiltered {
+                        Self::load_all_accounts_shared(&snapshots, &indexer_state, &db).await
+                    } else {
+                        load_snapshot(
+                            &snapshots.limiter,
+                            Self::fetch_filtered_accounts(&db, keyid, packet_key.clone(), chain_key.clone()),
+                        )
+                        .await
+                        .map(Arc::new)
+                    }
+                },
+                &mut shutdown_receiver,
+            )
+            .await;
+            match initial_accounts {
+                Some(Ok(accounts)) => {
+                    for row in shuffled_order(accounts.len()) {
+                        if phase1_shutdown_requested(&mut shutdown_receiver) {
+                            return;
+                        }
+                        yield accounts[row].clone();
                     }
                 }
-                Err(e) => {
+                Some(Err(e)) => {
                     error!(error = ?e, "failed to fetch initial accounts");
+                    return; // Terminate subscription on error
                 }
+                None => return,
             }
 
             // Stream updates from event bus
@@ -1211,11 +1645,11 @@ impl SubscriptionRoot {
                         }
                     }
                     event_result = event_receiver.recv() => {
-                        match event_result {
+                        match event_result.as_deref() {
                             Ok(IndexerEvent::AccountUpdated(account)) => {
                                 // Apply filters
-                                if matches_account_filters(&account, keyid, packet_key.as_deref(), chain_key.as_deref()) {
-                                    yield account;
+                                if matches_account_filters(account, keyid, packet_key.as_deref(), chain_key.as_deref()) {
+                                    yield account.clone();
                                 }
                             }
                             Ok(_) => {
@@ -1226,7 +1660,12 @@ impl SubscriptionRoot {
                                 return;
                             }
                             Err(async_broadcast::RecvError::Overflowed(n)) => {
-                                warn!("Event bus overflowed ({}); accountUpdated may miss events", n);
+                                warn!(
+                                    subscription = "accountUpdated",
+                                    missed = n,
+                                    "event bus overflowed, ending subscription so the client reconnects"
+                                );
+                                return;
                             }
                         }
                     }
@@ -1276,17 +1715,36 @@ impl SubscriptionRoot {
         // at a block boundary and cannot observe half of a block's events.
         let (watermark, mut event_receiver, mut shutdown_receiver) =
             capture_watermark_synchronized(&indexer_state, &db).await?;
-        let initial = query_service_entries_at_watermark(
-            &db,
-            &watermark,
-            parsed_service_type.as_ref().map(AsRef::as_ref),
-            node_address.as_ref().map(AsRef::as_ref),
+        let snapshots = ctx.data::<SubscriptionSnapshots>()?;
+        let initial = match load_phase1(
+            load_snapshot(
+                &snapshots.limiter,
+                query_service_entries_at_watermark(
+                    &db,
+                    &watermark,
+                    parsed_service_type.as_ref().map(AsRef::as_ref),
+                    node_address.as_ref().map(AsRef::as_ref),
+                ),
+            ),
+            &mut shutdown_receiver,
         )
-        .await?;
+        .await
+        {
+            Some(initial) => Some(initial?),
+            None => None,
+        };
 
         Ok(stream! {
-            for update in initial {
-                yield update;
+            match initial {
+                Some(initial) => {
+                    for update in initial {
+                        if phase1_shutdown_requested(&mut shutdown_receiver) {
+                            return;
+                        }
+                        yield update;
+                    }
+                }
+                None => return,
             }
             loop {
                 tokio::select! {
@@ -1309,10 +1767,10 @@ impl SubscriptionRoot {
                         }
                     }
                     event_result = event_receiver.recv() => {
-                        match event_result {
+                        match event_result.as_deref() {
                             Ok(IndexerEvent::ServiceEntryUpdated(update)) => {
-                                if matches_service_filters(&update, service_type_filter.as_deref(), node_filter.as_deref()) {
-                                    yield update;
+                                if matches_service_filters(update, service_type_filter.as_deref(), node_filter.as_deref()) {
+                                    yield update.clone();
                                 }
                             }
                             Ok(_) => {
@@ -1387,10 +1845,10 @@ impl SubscriptionRoot {
                         }
                     }
                     event_result = event_receiver.recv() => {
-                        match event_result {
+                        match event_result.as_deref() {
                             Ok(IndexerEvent::ServiceTypeUpdated(update)) => {
-                                if matches_service_type_filter(&update, service_type_filter.as_deref()) {
-                                    yield update;
+                                if matches_service_type_filter(update, service_type_filter.as_deref()) {
+                                    yield update.clone();
                                 }
                             }
                             Ok(_) => {
@@ -1453,10 +1911,10 @@ impl SubscriptionRoot {
                         }
                     }
                     event_result = event_receiver.recv() => {
-                        match event_result {
+                        match event_result.as_deref() {
                             Ok(IndexerEvent::ServiceTypeUpdated(update)) => {
-                                if let Some(config) = update.registry_config {
-                                    yield config;
+                                if let Some(config) = &update.registry_config {
+                                    yield config.clone();
                                 }
                             }
                             Ok(_) => {}
@@ -1536,12 +1994,12 @@ impl SubscriptionRoot {
                         }
                     }
                     event_result = event_receiver.recv() => {
-                        match event_result {
+                        match event_result.as_deref() {
                             Ok(IndexerEvent::TicketParametersUpdated(params)) => {
                                 // Only emit if value changed
-                                if last_params.as_ref() != Some(&params) {
+                                if last_params.as_ref() != Some(params) {
                                     last_params = Some(params.clone());
-                                    yield params;
+                                    yield params.clone();
                                 }
                             }
                             Ok(IndexerEvent::AccountUpdated(_)) => {
@@ -1567,7 +2025,12 @@ impl SubscriptionRoot {
                                 return;
                             }
                             Err(async_broadcast::RecvError::Overflowed(n)) => {
-                                warn!("Event bus overflowed ({}); ticketParametersUpdated may miss events", n);
+                                warn!(
+                                    subscription = "ticketParametersUpdated",
+                                    missed = n,
+                                    "event bus overflowed, ending subscription so the client reconnects"
+                                );
+                                return;
                             }
                         }
                     }
@@ -1648,11 +2111,11 @@ impl SubscriptionRoot {
                         }
                     }
                     event_result = event_receiver.recv() => {
-                        match event_result {
+                        match event_result.as_deref() {
                             Ok(IndexerEvent::KeyBindingFeeUpdated(fee)) => {
-                                if last_fee.as_ref() != Some(&fee) {
+                                if last_fee.as_ref() != Some(fee) {
                                     last_fee = Some(fee.clone());
-                                    yield fee;
+                                    yield fee.clone();
                                 }
                             }
                             Ok(IndexerEvent::AccountUpdated(_)) => {
@@ -1678,7 +2141,12 @@ impl SubscriptionRoot {
                                 return;
                             }
                             Err(async_broadcast::RecvError::Overflowed(n)) => {
-                                warn!("Event bus overflowed ({}); keyBindingFeeUpdated may miss events", n);
+                                warn!(
+                                    subscription = "keyBindingFeeUpdated",
+                                    missed = n,
+                                    "event bus overflowed, ending subscription so the client reconnects"
+                                );
+                                return;
                             }
                         }
                     }
@@ -1739,7 +2207,7 @@ impl SubscriptionRoot {
                     }
                     event_result = event_receiver.recv() => {
                         debug!(?event_result, "received an event in safe_deployed subscription");
-                        match event_result {
+                        match event_result.as_deref() {
                             Ok(IndexerEvent::SafeDeployed(safe_addr)) => {
                                 let safe_addr_bytes = safe_addr.as_ref().to_vec();
                                 debug!(?safe_addr_bytes, "safe address");
@@ -1824,8 +2292,12 @@ impl SubscriptionRoot {
                                 return;
                             }
                             Err(async_broadcast::RecvError::Overflowed(n)) => {
-                                warn!("Event bus overflowed, missed {} events - consider increasing buffer", n);
-                                // Continue but log warning - client may need to reconnect
+                                warn!(
+                                    subscription = "safeDeployed",
+                                    missed = n,
+                                    "event bus overflowed, ending subscription so the client reconnects"
+                                );
+                                return;
                             }
                         }
                     }
@@ -1859,7 +2331,7 @@ impl SubscriptionRoot {
         // to avoid race condition where we miss an update
         let mut event_receiver = transaction_store.subscribe();
         let initial_record = transaction_store
-            .get(transaction_id)
+            .get_public(transaction_id)
             .map_err(|_| errors::transaction_not_found(transaction_id))?;
 
         Ok(stream! {
@@ -1876,7 +2348,6 @@ impl SubscriptionRoot {
 
             // Phase 1: Emit the state captured after subscribing to the event bus.
             let mut last_record = initial_record;
-            last_record.raw_transaction.clear();
             let is_terminal = is_terminal_status(&last_record.status);
 
             yield transaction_from_record(last_record.clone());
@@ -1910,25 +2381,28 @@ impl SubscriptionRoot {
                     _ = reconciliation.tick() => true,
                 };
 
+                // Unrelated global-bus events cannot change this transaction. Avoid a
+                // store read for each one; periodic reconciliation still recovers a
+                // dropped notification.
                 if !should_reconcile {
                     continue;
                 }
 
-                if let Ok(mut record) = transaction_store.get(transaction_id) {
-                    record.raw_transaction.clear();
+                let record = match transaction_store.get_public(transaction_id) {
+                    Ok(record) => record,
+                    Err(_) => break,
+                };
+                if record == last_record {
+                    continue;
+                }
 
-                    if record == last_record {
-                        continue;
-                    }
+                last_record = record.clone();
+                let is_terminal = is_terminal_status(&last_record.status);
 
-                    last_record = record.clone();
-                    let is_terminal = is_terminal_status(&last_record.status);
+                yield transaction_from_record(record);
 
-                    yield transaction_from_record(record);
-
-                    if is_terminal {
-                        break;
-                    }
+                if is_terminal {
+                    break;
                 }
             }
         })
@@ -2005,10 +2479,10 @@ impl SubscriptionRoot {
                         }
                     }
                     event_result = event_receiver.recv() => {
-                        match event_result {
+                        match event_result.as_deref() {
                             Ok(IndexerEvent::TicketRedeemed(ticket_redeemed)) => {
-                                if match_ticket_filters(&ticket_redeemed, &channel_id, &issuer_address, &recipient_address) {
-                                yield ticket_redeemed.into();
+                                if match_ticket_filters(ticket_redeemed, &channel_id, &issuer_address, &recipient_address) {
+                                yield ticket_redeemed.clone().into();
                                 }
                             }
                             Ok(_) => {
@@ -2019,7 +2493,12 @@ impl SubscriptionRoot {
                                 return;
                             }
                             Err(async_broadcast::RecvError::Overflowed(n)) => {
-                                warn!("Event bus overflowed ({}); ticketRedeemed may miss events", n);
+                                warn!(
+                                    subscription = "ticketRedeemed",
+                                    missed = n,
+                                    "event bus overflowed, ending subscription so the client reconnects"
+                                );
+                                return;
                             }
                         }
                     }
@@ -2030,11 +2509,15 @@ impl SubscriptionRoot {
 }
 
 /// Convert ChannelUpdate (from events) to OpenedChannelsGraphEntry (for GraphQL)
-fn channel_update_to_graph_entry(update: ChannelUpdate) -> OpenedChannelsGraphEntry {
+fn channel_update_to_graph_entry(
+    update: ChannelUpdate,
+    cursor: Option<ChannelStatePosition>,
+) -> OpenedChannelsGraphEntry {
     OpenedChannelsGraphEntry {
         channel: update.channel,
         source: update.source,
         destination: update.destination,
+        cursor,
     }
 }
 
@@ -2057,14 +2540,38 @@ impl SubscriptionRoot {
         }))
     }
 
+    /// Loads every account, sharing the load with the other subscriptions that start at the same
+    /// point of the indexed chain
+    ///
+    /// The caller must already be subscribed to the event bus. The point is captured afterwards,
+    /// so every change published after it reaches the caller as an event, while the shared rows
+    /// hold at least the state at that point.
+    async fn load_all_accounts_shared(
+        snapshots: &SubscriptionSnapshots,
+        indexer_state: &IndexerState,
+        db: &DatabaseConnection,
+    ) -> Result<Arc<Vec<Account>>> {
+        let (_, point, ..) = capture_snapshot_point_synchronized(indexer_state, db).await?;
+
+        snapshots
+            .accounts
+            .get_or_load(point, {
+                let (db, limiter) = (db.clone(), snapshots.limiter.clone());
+                async move { load_snapshot(&limiter, Self::fetch_filtered_accounts(&db, None, None, None)).await }
+            })
+            .await
+    }
+
     async fn fetch_filtered_accounts(
         db: &DatabaseConnection,
         keyid: Option<i64>,
         packet_key: Option<String>,
         chain_key: Option<String>,
-    ) -> Result<Vec<Account>, sea_orm::DbErr> {
+    ) -> Result<Vec<Account>> {
         // Use optimized batch loading from account_aggregation
-        let aggregated_accounts = fetch_accounts_with_filters(db, keyid, packet_key, chain_key).await?;
+        let aggregated_accounts = fetch_accounts_with_filters(db, keyid, packet_key, chain_key)
+            .await
+            .map_err(|e| async_graphql::Error::new(errors::messages::query_error("accounts fetch", e)))?;
 
         // Convert to GraphQL Account type
         let result = aggregated_accounts
@@ -2283,10 +2790,13 @@ mod tests {
 
     use async_broadcast::broadcast;
     use async_graphql::{EmptyMutation, Object, Schema};
-    use blokli_api_types::{CurvyCommittedNote, CurvyEventPosition, Hex32, RedemptionResult, UInt64};
+    use blokli_api_types::{CurvyCommittedNote, CurvyEventPosition, Hex32, QueryFailedError, RedemptionResult, UInt64};
     use blokli_chain_indexer::state::{IndexerEvent, RedeemTicketDetailsInfo};
     use blokli_db::{BlokliDbGeneralModelOperations, db::BlokliDb};
-    use blokli_db_entity::{hopr_safe_contract, hopr_safe_contract_state, service_registry_config};
+    use blokli_db_entity::{
+        hopr_safe_contract, hopr_safe_contract_state, service_entry, service_entry_state, service_registry_config,
+        service_type,
+    };
     use futures::{StreamExt, pin_mut, stream};
     use hopr_types::primitive::traits::BytesRepresentable;
     use sea_orm::{ActiveModelTrait, Set};
@@ -2326,10 +2836,10 @@ mod tests {
         event_sender.set_overflow(true);
         let (_shutdown_sender, shutdown_receiver) = broadcast(1);
         event_sender
-            .try_broadcast(IndexerEvent::CurvyCommittedNote(curvy_committed_note(1)))
+            .try_broadcast(Arc::new(IndexerEvent::CurvyCommittedNote(curvy_committed_note(1))))
             .map_err(|error| anyhow::anyhow!(error.to_string()))?;
         event_sender
-            .try_broadcast(IndexerEvent::CurvyCommittedNote(curvy_committed_note(2)))
+            .try_broadcast(Arc::new(IndexerEvent::CurvyCommittedNote(curvy_committed_note(2))))
             .map_err(|error| anyhow::anyhow!(error.to_string()))?;
 
         let events = curvy_event_stream(
@@ -2338,7 +2848,7 @@ mod tests {
             shutdown_receiver,
             None,
             |event| match event {
-                IndexerEvent::CurvyCommittedNote(event) => Some(event),
+                IndexerEvent::CurvyCommittedNote(event) => Some(event.clone()),
                 _ => None,
             },
         );
@@ -2368,7 +2878,7 @@ mod tests {
             shutdown_receiver,
             None,
             |event| match event {
-                IndexerEvent::CurvyCommittedNote(event) => Some(event),
+                IndexerEvent::CurvyCommittedNote(event) => Some(event.clone()),
                 _ => None,
             },
         );
@@ -2470,6 +2980,7 @@ mod tests {
             safe_registry_dst: Set(None),
             min_incoming_ticket_win_prob: Set(0.0),
             channel_closure_grace_period: Set(None),
+            ..Default::default()
         };
 
         chain_info.insert(db).await?;
@@ -2527,7 +3038,7 @@ mod tests {
 
         // Verify subscriber receives the event
         let received = event_rx.recv().await.unwrap();
-        assert!(matches!(received, IndexerEvent::AccountUpdated(_)));
+        assert!(matches!(*received, IndexerEvent::AccountUpdated(_)));
     }
 
     #[tokio::test]
@@ -2564,7 +3075,7 @@ mod tests {
             log_index: 0,
         };
 
-        let result = query_channels_at_watermark(db.conn(blokli_db::TargetDb::Index), &watermark, 100)
+        let result = query_channels_at_watermark(db.conn(blokli_db::TargetDb::Index), &watermark)
             .await
             .unwrap();
 
@@ -2609,7 +3120,7 @@ mod tests {
             log_index: 0,
         };
 
-        let result = query_channels_at_watermark(db.conn(blokli_db::TargetDb::Index), &watermark, 100)
+        let result = query_channels_at_watermark(db.conn(blokli_db::TargetDb::Index), &watermark)
             .await
             .unwrap();
 
@@ -2655,7 +3166,7 @@ mod tests {
             log_index: 0,
         };
 
-        let result = query_channels_at_watermark(db.conn(blokli_db::TargetDb::Index), &watermark, 100)
+        let result = query_channels_at_watermark(db.conn(blokli_db::TargetDb::Index), &watermark)
             .await
             .unwrap();
 
@@ -2704,7 +3215,7 @@ mod tests {
             log_index: 0,
         };
 
-        let result = query_channels_at_watermark(db.conn(blokli_db::TargetDb::Index), &watermark, 100)
+        let result = query_channels_at_watermark(db.conn(blokli_db::TargetDb::Index), &watermark)
             .await
             .unwrap();
 
@@ -2749,7 +3260,7 @@ mod tests {
             log_index: 0,
         };
 
-        let result = query_channels_at_watermark(db.conn(blokli_db::TargetDb::Index), &watermark, 100)
+        let result = query_channels_at_watermark(db.conn(blokli_db::TargetDb::Index), &watermark)
             .await
             .unwrap();
 
@@ -2807,7 +3318,7 @@ mod tests {
             log_index: 0,
         };
 
-        let result = query_channels_at_watermark(db.conn(blokli_db::TargetDb::Index), &watermark, 100)
+        let result = query_channels_at_watermark(db.conn(blokli_db::TargetDb::Index), &watermark)
             .await
             .unwrap();
 
@@ -2815,6 +3326,65 @@ mod tests {
         assert_eq!(result.len(), 1);
         // Balance is 2 wei with token identifier
         assert_eq!(result[0].channel.balance.0, "0.000000000000000002 wxHOPR");
+    }
+
+    /// Creates a channel whose states are `(block, status)`, each with the block number as balance
+    async fn channel_with_states(db: &DatabaseConnection, states: &[(i64, i16)]) -> i64 {
+        let source_id = create_test_account(db, vec![1; 20], "peer1").await.unwrap();
+        let dest_id = create_test_account(db, vec![2; 20], "peer2").await.unwrap();
+        let channel_id = create_test_channel(db, source_id, dest_id, "abc123").await.unwrap();
+        for &(block, status) in states {
+            let mut balance = vec![0u8; 12];
+            balance[11] = u8::try_from(block).unwrap();
+            insert_channel_state(db, channel_id, block, 0, 0, balance, status)
+                .await
+                .unwrap();
+        }
+        channel_id
+    }
+
+    #[tokio::test]
+    async fn test_query_channels_at_watermark_ignores_states_after_the_watermark() {
+        let db = BlokliDb::new_in_memory().await.unwrap();
+        let conn = db.conn(blokli_db::TargetDb::Index);
+        // Open at block 50, closed at block 150: at block 100 the channel is still open
+        channel_with_states(conn, &[(50, 1), (150, 0)]).await;
+
+        let watermark = Watermark {
+            block: 100,
+            tx_index: 0,
+            log_index: 0,
+        };
+        let result = query_channels_at_watermark(conn, &watermark).await.unwrap();
+
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].channel.balance.0, "0.00000000000000005 wxHOPR");
+    }
+
+    #[tokio::test]
+    async fn test_query_channels_at_watermark_with_filters_filters_on_the_latest_state_only() {
+        let db = BlokliDb::new_in_memory().await.unwrap();
+        let conn = db.conn(blokli_db::TargetDb::Index);
+        // Open at block 50, closed at block 75: an older OPEN state must not match an OPEN filter
+        channel_with_states(conn, &[(50, 1), (75, 0)]).await;
+
+        let watermark = Watermark {
+            block: 100,
+            tx_index: 0,
+            log_index: 0,
+        };
+        let result = query_channels_at_watermark_with_filters(
+            conn,
+            &watermark,
+            None,
+            None,
+            None,
+            Some(blokli_api_types::ChannelStatus::Open),
+        )
+        .await
+        .unwrap();
+
+        assert!(result.is_empty());
     }
 
     #[tokio::test]
@@ -2866,12 +3436,10 @@ mod tests {
             log_index: 0,
         };
 
-        // Query with batch_size = 3 (parameter is ignored, all channels returned)
-        let result = query_channels_at_watermark(db.conn(blokli_db::TargetDb::Index), &watermark, 3)
+        let result = query_channels_at_watermark(db.conn(blokli_db::TargetDb::Index), &watermark)
             .await
             .unwrap();
 
-        // Should return all 5 channels (batch_size is now unused)
         assert_eq!(result.len(), 5);
     }
 
@@ -2988,6 +3556,7 @@ mod tests {
             safe_registry_dst: Set(None),
             min_incoming_ticket_win_prob: Set(0.0),
             channel_closure_grace_period: Set(None),
+            ..Default::default()
         };
         chain_info.insert(db.conn(blokli_db::TargetDb::Index)).await.unwrap();
 
@@ -3056,6 +3625,7 @@ mod tests {
             published_block: Set(100),
             published_tx_index: Set(0),
             published_log_index: Set(0),
+            owners_synced_block: Default::default(),
         };
         safe_state.insert(db.conn(blokli_db::TargetDb::Index)).await.unwrap();
 
@@ -3205,6 +3775,7 @@ mod tests {
             published_block: Set(100),
             published_tx_index: Set(0),
             published_log_index: Set(0),
+            owners_synced_block: Default::default(),
         };
         safe_state_1.insert(db.conn(blokli_db::TargetDb::Index)).await.unwrap();
 
@@ -3231,6 +3802,7 @@ mod tests {
             published_block: Set(101),
             published_tx_index: Set(0),
             published_log_index: Set(0),
+            owners_synced_block: Default::default(),
         };
         safe_state_2.insert(db.conn(blokli_db::TargetDb::Index)).await.unwrap();
 
@@ -3575,6 +4147,7 @@ mod tests {
                 .data(conn.clone())
                 .data(indexer_state)
                 .data(GasMultiplier(1.0))
+                .data(SubscriptionSnapshots::default())
                 .finish();
 
             let mut stream = schema.execute_stream(query).boxed();
@@ -3625,6 +4198,7 @@ mod tests {
                 .data(conn.clone())
                 .data(indexer_state)
                 .data(GasMultiplier(1.0))
+                .data(SubscriptionSnapshots::default())
                 .finish();
 
             let mut stream = schema.execute_stream(query).boxed();
@@ -3670,6 +4244,7 @@ mod tests {
                 .data(conn.clone())
                 .data(indexer_state)
                 .data(GasMultiplier(1.0))
+                .data(SubscriptionSnapshots::default())
                 .finish();
 
             let mut stream = schema.execute_stream(query).boxed();
@@ -3852,5 +4427,863 @@ mod tests {
             timeout_result.is_err(),
             "non-TicketRedeemed events must not produce subscription items"
         );
+    }
+
+    /// Schema over `conn` whose subscriptions load their snapshots through `snapshots`
+    fn snapshot_test_schema(
+        conn: &DatabaseConnection,
+        indexer_state: &IndexerState,
+        snapshots: &SubscriptionSnapshots,
+    ) -> Schema<DummyQuery, EmptyMutation, SubscriptionRoot> {
+        Schema::build(DummyQuery, EmptyMutation, SubscriptionRoot)
+            .data(conn.clone())
+            .data(indexer_state.clone())
+            .data(GasMultiplier(1.0))
+            .data(snapshots.clone())
+            .finish()
+    }
+
+    /// Collects the items a subscription emits until it stays quiet for a moment or ends,
+    /// which is the whole snapshot when no live event is published.
+    async fn collect_snapshot_items(
+        schema: &Schema<DummyQuery, EmptyMutation, SubscriptionRoot>,
+        query: &str,
+    ) -> Vec<serde_json::Value> {
+        let mut stream = schema.execute_stream(query).boxed();
+        let mut items = Vec::new();
+        while let Ok(Some(response)) = tokio::time::timeout(Duration::from_millis(300), stream.next()).await {
+            let data = response.into_result().expect("response error").data;
+            items.push(serde_json::to_value(data).expect("failed to convert to JSON"));
+        }
+        items
+    }
+
+    /// Creates an open channel between two new accounts, with its state published at `block`
+    async fn create_open_channel(conn: &DatabaseConnection, index: u8, block: i64) -> anyhow::Result<()> {
+        let src = create_test_account(conn, vec![index * 2 + 1; 20], &format!("src{index}")).await?;
+        let dst = create_test_account(conn, vec![index * 2 + 2; 20], &format!("dst{index}")).await?;
+        let channel = create_test_channel(conn, src, dst, &format!("ch{index:02}")).await?;
+        insert_channel_state(conn, channel, block, 0, i64::from(index), vec![0; 12], 1).await?;
+        Ok(())
+    }
+
+    /// Creates a registered entry of the GVPN exit service type for a new node, with its state
+    /// published at `block`
+    async fn create_service_entry(conn: &DatabaseConnection, index: u8, block: i64) -> anyhow::Result<()> {
+        let raw_type = ServiceType::GVPN_EXIT.as_ref().to_vec();
+        let service_type_id = match service_type::Entity::find()
+            .filter(service_type::Column::ServiceType.eq(raw_type.clone()))
+            .one(conn)
+            .await?
+        {
+            Some(row) => row.id,
+            None => {
+                service_type::ActiveModel {
+                    service_type: Set(raw_type),
+                    ..Default::default()
+                }
+                .insert(conn)
+                .await?
+                .id
+            }
+        };
+
+        let entry = service_entry::ActiveModel {
+            service_type_id: Set(service_type_id),
+            node_address: Set(vec![index + 1; 20]),
+            ..Default::default()
+        }
+        .insert(conn)
+        .await?;
+
+        service_entry_state::ActiveModel {
+            service_entry_id: Set(entry.id),
+            safe_address: Set(Some(vec![index + 1; 20])),
+            metadata: Set(Some(vec![index; 4])),
+            registered_at: Set(Some(Utc::now().into())),
+            updated_at: Set(Some(Utc::now().into())),
+            deregistered: Set(false),
+            published_block: Set(block),
+            published_tx_index: Set(0),
+            published_log_index: Set(i64::from(index)),
+            ..Default::default()
+        }
+        .insert(conn)
+        .await?;
+        Ok(())
+    }
+
+    /// Inserts one Curvy pending note at a chain position
+    async fn create_curvy_pending_note_at(
+        conn: &DatabaseConnection,
+        index: u8,
+        block: i64,
+        tx_index: i64,
+        log_index: i64,
+        event_item_index: i64,
+    ) -> anyhow::Result<()> {
+        curvy_pending_note::ActiveModel {
+            note_id: Set(vec![index; 32]),
+            ephemeral_key_x: Set(vec![index; 32]),
+            ephemeral_key_y: Set(vec![index; 32]),
+            view_tag: Set(i64::from(index)),
+            token_id: Set(vec![index; 32]),
+            amount: Set(vec![index; 32]),
+            is_plaintext: Set(false),
+            event_item_index: Set(event_item_index),
+            chain_tx_hash: Set(vec![index; 32]),
+            block_hash: Set(vec![index; 32]),
+            published_block: Set(block),
+            published_tx_index: Set(tx_index),
+            published_log_index: Set(log_index),
+            ..Default::default()
+        }
+        .insert(conn)
+        .await?;
+        Ok(())
+    }
+
+    /// Inserts one Curvy pending note published at `block`
+    async fn create_curvy_pending_note(conn: &DatabaseConnection, index: u8, block: i64) -> anyhow::Result<()> {
+        create_curvy_pending_note_at(conn, index, block, 0, i64::from(index), 0).await
+    }
+
+    const GRAPH_SNAPSHOT_QUERY: &str = "subscription { openedChannelGraphUpdated { channel { concreteChannelId } } }";
+    const ACCOUNT_SNAPSHOT_QUERY: &str = "subscription { accountUpdated { keyid } }";
+    const CHANNEL_SNAPSHOT_QUERY: &str = "subscription { channelUpdated { concreteChannelId } }";
+    const SERVICE_SNAPSHOT_QUERY: &str = "subscription { serviceUpdated { node } }";
+
+    #[tokio::test]
+    async fn test_capture_snapshot_point_pairs_the_block_with_the_reorg_epoch() -> anyhow::Result<()> {
+        let db = BlokliDb::new_in_memory().await?;
+        let conn = db.conn(blokli_db::TargetDb::Index);
+        init_chain_info(conn, 100, 3, 7).await?;
+        let indexer_state = IndexerState::new(10, 100);
+
+        let (_, before_reorg, ..) = capture_snapshot_point_synchronized(&indexer_state, conn)
+            .await
+            .map_err(|e| anyhow::anyhow!(e.message))?;
+        indexer_state.signal_shutdown();
+        let (_, after_reorg, ..) = capture_snapshot_point_synchronized(&indexer_state, conn)
+            .await
+            .map_err(|e| anyhow::anyhow!(e.message))?;
+
+        assert_eq!(
+            before_reorg,
+            SnapshotPoint {
+                reorg_epoch: 0,
+                block: 100,
+                tx_index: 3,
+                log_index: 7,
+                failed_indexed_block_updates: 0,
+            }
+        );
+        assert_eq!(
+            after_reorg,
+            SnapshotPoint {
+                reorg_epoch: 1,
+                block: 100,
+                tx_index: 3,
+                log_index: 7,
+                failed_indexed_block_updates: 0,
+            }
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_capture_snapshot_point_changes_after_a_failed_indexed_block_update() -> anyhow::Result<()> {
+        let db = BlokliDb::new_in_memory().await?;
+        let conn = db.conn(blokli_db::TargetDb::Index);
+        init_chain_info(conn, 100, 3, 7).await?;
+        let indexer_state = IndexerState::new(10, 100);
+
+        let (_, before_failed_update, ..) = capture_snapshot_point_synchronized(&indexer_state, conn)
+            .await
+            .map_err(|e| anyhow::anyhow!(e.message))?;
+        indexer_state.mark_indexed_block_update_failed();
+        let (_, after_failed_update, ..) = capture_snapshot_point_synchronized(&indexer_state, conn)
+            .await
+            .map_err(|e| anyhow::anyhow!(e.message))?;
+
+        assert_eq!(
+            before_failed_update,
+            SnapshotPoint {
+                reorg_epoch: 0,
+                block: 100,
+                tx_index: 3,
+                log_index: 7,
+                failed_indexed_block_updates: 0,
+            }
+        );
+        assert_eq!(
+            after_failed_update,
+            SnapshotPoint {
+                reorg_epoch: 0,
+                block: 100,
+                tx_index: 3,
+                log_index: 7,
+                failed_indexed_block_updates: 1,
+            }
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_opened_channel_graph_snapshot_is_loaded_once_per_block() -> anyhow::Result<()> {
+        let db = BlokliDb::new_in_memory().await?;
+        let conn = db.conn(blokli_db::TargetDb::Index);
+        init_chain_info(conn, 100, 0, 0).await?;
+        for index in 0..3 {
+            create_open_channel(conn, index, 50).await?;
+        }
+        let indexer_state = IndexerState::new(10, 100);
+        let schema = snapshot_test_schema(conn, &indexer_state, &SubscriptionSnapshots::default());
+
+        let first = collect_snapshot_items(&schema, GRAPH_SNAPSHOT_QUERY).await;
+
+        // A channel written without advancing the indexed block stands for any change the
+        // database sees while the block is current: subscriptions at that block share one load.
+        create_open_channel(conn, 3, 60).await?;
+        let same_block = collect_snapshot_items(&schema, GRAPH_SNAPSHOT_QUERY).await;
+
+        init_chain_info(conn, 101, 0, 0).await?;
+        let next_block = collect_snapshot_items(&schema, GRAPH_SNAPSHOT_QUERY).await;
+
+        assert_eq!(first.len(), 3);
+        assert_eq!(same_block.len(), 3);
+        assert_eq!(next_block.len(), 4);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_opened_channel_graph_snapshot_is_loaded_again_after_a_reorganization() -> anyhow::Result<()> {
+        let db = BlokliDb::new_in_memory().await?;
+        let conn = db.conn(blokli_db::TargetDb::Index);
+        init_chain_info(conn, 100, 0, 0).await?;
+        for index in 0..3 {
+            create_open_channel(conn, index, 50).await?;
+        }
+        let indexer_state = IndexerState::new(10, 100);
+        let schema = snapshot_test_schema(conn, &indexer_state, &SubscriptionSnapshots::default());
+
+        let before_reorg = collect_snapshot_items(&schema, GRAPH_SNAPSHOT_QUERY).await;
+
+        // The indexer is at the same block number again, on a fork with different content
+        create_open_channel(conn, 3, 60).await?;
+        indexer_state.signal_shutdown();
+        let after_reorg = collect_snapshot_items(&schema, GRAPH_SNAPSHOT_QUERY).await;
+
+        assert_eq!(before_reorg.len(), 3);
+        assert_eq!(after_reorg.len(), 4);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_opened_channel_graph_shared_snapshot_ends_with_one_cursor() -> anyhow::Result<()> {
+        let db = BlokliDb::new_in_memory().await?;
+        let conn = db.conn(blokli_db::TargetDb::Index);
+        init_chain_info(conn, 100, 0, 0).await?;
+        for index in 0..3 {
+            create_open_channel(conn, index, 50).await?;
+        }
+        let indexer_state = IndexerState::new(10, 100);
+        let schema = snapshot_test_schema(conn, &indexer_state, &SubscriptionSnapshots::default());
+        let query = "subscription { openedChannelGraphUpdated { cursor { block } } }";
+
+        // The second subscription is served from the shared rows
+        for _ in 0..2 {
+            let items = collect_snapshot_items(&schema, query).await;
+            let cursors: Vec<&serde_json::Value> = items
+                .iter()
+                .map(|item| &item["openedChannelGraphUpdated"]["cursor"])
+                .collect();
+
+            assert_eq!(cursors.len(), 3);
+            assert!(cursors[0].is_null());
+            assert!(cursors[1].is_null());
+            assert!(!cursors[2].is_null());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_account_updated_unfiltered_snapshot_is_loaded_once_per_block() -> anyhow::Result<()> {
+        let db = BlokliDb::new_in_memory().await?;
+        let conn = db.conn(blokli_db::TargetDb::Index);
+        init_chain_info(conn, 100, 0, 0).await?;
+        for index in 0..3u8 {
+            create_test_account(conn, vec![index + 1; 20], &format!("peer{index}")).await?;
+        }
+        let indexer_state = IndexerState::new(10, 100);
+        let schema = snapshot_test_schema(conn, &indexer_state, &SubscriptionSnapshots::default());
+
+        let first = collect_snapshot_items(&schema, ACCOUNT_SNAPSHOT_QUERY).await;
+
+        create_test_account(conn, vec![9; 20], "peer9").await?;
+        let same_block = collect_snapshot_items(&schema, ACCOUNT_SNAPSHOT_QUERY).await;
+
+        init_chain_info(conn, 101, 0, 0).await?;
+        let next_block = collect_snapshot_items(&schema, ACCOUNT_SNAPSHOT_QUERY).await;
+
+        assert_eq!(first.len(), 3);
+        assert_eq!(same_block.len(), 3);
+        assert_eq!(next_block.len(), 4);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_account_updated_snapshot_ends_when_a_reorg_is_signaled_while_the_load_waits() -> anyhow::Result<()> {
+        let db = BlokliDb::new_in_memory().await?;
+        let conn = db.conn(blokli_db::TargetDb::Index);
+        init_chain_info(conn, 100, 0, 0).await?;
+        for index in 0..3u8 {
+            create_test_account(conn, vec![index + 1; 20], &format!("peer{index}")).await?;
+        }
+        let indexer_state = IndexerState::new(10, 100);
+        let snapshots = SubscriptionSnapshots::new(1, Duration::from_secs(5));
+        let schema = snapshot_test_schema(conn, &indexer_state, &snapshots);
+        let slot = snapshots
+            .limiter
+            .acquire()
+            .await
+            .map_err(|e| anyhow::anyhow!(e.message))?;
+
+        let subscription = tokio::spawn({
+            let schema = schema.clone();
+            async move {
+                let mut stream = schema.execute_stream(ACCOUNT_SNAPSHOT_QUERY).boxed();
+                let mut items = Vec::new();
+                while let Some(item) = stream.next().await {
+                    items.push(item);
+                }
+                items
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        indexer_state.signal_shutdown();
+        drop(slot);
+
+        let items = tokio::time::timeout(Duration::from_secs(2), subscription).await??;
+        assert!(
+            items.is_empty(),
+            "a reorg during the account load must end the stream before any account"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_account_updated_snapshot_ends_when_a_reorg_is_signaled_during_emission() -> anyhow::Result<()> {
+        let db = BlokliDb::new_in_memory().await?;
+        let conn = db.conn(blokli_db::TargetDb::Index);
+        init_chain_info(conn, 100, 0, 0).await?;
+        for index in 0..3u8 {
+            create_test_account(conn, vec![index + 1; 20], &format!("peer{index}")).await?;
+        }
+        let indexer_state = IndexerState::new(10, 100);
+        let schema = snapshot_test_schema(conn, &indexer_state, &SubscriptionSnapshots::default());
+        let mut stream = schema.execute_stream(ACCOUNT_SNAPSHOT_QUERY).boxed();
+
+        let first = tokio::time::timeout(Duration::from_secs(2), stream.next())
+            .await
+            .expect("timeout waiting for the first account snapshot row")
+            .expect("stream ended before the first account snapshot row");
+        first.into_result().expect("first account snapshot row failed");
+
+        indexer_state.signal_shutdown();
+        let next = tokio::time::timeout(Duration::from_secs(2), stream.next())
+            .await
+            .expect("a reorg during account emission must end the stream");
+        assert!(next.is_none(), "no account may follow a reorg signal");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_account_updated_filtered_snapshot_is_not_shared() -> anyhow::Result<()> {
+        let db = BlokliDb::new_in_memory().await?;
+        let conn = db.conn(blokli_db::TargetDb::Index);
+        init_chain_info(conn, 100, 0, 0).await?;
+        create_test_account(conn, vec![1; 20], "peer0").await?;
+        let indexer_state = IndexerState::new(10, 100);
+        let schema = snapshot_test_schema(conn, &indexer_state, &SubscriptionSnapshots::default());
+
+        // Fill the shared snapshot, then add an account it does not hold
+        let unfiltered = collect_snapshot_items(&schema, ACCOUNT_SNAPSHOT_QUERY).await;
+        let added = create_test_account(conn, vec![9; 20], "peer9").await?;
+        let filtered = collect_snapshot_items(
+            &schema,
+            &format!("subscription {{ accountUpdated(keyid: {added}) {{ keyid }} }}"),
+        )
+        .await;
+
+        assert_eq!(unfiltered.len(), 1);
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0]["accountUpdated"]["keyid"], added);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_a_burst_of_subscriptions_all_receive_their_snapshot() -> anyhow::Result<()> {
+        let db = BlokliDb::new_in_memory().await?;
+        let conn = db.conn(blokli_db::TargetDb::Index);
+        init_chain_info(conn, 100, 0, 0).await?;
+        for index in 0..3 {
+            create_open_channel(conn, index, 50).await?;
+        }
+        let indexer_state = IndexerState::new(10, 100);
+        // Far fewer load slots than subscriptions, and a queue timeout a queued load would hit
+        let snapshots = SubscriptionSnapshots::new(1, Duration::from_millis(200));
+        let schema = snapshot_test_schema(conn, &indexer_state, &snapshots);
+
+        let subscriptions: Vec<_> = (0..50)
+            .map(|index| {
+                let schema = schema.clone();
+                tokio::spawn(async move {
+                    let query = if index % 2 == 0 {
+                        GRAPH_SNAPSHOT_QUERY
+                    } else {
+                        ACCOUNT_SNAPSHOT_QUERY
+                    };
+                    (query, collect_snapshot_items(&schema, query).await.len())
+                })
+            })
+            .collect();
+
+        for subscription in subscriptions {
+            let (query, received) = subscription.await?;
+            let expected = if query == GRAPH_SNAPSHOT_QUERY { 3 } else { 6 };
+            assert_eq!(received, expected, "{query}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_account_updated_ends_when_its_snapshot_load_times_out() -> anyhow::Result<()> {
+        let db = BlokliDb::new_in_memory().await?;
+        let conn = db.conn(blokli_db::TargetDb::Index);
+        init_chain_info(conn, 100, 0, 0).await?;
+        create_test_account(conn, vec![1; 20], "peer0").await?;
+        let indexer_state = IndexerState::new(10, 100);
+        let snapshots = SubscriptionSnapshots::new(1, Duration::from_millis(50));
+        let schema = snapshot_test_schema(conn, &indexer_state, &snapshots);
+        let queries = [
+            ACCOUNT_SNAPSHOT_QUERY,
+            "subscription { accountUpdated(keyid: 1) { keyid } }",
+        ];
+
+        // The only load slot stays taken, so every initial account load hits the queue timeout
+        let slot = snapshots
+            .limiter
+            .acquire()
+            .await
+            .map_err(|e| anyhow::anyhow!(e.message))?;
+        for query in queries {
+            let mut stream = schema.execute_stream(query).boxed();
+            let next = tokio::time::timeout(Duration::from_secs(2), stream.next())
+                .await
+                .unwrap_or_else(|_| panic!("{query} should end after its snapshot load timed out"));
+
+            assert!(next.is_none(), "{query} should end without yielding an item");
+        }
+        drop(slot);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_snapshot_subscriptions_wait_for_a_free_load_slot() -> anyhow::Result<()> {
+        let db = BlokliDb::new_in_memory().await?;
+        let conn = db.conn(blokli_db::TargetDb::Index);
+        init_chain_info(conn, 100, 0, 0).await?;
+        for index in 0..3 {
+            create_open_channel(conn, index, 50).await?;
+        }
+        let indexer_state = IndexerState::new(10, 100);
+        let snapshots = SubscriptionSnapshots::new(1, Duration::from_millis(50));
+        let schema = snapshot_test_schema(conn, &indexer_state, &snapshots);
+        let queries = [
+            GRAPH_SNAPSHOT_QUERY,
+            ACCOUNT_SNAPSHOT_QUERY,
+            "subscription { channelUpdated { concreteChannelId } }",
+            "subscription { accountUpdated(keyid: 1) { keyid } }",
+        ];
+
+        // While the only slot is taken, no subscription gets its snapshot
+        let slot = snapshots
+            .limiter
+            .acquire()
+            .await
+            .map_err(|e| anyhow::anyhow!(e.message))?;
+        for query in queries {
+            assert_eq!(collect_snapshot_items(&schema, query).await.len(), 0, "{query}");
+        }
+
+        // Once it is free again, each of them does
+        drop(slot);
+        for query in queries {
+            assert_ne!(collect_snapshot_items(&schema, query).await.len(), 0, "{query}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_opened_channel_graph_snapshot_ends_when_a_reorg_is_signaled_while_the_load_waits()
+    -> anyhow::Result<()> {
+        let db = BlokliDb::new_in_memory().await?;
+        let conn = db.conn(blokli_db::TargetDb::Index);
+        init_chain_info(conn, 100, 0, 0).await?;
+        for index in 0..3 {
+            create_open_channel(conn, index, 50).await?;
+        }
+        let indexer_state = IndexerState::new(10, 100);
+        let snapshots = SubscriptionSnapshots::new(1, Duration::from_secs(5));
+        let schema = snapshot_test_schema(conn, &indexer_state, &snapshots);
+        let slot = snapshots
+            .limiter
+            .acquire()
+            .await
+            .map_err(|e| anyhow::anyhow!(e.message))?;
+
+        let subscription = tokio::spawn({
+            let schema = schema.clone();
+            async move {
+                let mut stream = schema.execute_stream(GRAPH_SNAPSHOT_QUERY).boxed();
+                let mut items = Vec::new();
+                while let Some(item) = stream.next().await {
+                    items.push(item);
+                }
+                items
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        indexer_state.signal_shutdown();
+        drop(slot);
+
+        let items = tokio::time::timeout(Duration::from_secs(2), subscription).await??;
+        assert!(
+            items.is_empty(),
+            "a reorg during the load must end the stream before any row"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_opened_channel_graph_snapshot_ends_when_a_reorg_is_signaled_during_emission() -> anyhow::Result<()> {
+        let db = BlokliDb::new_in_memory().await?;
+        let conn = db.conn(blokli_db::TargetDb::Index);
+        init_chain_info(conn, 100, 0, 0).await?;
+        for index in 0..3 {
+            create_open_channel(conn, index, 50).await?;
+        }
+        let indexer_state = IndexerState::new(10, 100);
+        let schema = snapshot_test_schema(conn, &indexer_state, &SubscriptionSnapshots::default());
+        let mut stream = schema.execute_stream(GRAPH_SNAPSHOT_QUERY).boxed();
+
+        let first = tokio::time::timeout(Duration::from_secs(2), stream.next())
+            .await
+            .expect("timeout waiting for the first snapshot row")
+            .expect("stream ended before the first snapshot row");
+        first.into_result().expect("first snapshot row failed");
+
+        indexer_state.signal_shutdown();
+        let next = tokio::time::timeout(Duration::from_secs(2), stream.next())
+            .await
+            .expect("a reorg during emission must end the stream");
+        assert!(next.is_none(), "no row, and no cursor, may follow a reorg signal");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_opened_channel_graph_resume_ends_when_a_reorg_is_signaled_while_the_load_waits() -> anyhow::Result<()>
+    {
+        let db = BlokliDb::new_in_memory().await?;
+        let conn = db.conn(blokli_db::TargetDb::Index);
+        init_chain_info(conn, 100, 0, 0).await?;
+        for index in 0..3 {
+            create_open_channel(conn, index, 50).await?;
+        }
+        let indexer_state = IndexerState::new(10, 100);
+        let snapshots = SubscriptionSnapshots::new(1, Duration::from_secs(5));
+        let schema = snapshot_test_schema(conn, &indexer_state, &snapshots);
+        let slot = snapshots
+            .limiter
+            .acquire()
+            .await
+            .map_err(|e| anyhow::anyhow!(e.message))?;
+        let query = r#"subscription { openedChannelGraphUpdated(after: { block: "0", transactionIndex: "0", logIndex: "0" }) { channel { concreteChannelId } } }"#;
+
+        let subscription = tokio::spawn({
+            let schema = schema.clone();
+            async move {
+                let mut stream = schema.execute_stream(query).boxed();
+                let mut items = Vec::new();
+                while let Some(item) = stream.next().await {
+                    items.push(item);
+                }
+                items
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        indexer_state.signal_shutdown();
+        drop(slot);
+
+        let items = tokio::time::timeout(Duration::from_secs(2), subscription).await??;
+        assert!(
+            items.is_empty(),
+            "a reorg during the resumed load must end the stream before any row"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_channel_updated_snapshot_ends_when_a_reorg_is_signaled_while_the_load_waits() -> anyhow::Result<()> {
+        let db = BlokliDb::new_in_memory().await?;
+        let conn = db.conn(blokli_db::TargetDb::Index);
+        init_chain_info(conn, 100, 0, 0).await?;
+        for index in 0..3 {
+            create_open_channel(conn, index, 50).await?;
+        }
+        let indexer_state = IndexerState::new(10, 100);
+        let snapshots = SubscriptionSnapshots::new(1, Duration::from_secs(5));
+        let schema = snapshot_test_schema(conn, &indexer_state, &snapshots);
+        let slot = snapshots
+            .limiter
+            .acquire()
+            .await
+            .map_err(|e| anyhow::anyhow!(e.message))?;
+
+        let subscription = tokio::spawn({
+            let schema = schema.clone();
+            async move {
+                let mut stream = schema.execute_stream(CHANNEL_SNAPSHOT_QUERY).boxed();
+                let mut items = Vec::new();
+                while let Some(item) = stream.next().await {
+                    items.push(item);
+                }
+                items
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        indexer_state.signal_shutdown();
+        drop(slot);
+
+        let items = tokio::time::timeout(Duration::from_secs(2), subscription).await??;
+        assert!(
+            items.is_empty(),
+            "a reorg during the channel load must end the stream before any channel"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_channel_updated_snapshot_ends_when_a_reorg_is_signaled_during_emission() -> anyhow::Result<()> {
+        let db = BlokliDb::new_in_memory().await?;
+        let conn = db.conn(blokli_db::TargetDb::Index);
+        init_chain_info(conn, 100, 0, 0).await?;
+        for index in 0..3 {
+            create_open_channel(conn, index, 50).await?;
+        }
+        let indexer_state = IndexerState::new(10, 100);
+        let schema = snapshot_test_schema(conn, &indexer_state, &SubscriptionSnapshots::default());
+        let mut stream = schema.execute_stream(CHANNEL_SNAPSHOT_QUERY).boxed();
+
+        let first = tokio::time::timeout(Duration::from_secs(2), stream.next())
+            .await
+            .expect("timeout waiting for the first channel snapshot row")
+            .expect("stream ended before the first channel snapshot row");
+        first.into_result().expect("first channel snapshot row failed");
+
+        indexer_state.signal_shutdown();
+        let next = tokio::time::timeout(Duration::from_secs(2), stream.next())
+            .await
+            .expect("a reorg during channel emission must end the stream");
+        assert!(next.is_none(), "no channel may follow a reorg signal");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_service_updated_snapshot_ends_when_a_reorg_is_signaled_while_the_load_waits() -> anyhow::Result<()> {
+        let db = BlokliDb::new_in_memory().await?;
+        let conn = db.conn(blokli_db::TargetDb::Index);
+        init_chain_info(conn, 100, 0, 0).await?;
+        for index in 0..3 {
+            create_service_entry(conn, index, 50).await?;
+        }
+        let indexer_state = IndexerState::new(10, 100);
+        let snapshots = SubscriptionSnapshots::new(1, Duration::from_secs(5));
+        let schema = snapshot_test_schema(conn, &indexer_state, &snapshots);
+        let slot = snapshots
+            .limiter
+            .acquire()
+            .await
+            .map_err(|e| anyhow::anyhow!(e.message))?;
+
+        let subscription = tokio::spawn({
+            let schema = schema.clone();
+            async move {
+                let mut stream = schema.execute_stream(SERVICE_SNAPSHOT_QUERY).boxed();
+                let mut items = Vec::new();
+                while let Some(item) = stream.next().await {
+                    items.push(item);
+                }
+                items
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        indexer_state.signal_shutdown();
+        drop(slot);
+
+        let items = tokio::time::timeout(Duration::from_secs(2), subscription).await??;
+        assert!(
+            items.is_empty(),
+            "a reorg during the service entry load must end the stream before any entry"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_service_updated_snapshot_ends_when_a_reorg_is_signaled_during_emission() -> anyhow::Result<()> {
+        let db = BlokliDb::new_in_memory().await?;
+        let conn = db.conn(blokli_db::TargetDb::Index);
+        init_chain_info(conn, 100, 0, 0).await?;
+        for index in 0..3 {
+            create_service_entry(conn, index, 50).await?;
+        }
+        let indexer_state = IndexerState::new(10, 100);
+        let schema = snapshot_test_schema(conn, &indexer_state, &SubscriptionSnapshots::default());
+        let mut stream = schema.execute_stream(SERVICE_SNAPSHOT_QUERY).boxed();
+
+        let first = tokio::time::timeout(Duration::from_secs(2), stream.next())
+            .await
+            .expect("timeout waiting for the first service entry snapshot row")
+            .expect("stream ended before the first service entry snapshot row");
+        first.into_result().expect("first service entry snapshot row failed");
+
+        indexer_state.signal_shutdown();
+        let next = tokio::time::timeout(Duration::from_secs(2), stream.next())
+            .await
+            .expect("a reorg during service entry emission must end the stream");
+        assert!(next.is_none(), "no service entry may follow a reorg signal");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_curvy_history_reports_the_snapshot_queue_timeout() -> anyhow::Result<()> {
+        let db = BlokliDb::new_in_memory().await?;
+        let conn = db.conn(blokli_db::TargetDb::Index);
+        init_chain_info(conn, 100, 0, 0).await?;
+        create_curvy_pending_note(conn, 1, 50).await?;
+        let indexer_state = IndexerState::new(10, 100);
+        let snapshots = SubscriptionSnapshots::new(1, Duration::from_millis(50));
+        let schema = snapshot_test_schema(conn, &indexer_state, &snapshots);
+        let slot = snapshots
+            .limiter
+            .acquire()
+            .await
+            .map_err(|e| anyhow::anyhow!(e.message))?;
+
+        let mut stream = schema
+            .execute_stream("subscription { curvyPendingNote { noteId } }")
+            .boxed();
+        let response = tokio::time::timeout(Duration::from_secs(2), stream.next())
+            .await
+            .expect("timeout waiting for the Curvy history to report its queue timeout")
+            .expect("Curvy history ended without an item");
+        let errors = response
+            .into_result()
+            .expect_err("Curvy history must yield the queue timeout instead of rows");
+        assert_eq!(
+            errors[0].message,
+            errors::messages::snapshot_queue_timed_out(Duration::from_millis(50))
+        );
+        drop(slot);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_curvy_history_pages_without_repeating_or_skipping_rows() -> anyhow::Result<()> {
+        let db = BlokliDb::new_in_memory().await?;
+        let conn = db.conn(blokli_db::TargetDb::Index);
+        init_chain_info(conn, 100, 0, 0).await?;
+        let expected = [
+            (1u8, 50i64, 0i64, 0i64, 0i64),
+            (2, 50, 0, 0, 1),
+            (3, 50, 0, 1, 0),
+            (4, 50, 1, 0, 0),
+            (5, 51, 0, 0, 0),
+        ];
+        for &(index, block, tx_index, log_index, event_item_index) in &expected {
+            create_curvy_pending_note_at(conn, index, block, tx_index, log_index, event_item_index).await?;
+        }
+        let snapshots = SubscriptionSnapshots::default();
+        let history = curvy_history_stream(
+            snapshots.limiter.clone(),
+            conn.clone(),
+            curvy_pending_note::Entity::find()
+                .order_by_asc(curvy_pending_note::Column::PublishedBlock)
+                .order_by_asc(curvy_pending_note::Column::PublishedTxIndex)
+                .order_by_asc(curvy_pending_note::Column::PublishedLogIndex)
+                .order_by_asc(curvy_pending_note::Column::EventItemIndex),
+            CurvyHistoryPosition {
+                columns: curvy_pending_note::Entity::POSITION,
+                of: |row| {
+                    [
+                        row.published_block,
+                        row.published_tx_index,
+                        row.published_log_index,
+                        row.event_item_index,
+                    ]
+                },
+            },
+            2,
+            "fetch Curvy pending-note history",
+            Ok::<_, QueryFailedError>,
+        );
+        pin_mut!(history);
+
+        let mut positions = Vec::new();
+        while let Some(row) = history.next().await {
+            let row = row.map_err(|error| anyhow::anyhow!(error.message))?;
+            positions.push((
+                row.published_block,
+                row.published_tx_index,
+                row.published_log_index,
+                row.event_item_index,
+            ));
+        }
+
+        let expected = expected
+            .into_iter()
+            .map(|(_, block, tx_index, log_index, event_item_index)| (block, tx_index, log_index, event_item_index))
+            .collect::<Vec<_>>();
+        assert_eq!(positions, expected);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_curvy_history_releases_its_snapshot_permit_before_yielding() -> anyhow::Result<()> {
+        let db = BlokliDb::new_in_memory().await?;
+        let conn = db.conn(blokli_db::TargetDb::Index);
+        init_chain_info(conn, 100, 0, 0).await?;
+        create_curvy_pending_note(conn, 1, 50).await?;
+        create_curvy_pending_note(conn, 2, 60).await?;
+        let indexer_state = IndexerState::new(10, 100);
+        let snapshots = SubscriptionSnapshots::new(1, Duration::from_millis(50));
+        let schema = snapshot_test_schema(conn, &indexer_state, &snapshots);
+        let mut stream = schema
+            .execute_stream("subscription { curvyPendingNote { noteId } }")
+            .boxed();
+
+        let first = tokio::time::timeout(Duration::from_secs(2), stream.next())
+            .await
+            .expect("timeout waiting for the first Curvy history row")
+            .expect("Curvy history ended before its first row");
+        first.into_result().expect("first Curvy history row failed");
+
+        let permit = tokio::time::timeout(Duration::from_millis(200), snapshots.limiter.acquire())
+            .await
+            .expect("a yielded Curvy history row must not keep its snapshot permit")
+            .expect("the snapshot permit must be free while the client reads");
+        drop(permit);
+        Ok(())
     }
 }

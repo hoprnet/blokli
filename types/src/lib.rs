@@ -264,9 +264,48 @@ pub struct ChainInfo {
     /// Expected block time in seconds
     #[graphql(name = "expectedBlockTime")]
     pub expected_block_time: UInt64,
-    /// Number of block confirmations required for finality
+    /// Configured block depth for depth-based confirmation
+    ///
+    /// The value is not the distance to a safe or finalized tip.
     #[graphql(name = "finality")]
     pub finality: UInt64,
+    /// Confirmation rule applied to the chain tip
+    #[graphql(name = "confirmationMode")]
+    pub confirmation_mode: ConfirmationMode,
+    /// Live health of the Fast Confirmation Rule
+    #[graphql(name = "fcrStatus")]
+    pub fcr_status: FcrStatus,
+}
+
+/// Rule that gives the confirmed block from the observed chain tip
+#[derive(Enum, Copy, Clone, Eq, PartialEq, Debug)]
+pub enum ConfirmationMode {
+    /// Fixed number of blocks behind the chain head
+    #[graphql(name = "DEPTH")]
+    Depth,
+    /// Safe tip while the Fast Confirmation Rule is healthy, else the fixed depth
+    #[graphql(name = "SAFE_OR_DEPTH")]
+    SafeOrDepth,
+    /// Safe tip only
+    #[graphql(name = "SAFE")]
+    Safe,
+    /// Finalized tip only
+    #[graphql(name = "FINALIZED")]
+    Finalized,
+}
+
+/// Health of the Fast Confirmation Rule, as the safe block tag shows it
+#[derive(Enum, Copy, Clone, Eq, PartialEq, Debug)]
+pub enum FcrStatus {
+    /// No safe block observation exists yet
+    #[graphql(name = "UNAVAILABLE")]
+    Unavailable,
+    /// The safe block is too far behind the latest block
+    #[graphql(name = "DEGRADED")]
+    Degraded,
+    /// The safe block is close enough to the latest block to be useful
+    #[graphql(name = "HEALTHY")]
+    Healthy,
 }
 
 /// Result type for chain info queries
@@ -621,6 +660,63 @@ pub struct ChannelUpdate {
     pub source: Account,
     /// Destination account of the channel
     pub destination: Account,
+    /// Position of the channel state this update carries. Not part of the API; the graph subscription turns it
+    /// into the resume cursor of an entry.
+    #[graphql(skip)]
+    pub position: Option<ChannelStatePosition>,
+}
+
+/// Position of a channel state change in the indexed chain: the log that produced it.
+///
+/// Positions are ordered by block, then transaction index, then log index.
+#[derive(SimpleObject, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChannelStatePosition {
+    /// Block number containing the log.
+    pub block: UInt64,
+    /// Zero-based transaction index inside the block.
+    #[graphql(name = "transactionIndex")]
+    pub transaction_index: UInt64,
+    /// Zero-based log index inside the transaction receipt.
+    #[graphql(name = "logIndex")]
+    pub log_index: UInt64,
+}
+
+/// Exclusive resume cursor for the `openedChannelGraphUpdated` subscription.
+///
+/// Pass the `cursor` of the last entry received to get every channel change after it.
+#[derive(InputObject, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChannelStateCursor {
+    /// Block number containing the log.
+    pub block: UInt64,
+    /// Zero-based transaction index inside the block.
+    #[graphql(name = "transactionIndex")]
+    pub transaction_index: UInt64,
+    /// Zero-based log index inside the transaction receipt.
+    #[graphql(name = "logIndex")]
+    pub log_index: UInt64,
+}
+
+impl ChannelStatePosition {
+    /// Builds a position from the `published_*` columns of a channel state row.
+    ///
+    /// Fails if a value is negative, which the database never stores.
+    pub fn from_published(block: i64, tx_index: i64, log_index: i64) -> Result<Self, std::num::TryFromIntError> {
+        Ok(Self {
+            block: UInt64(u64::try_from(block)?),
+            transaction_index: UInt64(u64::try_from(tx_index)?),
+            log_index: UInt64(u64::try_from(log_index)?),
+        })
+    }
+}
+
+impl From<ChannelStatePosition> for ChannelStateCursor {
+    fn from(position: ChannelStatePosition) -> Self {
+        Self {
+            block: position.block,
+            transaction_index: position.transaction_index,
+            log_index: position.log_index,
+        }
+    }
 }
 
 /// A single edge in the opened payment channels graph
@@ -632,7 +728,8 @@ pub struct ChannelUpdate {
 /// **Structure:**
 /// - Each entry contains exactly one channel with its source and destination accounts
 /// - If multiple channels exist between the same account pair, each is emitted as a separate entry
-/// - The channel is always open (closed channels are not included)
+/// - The initial snapshot holds only open and pending-to-close channels; later updates and a resumed subscription also
+///   carry closed channels
 ///
 /// **Usage in subscriptions:**
 /// The `openedChannelGraphUpdated` subscription streams these entries one at a time.
@@ -646,6 +743,11 @@ pub struct OpenedChannelsGraphEntry {
     pub source: Account,
     /// Destination account (recipient end of the directed edge)
     pub destination: Account,
+    /// Where to resume the subscription after this entry: pass it as `after` when reconnecting.
+    ///
+    /// Set on every live update and on every resumed entry. In the initial snapshot only the last entry has it, so
+    /// that a client cut off in the middle of the snapshot starts over instead of skipping channels.
+    pub cursor: Option<ChannelStatePosition>,
 }
 
 /// HOPR token balance information for a specific address
@@ -729,6 +831,59 @@ pub struct SafeExecution {
     pub revert_reason: Option<String>,
 }
 
+/// Why a submitted transaction was not mined before it timed out
+#[derive(Enum, Copy, Clone, Eq, PartialEq, Debug)]
+pub enum UnminedReason {
+    /// The node holds the transaction, but it was signed below the current recommended fee
+    #[graphql(name = "UNDERPRICED")]
+    Underpriced,
+    /// The node holds the transaction and it waits behind earlier pending transactions of the signer
+    #[graphql(name = "QUEUED")]
+    Queued,
+    /// An earlier nonce of the signer is neither mined nor pending
+    #[graphql(name = "NONCE_GAP")]
+    NonceGap,
+    /// The node no longer knows the transaction and its nonce is still unused
+    #[graphql(name = "DROPPED")]
+    Dropped,
+    /// The node no longer knows the transaction and its nonce was consumed by another one
+    #[graphql(name = "REPLACED")]
+    Replaced,
+    /// The reason could not be established
+    #[graphql(name = "UNKNOWN")]
+    Unknown,
+}
+
+/// EIP-1559 fees in wei
+#[derive(SimpleObject, Clone, Debug)]
+pub struct TransactionFees {
+    /// `maxFeePerGas` in wei
+    #[graphql(name = "maxFeePerGas")]
+    pub max_fee_per_gas: String,
+    /// `maxPriorityFeePerGas` in wei
+    #[graphql(name = "maxPriorityFeePerGas")]
+    pub max_priority_fee_per_gas: String,
+}
+
+/// Explanation of a transaction that timed out unmined
+#[derive(SimpleObject, Clone, Debug)]
+pub struct TransactionDiagnosis {
+    /// Why the transaction was not mined
+    pub reason: UnminedReason,
+    /// Fees the transaction was signed with
+    #[graphql(name = "signedFees")]
+    pub signed_fees: Option<TransactionFees>,
+    /// Fees a transaction should currently be signed with, when the fee estimate was available
+    #[graphql(name = "recommendedFees")]
+    pub recommended_fees: Option<TransactionFees>,
+    /// Lowest fees at which a replacement would be accepted, when the fee estimate was available
+    #[graphql(name = "minReplacementFees")]
+    pub min_replacement_fees: Option<TransactionFees>,
+    /// Seconds to wait before checking or retrying
+    #[graphql(name = "retryAfterSeconds")]
+    pub retry_after_seconds: i32,
+}
+
 /// Transaction submission result
 #[derive(SimpleObject, Clone, Debug)]
 pub struct Transaction {
@@ -745,6 +900,8 @@ pub struct Transaction {
     /// Internal Safe execution result (null for non-Safe transactions or before confirmation)
     #[graphql(name = "safeExecution")]
     pub safe_execution: Option<SafeExecution>,
+    /// Why the transaction was not mined (null unless the transaction timed out)
+    pub diagnosis: Option<TransactionDiagnosis>,
 }
 
 /// Success response for fire-and-forget transaction submission
@@ -849,7 +1006,8 @@ pub struct HoprActionThrottledError {
 pub struct DeduplicatedTransaction {
     /// The transaction already tracking this logical action
     pub transaction: Transaction,
-    /// The decoded HOPR operation that was deduplicated
+    /// The decoded HOPR operation that was deduplicated, or `raw_transaction` when the identical raw
+    /// transaction was resubmitted
     pub operation: String,
 }
 
@@ -1369,10 +1527,14 @@ pub struct RedeemedStats {
     /// Total number of matching ticket redemption events
     #[graphql(name = "redemptionCount")]
     pub redemption_count: UInt64,
-    /// Total amount from matching failed ticket redemption attempts
+    /// Total amount from matching failed ticket redemption attempts.
+    ///
+    /// Deprecated: failed redemptions are no longer indexed, so this is 0 for newly built indexes.
     #[graphql(name = "rejectedAmount")]
     pub rejected_amount: TokenValueString,
-    /// Total number of matching failed ticket redemption attempts
+    /// Total number of matching failed ticket redemption attempts.
+    ///
+    /// Deprecated: failed redemptions are no longer indexed, so this is 0 for newly built indexes.
     #[graphql(name = "rejectionCount")]
     pub rejection_count: UInt64,
 }
@@ -1404,9 +1566,12 @@ pub struct Safe {
         deprecation = "Use owners instead. chainKey is legacy Safe metadata and may not reflect the current owner set."
     )]
     pub chain_key: String,
-    /// Current signer threshold reconstructed from indexed Safe events
+    /// Current signer threshold, read from the Safe contract and kept current by live Safe events
+    #[graphql(
+        deprecation = "Read the threshold from the Safe contract. The field is kept for backward compatibility."
+    )]
     pub threshold: Option<String>,
-    /// Current Safe owner addresses reconstructed from indexed Safe events
+    /// Current Safe owner addresses, read from the Safe contract and kept current by live Safe events
     pub owners: Vec<String>,
     /// List of node addresses (chain keys) registered to this safe via RegisteredNodeSafe events
     #[graphql(name = "registeredNodes")]

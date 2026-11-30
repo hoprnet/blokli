@@ -77,6 +77,7 @@ async fn update_watermark(db: &BlokliDb, block: i64, tx_index: i64, log_index: i
         safe_registry_dst: Set(None),
         channel_closure_grace_period: Set(None),
         key_binding_fee: Set(None),
+        ..Default::default()
     };
 
     chain_info::Entity::insert(chain_info_model)
@@ -167,6 +168,11 @@ async fn create_channel_update_event(
         channel: channel_gql,
         source: source_gql,
         destination: dest_gql,
+        position: Some(blokli_api_types::ChannelStatePosition::from_published(
+            state.published_block,
+            state.published_tx_index,
+            state.published_log_index,
+        )?),
     })
 }
 

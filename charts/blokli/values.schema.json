@@ -134,10 +134,25 @@
           "format": "uri",
           "description": "Blockchain RPC URL"
         },
+        "rpcWsUrl": {
+          "type": "string",
+          "pattern": "^(wss?://[^/\\s]\\S*)?$",
+          "description": "WebSocket RPC URL for newHeads (if empty, the daemon derives it from rpcUrl)"
+        },
         "maxRpcRequestsPerSec": {
           "type": "integer",
           "minimum": 0,
-          "description": "Maximum RPC requests per second"
+          "description": "Hard cap on RPC requests per second, retries included (0 = unlimited)"
+        },
+        "maxBlockRange": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Ceiling for adaptive eth_getLogs block ranges (0 = auto-discover up to 10000)"
+        },
+        "blockRangeReprobeInterval": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Consecutive full-range eth_getLogs successes before a larger range is probed again (0 = never)"
         },
         "dataDirectory": {
           "type": "string",
@@ -155,15 +170,92 @@
               "type": "boolean",
               "description": "Enable logs snapshot feature"
             },
-            "enableSafeIndexing": {
-              "type": "boolean",
-              "description": "Enable Safe contract event indexing for discovered Safes"
-            },
             "logsSnapshotUrl": {
               "type": "string",
               "description": "URL for logs snapshot download"
+            },
+            "logsSnapshotSha256": {
+              "type": "string",
+              "description": "Expected SHA-256 hex digest of the logs snapshot archive",
+              "pattern": "^([0-9a-fA-F]{64})?$"
+            },
+            "headTracking": {
+              "type": "object",
+              "properties": {
+                "headSubscription": {
+                  "oneOf": [
+                    { "type": "boolean" },
+                    { "type": "string", "maxLength": 0 }
+                  ],
+                  "description": "If the RPC endpoint supports it, use newHeads over WebSocket (empty uses the daemon default)"
+                },
+                "headPollInterval": {
+                  "type": "string",
+                  "pattern": "^(\\d+(\\.\\d+)?(nsec|ns|usec|us|msec|ms|seconds|second|sec|s|minutes|minute|min|m|hours|hour|hr|h|days|day|d|weeks|week|w|months|month|M|years|year|y)\\s*)*$",
+                  "description": "Polling interval if newHeads is unavailable or disabled (empty uses the daemon default)"
+                }
+              }
+            },
+            "confirmation": {
+              "type": "object",
+              "properties": {
+                "mode": {
+                  "type": "string",
+                  "enum": ["", "depth", "safe_or_depth", "safe", "finalized"],
+                  "description": "Confirmation rule (empty uses depth on all networks)"
+                },
+                "depth": {
+                  "oneOf": [
+                    { "type": "integer", "minimum": 1, "maximum": 100 },
+                    { "type": "string", "maxLength": 0 }
+                  ],
+                  "description": "Number of blocks behind the latest block for depth-based modes (empty uses the network default)"
+                },
+                "maxSafeGap": {
+                  "oneOf": [
+                    {
+                      "type": "integer",
+                      "minimum": 1,
+                      "maximum": 9223372036854775807
+                    },
+                    { "type": "string", "maxLength": 0 }
+                  ],
+                  "description": "Gap from the latest block to the safe block at or above which the Fast Confirmation Rule counts as degraded (empty uses the daemon default)"
+                },
+                "verifyFinalized": {
+                  "oneOf": [
+                    { "type": "boolean" },
+                    { "type": "string", "maxLength": 0 }
+                  ],
+                  "description": "Re-check indexed blocks against the canonical chain after they become final (empty uses the daemon default)"
+                }
+              }
             }
-          }
+          },
+          "allOf": [
+            {
+              "if": {
+                "properties": { "enableLogsSnapshot": { "const": true } },
+                "required": ["enableLogsSnapshot"]
+              },
+              "then": {
+                "required": ["logsSnapshotSha256"],
+                "properties": { "logsSnapshotSha256": { "minLength": 64 } }
+              }
+            },
+            {
+              "if": {
+                "properties": {
+                  "logsSnapshotUrl": { "type": "string", "pattern": "\\S" }
+                },
+                "required": ["logsSnapshotUrl"]
+              },
+              "then": {
+                "required": ["logsSnapshotSha256"],
+                "properties": { "logsSnapshotSha256": { "minLength": 64 } }
+              }
+            }
+          ]
         },
         "logging": {
           "type": "object",

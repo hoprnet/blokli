@@ -5,6 +5,8 @@
 //! - GraphQL error codes and message templates for API responses
 //! - Builder functions for creating GraphQL error types with consistent formatting
 
+use std::time::Duration;
+
 use async_graphql::ErrorExtensions;
 use blokli_api_types::{
     ContractNotAllowedError, FunctionNotAllowedError, HoprActionRejectedError, HoprActionThrottledError,
@@ -141,6 +143,7 @@ pub mod codes {
 
     /// Invalid pagination parameters
     pub const INVALID_PAGINATION: &str = "INVALID_PAGINATION";
+    pub const INVALID_CONFIRMATIONS: &str = "INVALID_CONFIRMATIONS";
 
     /// Request exceeds an allowed resource limit
     pub const LIMIT_EXCEEDED: &str = "LIMIT_EXCEEDED";
@@ -166,6 +169,8 @@ pub mod codes {
 ///
 /// These functions provide consistent error message formatting across the API.
 pub mod messages {
+    use std::time::Duration;
+
     /// Context retrieval error message
     pub fn context_error(context_type: &str, error: impl std::fmt::Display) -> String {
         format!("Failed to get {} from context: {}", context_type, error)
@@ -277,6 +282,14 @@ pub mod messages {
         format!("Invalid pagination parameters: {}", reason)
     }
 
+    /// Invalid confirmations value message
+    pub fn invalid_confirmations(value: impl std::fmt::Display, max: u64) -> String {
+        format!(
+            "Invalid confirmations value: {}. Must be between 0 and {} (default: 3)",
+            value, max
+        )
+    }
+
     /// Subscription lag error message.
     pub fn subscription_lagged(stream: &str, missed: impl std::fmt::Display) -> String {
         format!("{stream} lagged and missed {missed} events; reconnect to resume from a persisted position")
@@ -308,6 +321,18 @@ pub mod messages {
     /// Network status unavailable message
     pub fn network_status_unavailable() -> String {
         "Network status is not yet available".to_string()
+    }
+
+    /// Message for a read that held the indexer's watermark lock for too long
+    pub fn synchronized_read_timed_out(operation: &str, timeout: Duration) -> String {
+        format!("{operation} did not complete within {timeout:?} while synchronized with the indexer; retry later")
+    }
+
+    /// Message for a subscription that waited too long for its turn to load a snapshot
+    pub fn snapshot_queue_timed_out(timeout: Duration) -> String {
+        format!(
+            "Too many subscriptions are loading their initial state; none became free within {timeout:?}, retry later"
+        )
     }
 }
 
@@ -590,6 +615,22 @@ pub fn timeout_error(message: impl Into<String>) -> TimeoutError {
     }
 }
 
+/// Creates a QueryFailedError for a read that held the indexer's watermark lock for too long
+pub fn synchronized_read_timed_out(operation: &str, timeout: Duration) -> QueryFailedError {
+    QueryFailedError {
+        code: codes::TIMEOUT.to_string(),
+        message: messages::synchronized_read_timed_out(operation, timeout),
+    }
+}
+
+/// Creates a QueryFailedError for a subscription that waited too long to load its snapshot
+pub fn snapshot_queue_timed_out(timeout: Duration) -> QueryFailedError {
+    QueryFailedError {
+        code: codes::TIMEOUT.to_string(),
+        message: messages::snapshot_queue_timed_out(timeout),
+    }
+}
+
 /// Creates an RpcError for validation failures
 pub fn rpc_validation_failed(error: impl std::fmt::Display) -> RpcError {
     RpcError {
@@ -715,6 +756,12 @@ pub fn graphql_subscription_snapshot_lagged_error(
         .extend_with(|_, extensions| extensions.set("code", codes::SUBSCRIPTION_LAGGED))
 }
 
+/// Creates an async_graphql::Error for an out-of-range confirmations value
+pub fn invalid_confirmations(value: impl std::fmt::Display, max: u64) -> async_graphql::Error {
+    async_graphql::Error::new(messages::invalid_confirmations(value, max))
+        .extend_with(|_, extensions| extensions.set("code", codes::INVALID_CONFIRMATIONS))
+}
+
 /// Creates an async_graphql::Error when an optional server feature is disabled
 pub fn feature_disabled(feature: &str) -> async_graphql::Error {
     async_graphql::Error::new(messages::feature_disabled(feature))
@@ -754,5 +801,27 @@ mod tests {
             assert_eq!(error.code, code, "{message}");
             assert_eq!(error.message, message);
         }
+    }
+
+    #[test]
+    fn synchronized_read_timeout_is_reported_as_a_timeout() {
+        let error = synchronized_read_timed_out("chain_info query", Duration::from_secs(2));
+
+        assert_eq!(error.code, codes::TIMEOUT);
+        assert_eq!(
+            error.message,
+            "chain_info query did not complete within 2s while synchronized with the indexer; retry later"
+        );
+    }
+
+    #[test]
+    fn snapshot_queue_timeout_is_reported_as_a_timeout() {
+        let error = snapshot_queue_timed_out(Duration::from_secs(10));
+
+        assert_eq!(error.code, codes::TIMEOUT);
+        assert_eq!(
+            error.message,
+            "Too many subscriptions are loading their initial state; none became free within 10s, retry later"
+        );
     }
 }

@@ -1,7 +1,7 @@
 # Testing Guide
 
-This document provides comprehensive guidance for testing the Blokli indexer and API, with special focus on temporal queries, blockchain
-reorganization handling, and edge cases.
+This document provides comprehensive guidance for testing the Blokli indexer and API, with special focus on blockchain reorganization
+handling, and edge cases.
 
 ## Table of Contents
 
@@ -27,7 +27,7 @@ just test-package blokli-db
 just test-debug
 
 # Run specific test by name
-cargo test test_get_channel_state_at -F runtime-tokio -- --nocapture
+cargo test test_temporal_query_at_reorg_boundary -F runtime-tokio -- --nocapture
 ```
 
 ### Manual API Testing (no Docker required)
@@ -100,6 +100,25 @@ just test-postgres-schema
 ```
 
 When you add an entity, list it in `all_entities` in that test; the test fails if a table or view has no entity.
+
+### Benchmarks
+
+Criterion benchmarks cover the paths whose cost must not grow with load or history:
+
+- `chain/indexer/benches/event_bus.rs`: delivering events to many subscriptions, with heap allocated per delivery
+- `db/core/benches/db_hotpaths.rs`: the per-block log checksum pass and single-safe lookups, on a large seeded history
+- `api/benches/channel_graph_snapshot.rs`: the `openedChannelGraphUpdated` snapshot for one and 16 clients, with peak heap
+
+The database benchmarks need a PostgreSQL server whose user may create databases; they skip themselves otherwise. Compare a change against a
+saved baseline:
+
+```bash
+export BLOKLI_BENCH_POSTGRES_URL=postgres://postgres@127.0.0.1:5432/postgres
+benches="-p blokli-chain-indexer -p blokli-db -p blokli-api --bench event_bus --bench db_hotpaths --bench channel_graph_snapshot"
+cargo bench --profile candidate $benches -- --save-baseline before
+# apply the change, then
+cargo bench --profile candidate $benches -- --baseline before
+```
 
 ## Writing New Tests
 
@@ -185,12 +204,8 @@ async fn test_with_mock_data() -> anyhow::Result<()> {
 async fn test_error_handling() -> anyhow::Result<()> {
     let db = BlokliDb::new_in_memory().await?;
 
-    // Test with invalid ID
-    let result = get_channel_state_at(
-        &db.conn(TargetDb::Index),
-        -1,  // Invalid channel ID
-        BlockPosition { block: 1000, tx_index: 0, log_index: 0 }
-    ).await?;
+    // Test with an unknown channel ID
+    let result = db.get_channel_state_at_block(None, &Hash::default(), 1000).await?;
 
     // Should return None for non-existent channel
     assert!(result.is_none());

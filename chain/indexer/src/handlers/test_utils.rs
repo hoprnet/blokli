@@ -46,8 +46,10 @@ pub(crate) mod test_helpers {
         #[async_trait::async_trait]
         impl HoprIndexerRpcOperations for IndexerRpcOperations {
             async fn block_number(&self) -> blokli_chain_rpc::errors::Result<u64>;
+            async fn block_hash(&self, block: u64) -> blokli_chain_rpc::errors::Result<Option<hopr_types::crypto::types::Hash>>;
             async fn get_transaction_sender(&self, tx_hash: hopr_types::crypto::types::Hash) -> blokli_chain_rpc::errors::Result<Address>;
             async fn get_transaction_bytes(&self, tx_hash: hopr_types::crypto::types::Hash) -> blokli_chain_rpc::errors::Result<Vec<u8>>;
+            async fn get_transaction_bytes_batch(&self, tx_hashes: &[hopr_types::crypto::types::Hash]) -> Vec<blokli_chain_rpc::errors::Result<Vec<u8>>>;
 
             fn try_stream_logs<'a>(
                 &'a self,
@@ -64,6 +66,7 @@ pub(crate) mod test_helpers {
                 to_block: u64,
             ) -> blokli_chain_rpc::errors::Result<Vec<blokli_chain_rpc::Log>>;
 
+            async fn get_safe_owners_and_threshold(&self, safe_address: Address, block: u64) -> blokli_chain_rpc::errors::Result<blokli_chain_rpc::SafeOwnersSnapshot>;
             async fn get_xdai_balance(&self, address: Address) -> blokli_chain_rpc::errors::Result<XDaiBalance>;
             async fn get_hopr_balance(&self, address: Address) -> blokli_chain_rpc::errors::Result<HoprBalance>;
             async fn get_xhopr_balance(&self, address: Address) -> blokli_chain_rpc::errors::Result<XHoprBalance>;
@@ -85,6 +88,13 @@ pub(crate) mod test_helpers {
             self.inner.block_number().await
         }
 
+        async fn block_hash(
+            &self,
+            block: u64,
+        ) -> blokli_chain_rpc::errors::Result<Option<hopr_types::crypto::types::Hash>> {
+            self.inner.block_hash(block).await
+        }
+
         async fn get_transaction_sender(
             &self,
             tx_hash: hopr_types::crypto::types::Hash,
@@ -97,6 +107,13 @@ pub(crate) mod test_helpers {
             tx_hash: hopr_types::crypto::types::Hash,
         ) -> blokli_chain_rpc::errors::Result<Vec<u8>> {
             self.inner.get_transaction_bytes(tx_hash).await
+        }
+
+        async fn get_transaction_bytes_batch(
+            &self,
+            tx_hashes: &[hopr_types::crypto::types::Hash],
+        ) -> Vec<blokli_chain_rpc::errors::Result<Vec<u8>>> {
+            self.inner.get_transaction_bytes_batch(tx_hashes).await
         }
 
         fn try_stream_logs<'a>(
@@ -120,6 +137,14 @@ pub(crate) mod test_helpers {
             self.inner
                 .get_logs_for_address(address, topics, from_block, to_block)
                 .await
+        }
+
+        async fn get_safe_owners_and_threshold(
+            &self,
+            safe_address: Address,
+            block: u64,
+        ) -> blokli_chain_rpc::errors::Result<blokli_chain_rpc::SafeOwnersSnapshot> {
+            self.inner.get_safe_owners_and_threshold(safe_address, block).await
         }
 
         async fn get_xdai_balance(&self, address: Address) -> blokli_chain_rpc::errors::Result<XDaiBalance> {
@@ -160,7 +185,7 @@ pub(crate) mod test_helpers {
 
     /// Test helper to create handlers with event capture capability
     pub fn init_handlers_with_events<
-        T: HoprIndexerRpcOperations + Clone + Send + 'static,
+        T: HoprIndexerRpcOperations + Clone + Send + Sync + 'static,
         Db: BlokliDbAllOperations + Clone,
     >(
         rpc_operations: T,
@@ -168,7 +193,7 @@ pub(crate) mod test_helpers {
     ) -> (
         ContractEventHandlers<T, Db>,
         IndexerState,
-        async_broadcast::Receiver<IndexerEvent>,
+        async_broadcast::Receiver<Arc<IndexerEvent>>,
     ) {
         let indexer_state = IndexerState::default();
         let event_receiver = indexer_state.subscribe_to_events();
@@ -194,7 +219,6 @@ pub(crate) mod test_helpers {
             db,
             rpc_operations,
             indexer_state.clone(),
-            true,
             false,
         );
 
@@ -202,7 +226,10 @@ pub(crate) mod test_helpers {
     }
 
     /// Test helper to create handlers without event capture (for tests that don't need it)
-    pub fn init_handlers<T: HoprIndexerRpcOperations + Clone + Send + 'static, Db: BlokliDbAllOperations + Clone>(
+    pub fn init_handlers<
+        T: HoprIndexerRpcOperations + Clone + Send + Sync + 'static,
+        Db: BlokliDbAllOperations + Clone,
+    >(
         rpc_operations: T,
         db: Db,
     ) -> ContractEventHandlers<T, Db> {
@@ -211,8 +238,8 @@ pub(crate) mod test_helpers {
     }
 
     /// Helper to get published events (non-blocking check)
-    pub fn try_recv_event(receiver: &mut async_broadcast::Receiver<IndexerEvent>) -> Option<IndexerEvent> {
-        receiver.try_recv().ok()
+    pub fn try_recv_event(receiver: &mut async_broadcast::Receiver<Arc<IndexerEvent>>) -> Option<IndexerEvent> {
+        receiver.try_recv().ok().map(Arc::unwrap_or_clone)
     }
 
     pub fn test_log() -> SerializableLog {

@@ -1,8 +1,9 @@
 use blokli_db_entity::prelude::{
     Account, AccountState, Announcement, ChainInfo, Channel, ChannelState, CurvyCommittedNote, CurvyCommittedNullifier,
     CurvyPendingNote, CurvyShardRoot, CurvySyncCheckpoint, HoprBalance, HoprNodeSafeRegistration, HoprSafeContract,
-    HoprSafeContractState, HoprSafeRedeemedStats, Log, LogStatus, LogTopicInfo, NativeBalance, ServiceEntry,
-    ServiceEntryState, ServiceRegistryConfig, ServiceType as ServiceTypeEntity, ServiceTypeState,
+    HoprSafeContractState, HoprSafeOwnerState, HoprSafeRedeemedStats, HoprSafeThresholdState, Log, LogStatus,
+    LogTopicInfo, NativeBalance, ServiceEntry, ServiceEntryState, ServiceRegistryConfig,
+    ServiceType as ServiceTypeEntity, ServiceTypeState,
 };
 use migration::{Migrator, MigratorChainLogs, MigratorIndex, MigratorTrait};
 use sea_orm::{ConnectionTrait, DatabaseConnection, EntityTrait, Statement};
@@ -33,7 +34,8 @@ use crate::errors::{DbSqlError, Result};
 /// - `"1.3.0"`: SC set updated through a binding update.
 /// - `"1.4.0"`: Service registry contract added to the indexed set.
 /// - `"1.5.0"`: Curvy event history, dense indices, notes-tree shards, and checkpoints.
-pub const SCHEMA_VERSION: &str = "1.5.0";
+/// - `"1.6.0"`: Chain key is the unique account identity; key re-bindings are ignored.
+pub const SCHEMA_VERSION: &str = "1.6.0";
 
 /// The singleton ID used for the schema_version table.
 const SCHEMA_VERSION_TABLE_ID: i64 = 1;
@@ -260,6 +262,8 @@ async fn clear_index_data(db: &DatabaseConnection) -> Result<()> {
     HoprBalance::delete_many().exec(db).await?;
     NativeBalance::delete_many().exec(db).await?;
 
+    HoprSafeOwnerState::delete_many().exec(db).await?;
+    HoprSafeThresholdState::delete_many().exec(db).await?;
     HoprSafeContractState::delete_many().exec(db).await?;
     HoprSafeRedeemedStats::delete_many().exec(db).await?;
     HoprSafeContract::delete_many().exec(db).await?;
