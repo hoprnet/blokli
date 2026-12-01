@@ -1008,10 +1008,11 @@ Safe owners and threshold are not rebuilt from Safe logs. Historical sync only d
 preseed) and requests no Safe event topics. The same snapshot also reads the wxHOPR allowance of the Safe to the Channels contract, so every
 indexed Safe, including those indexed before the allowance was stored, gets its allowance at the next switch to continuous mode.
 
-- At every switch to continuous mode (including each restart) the indexer lists the Safes without a snapshot at the last processed block and
-  hands them to a background refresh task. The task only performs RPC reads (batched through Multicall3 where deployed, otherwise bounded
-  concurrent calls; bounded batch size and concurrency; pinned at the latest processed block and re-pinned on pruned-state errors) and sends
-  the results to the indexing loop, which stores them between blocks. The task never touches the database.
+- At every switch to continuous mode (including each restart) the indexer lists the Safes without a snapshot at the last processed block, or
+  without a stored Channels allowance, and hands them to a background refresh task. The task only performs RPC reads (batched through
+  Multicall3 where deployed, otherwise bounded concurrent calls; bounded batch size and concurrency; pinned at the latest processed block
+  and re-pinned on pruned-state errors) and sends the results to the indexing loop, which stores them between blocks. The task never touches
+  the database.
 - Block processing never calls the RPC node while its database transaction is open. A Safe discovered live, and an owner or threshold event
   of a Safe without a snapshot, only report the Safe and the block to the refresh task; the event is skipped, and the task reads the Safe
   pinned at or above that block.

@@ -2,8 +2,11 @@ use std::collections::HashSet;
 
 use async_trait::async_trait;
 use blokli_db_entity::{
-    hopr_safe_contract, hopr_safe_contract_state, hopr_safe_owner_state, hopr_safe_threshold_state,
-    prelude::{HoprSafeContract, HoprSafeContractState, HoprSafeOwnerState, HoprSafeThresholdState},
+    hopr_safe_channels_allowance, hopr_safe_contract, hopr_safe_contract_state, hopr_safe_owner_state,
+    hopr_safe_threshold_state,
+    prelude::{
+        HoprSafeChannelsAllowance, HoprSafeContract, HoprSafeContractState, HoprSafeOwnerState, HoprSafeThresholdState,
+    },
 };
 use hopr_types::primitive::prelude::{Address, ToHex};
 use sea_orm::{
@@ -160,11 +163,15 @@ fn mark_owners_synced_update(safe_contract_id: i64, block: i64) -> UpdateMany<Ho
         )
 }
 
-/// Safes that have a state row and no state row snapshotted at or above `snapshot_block`.
+/// Safes that have a state row and either no state row snapshotted at or above `snapshot_block` or no stored
+/// Channels allowance.
 ///
 /// A Safe identity without any state row is incomplete (no module address or chain key, and not served by
 /// the current views). There is no row to hold `owners_synced_block`, so it could never leave the pending
 /// list: it is not listed until its first state row exists.
+///
+/// A Safe without a stored allowance is listed even if its owners are up to date, so Safes indexed before the
+/// allowance was stored get it on the next start, whether or not the chain has moved on since the last one.
 fn pending_safes_query(snapshot_block: i64) -> Select<HoprSafeContract> {
     let synced = Query::select()
         .column(hopr_safe_contract_state::Column::HoprSafeContractId)
@@ -175,9 +182,17 @@ fn pending_safes_query(snapshot_block: i64) -> Select<HoprSafeContract> {
         .column(hopr_safe_contract_state::Column::HoprSafeContractId)
         .from(HoprSafeContractState)
         .to_owned();
+    let with_allowance = Query::select()
+        .column(hopr_safe_channels_allowance::Column::HoprSafeContractId)
+        .from(HoprSafeChannelsAllowance)
+        .to_owned();
     HoprSafeContract::find()
         .filter(hopr_safe_contract::Column::Id.in_subquery(with_state))
-        .filter(hopr_safe_contract::Column::Id.not_in_subquery(synced))
+        .filter(
+            Condition::any()
+                .add(hopr_safe_contract::Column::Id.not_in_subquery(synced))
+                .add(hopr_safe_contract::Column::Id.not_in_subquery(with_allowance)),
+        )
         .order_by_asc(hopr_safe_contract::Column::Id)
 }
 
@@ -315,7 +330,8 @@ pub trait BlokliDbSafeHistoryOperations: BlokliDbGeneralModelOperations + Blokli
         snapshot_block: u64,
     ) -> Result<()>;
 
-    /// Returns the Safes without an owner snapshot at or above `snapshot_block`.
+    /// Returns the Safes without an owner snapshot at or above `snapshot_block`, or without a stored Channels
+    /// allowance.
     ///
     /// This makes the snapshot refresh resumable: Safes already refreshed are not returned.
     async fn get_safes_pending_owner_snapshot<'a>(&'a self, tx: OptTx<'a>, snapshot_block: u64)
@@ -536,8 +552,14 @@ impl BlokliDbSafeHistoryOperations for BlokliDb {
 mod tests {
     use sea_orm::{DbBackend, QueryTrait, Statement};
 
+    use hopr_types::primitive::prelude::HoprBalance;
+
     use super::*;
-    use crate::{db::BlokliDb, safe_contracts::BlokliDbSafeContractOperations};
+    use crate::{
+        db::BlokliDb,
+        safe_allowance::{BlokliDbSafeAllowanceOperations, snapshot_position},
+        safe_contracts::BlokliDbSafeContractOperations,
+    };
 
     /// Builds one guard statement for the given database backend.
     type StatementBuilder = Box<dyn Fn(DbBackend) -> Statement>;
@@ -640,6 +662,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_safe_without_a_stored_allowance_stays_pending() -> anyhow::Result<()> {
+        let (db, safe_address) = setup().await?;
+
+        // Owners are up to date, but the allowance was never read (a Safe indexed before it was stored).
+        db.apply_safe_owner_snapshot(None, safe_address, vec![random_address()], "1".into(), 200)
+            .await?;
+        assert_eq!(
+            db.get_safes_pending_owner_snapshot(None, 200).await?,
+            vec![safe_address]
+        );
+
+        db.set_safe_channels_allowance(None, safe_address, HoprBalance::zero(), snapshot_position(200))
+            .await?;
+        assert!(db.get_safes_pending_owner_snapshot(None, 200).await?.is_empty());
+        assert_eq!(
+            db.get_safes_pending_owner_snapshot(None, 201).await?,
+            vec![safe_address]
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_snapshot_replaces_owner_set_and_records_synced_block() -> anyhow::Result<()> {
         let (db, safe_address) = setup().await?;
         let (a, b, c) = (random_address(), random_address(), random_address());
@@ -656,6 +701,8 @@ mod tests {
             .await?;
 
         db.apply_safe_owner_snapshot(None, safe_address, vec![b, c], "2".into(), 200)
+            .await?;
+        db.set_safe_channels_allowance(None, safe_address, HoprBalance::zero(), snapshot_position(200))
             .await?;
 
         let mut expected = vec![b, c];
