@@ -5,8 +5,7 @@ httpRoute:
   enabled: true
   hostname: blokli.example.com
   additionalHostnames:
-    - blokli.test.hoprnet.link
-  wildcardDomain: test.hoprnet.link
+    - blokli2.example.com
 resources:
   limits:
     cpu: 2000m

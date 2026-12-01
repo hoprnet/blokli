@@ -311,20 +311,6 @@
             }
           }
         },
-        "wildcardDomain": {
-          "type": "string"
-        },
-        "certificate": {
-          "type": "object",
-          "properties": {
-            "issuer": {
-              "type": "string"
-            },
-            "kind": {
-              "type": "string"
-            }
-          }
-        },
         "timeouts": {
           "type": "object",
           "properties": {

@@ -93,7 +93,7 @@ httpRoute:
   ## @param httpRoute.hostname Hostname for the GraphQL API
   ##
   hostname: ""
-  ## @param httpRoute.additionalHostnames Extra hostnames served by the same route. Hosts that are not <label>.<wildcardDomain> get their own certificate and a ListenerSet listener
+  ## @param httpRoute.additionalHostnames Extra hostnames served by the same route; they must be covered by the Gateway's wildcard certificate
   ##
   additionalHostnames: []
   ## @param httpRoute.gateway.name Gateway to attach to (internal = VPC only, external = public)
@@ -102,15 +102,6 @@ httpRoute:
   gateway:
     name: internal
     namespace: envoy
-  ## @param httpRoute.wildcardDomain Domain of the Gateway's wildcard certificate, e.g. prod.hoprnet.link
-  ##
-  wildcardDomain: ""
-  ## @param httpRoute.certificate.issuer Issuer of the certificates of the hosts outside the wildcard
-  ## @param httpRoute.certificate.kind Kind of that issuer
-  ##
-  certificate:
-    issuer: gcp-issuer
-    kind: ClusterIssuer
   timeouts:
     ## @param httpRoute.timeouts.requestTimeout HTTPRoute request timeout; 0s disables it (needed for SSE subscriptions on /graphql). Empty leaves the Gateway default
     ##

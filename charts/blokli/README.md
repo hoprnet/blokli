@@ -77,12 +77,9 @@ The command removes all the Kubernetes components associated with the chart and 
 | `service.annotations`                                                                  | Service annotations                                                                                                                                                                                                                                                                                                                                                                                                                                                        | `{}`                                                        |
 | `httpRoute.enabled` | Expose the GraphQL API through an Envoy Gateway HTTPRoute (Gateway API) | `false` |
 | `httpRoute.hostname` | Hostname for the GraphQL API | `""` |
-| `httpRoute.additionalHostnames` | Extra hostnames served by the same route. Hosts that are not <label>.<wildcardDomain> get their own certificate and a ListenerSet listener | `[]` |
+| `httpRoute.additionalHostnames` | Extra hostnames served by the same route; they must be covered by the Gateway's wildcard certificate | `[]` |
 | `httpRoute.gateway.name` | Gateway to attach to (internal = VPC only, external = public) | `internal` |
 | `httpRoute.gateway.namespace` | Namespace of the Gateway | `envoy` |
-| `httpRoute.wildcardDomain` | Domain of the Gateway's wildcard certificate, e.g. prod.hoprnet.link | `""` |
-| `httpRoute.certificate.issuer` | Issuer of the certificates of the hosts outside the wildcard | `gcp-issuer` |
-| `httpRoute.certificate.kind` | Kind of that issuer | `ClusterIssuer` |
 | `httpRoute.timeouts.requestTimeout` | HTTPRoute request timeout; 0s disables it (needed for SSE subscriptions on /graphql). Empty leaves the Gateway default | `0s` |
 | `httpRoute.timeouts.connectionIdleTimeout` | Idle timeout of the upstream connection, set through a BackendTrafficPolicy (replaces the nginx proxy-read/send-timeout of 1 h). Empty skips the policy | `3600s` |
 | `networkPolicy.enabled`                                                                | Create a NetworkPolicy allowing ingress to the GraphQL API port from namespaces opted in via networkPolicy.allowedNamespaceLabel and from the Envoy proxy pods of httpRoute.gateway when httpRoute.enabled                                                                                                                                                                                                                                                                                                                                           | `true`                                                      |
