@@ -26,7 +26,8 @@ use blokli_db_entity::{
     conversions::{
         account_aggregation::{fetch_accounts_by_keyids, fetch_accounts_with_filters},
         safe_aggregation::{
-            CurrentSafe, fetch_safe_by_address, fetch_safe_channels_allowance, fetch_safe_threshold_by_address,
+            CurrentSafe, SafeChannelsAllowance, fetch_safe_by_address, fetch_safe_channels_allowance,
+            fetch_safe_threshold_by_address,
         },
         service_aggregation::{fetch_service_entries_page_at, fetch_service_types, fetch_service_types_by_id},
     },
@@ -946,8 +947,8 @@ impl SubscriptionRoot {
     ///
     /// Emits the allowance stored for the indexed Safe, followed by each committed change. The stored value is
     /// read from the chain together with the Safe's owners and kept current by the Safe's Approval logs for the
-    /// Channels contract; repeated values are skipped. A Safe that is not indexed, or not read yet, emits
-    /// nothing until its allowance is stored.
+    /// Channels contract; repeated values are skipped. A Safe that is not indexed is rejected with NOT_FOUND; an
+    /// indexed Safe whose allowance has not been read yet emits nothing until its allowance is stored.
     ///
     /// Lag reports SUBSCRIPTION_LAGGED and ends the stream; reorganization or indexer shutdown also ends it.
     /// Reconnect to receive the stored value again.
@@ -974,9 +975,16 @@ impl SubscriptionRoot {
             let _lock = indexer_state.acquire_watermark_lock().await;
             let event_receiver = indexer_state.subscribe_to_events();
             let shutdown_receiver = indexer_state.subscribe_to_shutdown();
-            let stored = fetch_safe_channels_allowance(db, safe.as_ref())
+            let stored = match fetch_safe_channels_allowance(db, safe.as_ref())
                 .await
-                .map_err(|error| errors::graphql_error(errors::query_failed("query Safe allowance", error)))?;
+                .map_err(|error| errors::graphql_error(errors::query_failed("query Safe allowance", error)))?
+            {
+                SafeChannelsAllowance::NotIndexed => {
+                    return Err(errors::graphql_error(errors::not_found("Safe", &address)));
+                }
+                SafeChannelsAllowance::NotRead => None,
+                SafeChannelsAllowance::Stored(allowance) => Some(allowance),
+            };
             (stored, event_receiver, shutdown_receiver)
         };
 

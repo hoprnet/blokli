@@ -35,10 +35,10 @@ use blokli_db_entity::{
         node_safe_registration::fetch_registered_nodes_for_safes,
         redemptions_aggregation::fetch_aggregated_redeemed_stats,
         safe_aggregation::{
-            CurrentSafe, fetch_all_current_safes, fetch_safe_addresses as fetch_safe_addresses_db,
-            fetch_safe_by_address as fetch_safe_by_address_db, fetch_safe_channels_allowance, fetch_safe_owners,
-            fetch_safe_owners_for_safes, fetch_safes_by_chain_key as fetch_safes_by_chain_key_db,
-            fetch_safes_by_owner as fetch_safes_by_owner_db,
+            CurrentSafe, SafeChannelsAllowance, fetch_all_current_safes,
+            fetch_safe_addresses as fetch_safe_addresses_db, fetch_safe_by_address as fetch_safe_by_address_db,
+            fetch_safe_channels_allowance, fetch_safe_owners, fetch_safe_owners_for_safes,
+            fetch_safes_by_chain_key as fetch_safes_by_chain_key_db, fetch_safes_by_owner as fetch_safes_by_owner_db,
         },
         service_aggregation::{fetch_service_entries_page_at, fetch_service_types, fetch_service_types_by_id},
     },
@@ -2192,7 +2192,8 @@ impl QueryRoot {
     ///
     /// The allowance is served from the indexed state of indexed Safes: it is read from the chain together with
     /// the Safe's owners and kept current by the Safe's Approval logs for the Channels contract. A Safe that is not
-    /// indexed, or whose allowance has not been read yet, returns a not-found error.
+    /// indexed returns a not-found error for the Safe; an indexed Safe whose allowance has not been read yet returns a
+    /// not-found error for its allowance.
     #[graphql(name = "safeHoprAllowance", complexity = 50)]
     async fn safe_hopr_allowance(
         &self,
@@ -2220,11 +2221,14 @@ impl QueryRoot {
         };
 
         match fetch_safe_channels_allowance(db, safe_address.as_ref()).await {
-            Ok(Some(allowance)) => Ok(SafeHoprAllowanceResult::Allowance(SafeHoprAllowance {
+            Ok(SafeChannelsAllowance::Stored(allowance)) => Ok(SafeHoprAllowanceResult::Allowance(SafeHoprAllowance {
                 address,
                 allowance: TokenValueString(allowance.to_string()),
             })),
-            Ok(None) => Ok(SafeHoprAllowanceResult::QueryFailed(errors::not_found(
+            Ok(SafeChannelsAllowance::NotIndexed) => Ok(SafeHoprAllowanceResult::QueryFailed(errors::not_found(
+                "Safe", &address,
+            ))),
+            Ok(SafeChannelsAllowance::NotRead) => Ok(SafeHoprAllowanceResult::QueryFailed(errors::not_found(
                 "Safe allowance",
                 &address,
             ))),

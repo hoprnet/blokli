@@ -130,11 +130,43 @@ async fn query_returns_not_found_for_unindexed_or_unread_safes() -> anyhow::Resu
     let db = indexed_safe_with_allowance(None).await?;
     let (schema, _state) = common::create_test_schema(&db);
 
-    for address in [safe().to_hex(), Address::from([0x77; 20]).to_hex()] {
+    for (address, message) in [
+        (safe().to_hex(), "Safe allowance not found"),
+        (Address::from([0x77; 20]).to_hex(), "Safe not found"),
+    ] {
         let result = query_allowance(&schema, &address).await?;
         assert_eq!(result["__typename"], "QueryFailedError", "for {address}");
         assert_eq!(result["code"], "NOT_FOUND", "for {address}");
+        assert!(
+            result["message"].as_str().unwrap_or_default().starts_with(message),
+            "for {address}: {result}"
+        );
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn subscription_rejects_a_safe_that_is_not_indexed() -> anyhow::Result<()> {
+    let db = indexed_safe_with_allowance(Some(HoprBalance::new_base(1))).await?;
+    let (schema, _state) = common::create_test_schema(&db);
+    let mut stream = subscribe(&schema, &Address::from([0x77; 20]).to_hex());
+
+    let response = tokio::time::timeout(Duration::from_secs(2), stream.next())
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("subscription ended without a response"))?;
+    let error = response
+        .errors
+        .first()
+        .ok_or_else(|| anyhow::anyhow!("expected an error, got {:?}", response.data))?;
+    assert_eq!(
+        error
+            .extensions
+            .as_ref()
+            .and_then(|extensions| extensions.get("code"))
+            .map(ToString::to_string)
+            .as_deref(),
+        Some("\"NOT_FOUND\"")
+    );
     Ok(())
 }
 

@@ -181,20 +181,36 @@ pub fn safe_channels_allowance_from_bytes(bytes: &[u8]) -> Result<HoprBalance, D
     Ok(HoprBalance::from_be_bytes(bytes))
 }
 
-/// Fetches the stored wxHOPR allowance of an indexed Safe to the Channels contract.
-///
-/// Returns `None` when the Safe is not indexed or its allowance has not been read yet.
-pub async fn fetch_safe_channels_allowance<C>(conn: &C, safe_address: &[u8]) -> Result<Option<HoprBalance>, DbErr>
+/// The stored wxHOPR allowance of a Safe to the Channels contract.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SafeChannelsAllowance {
+    /// The Safe is not indexed.
+    NotIndexed,
+    /// The Safe is indexed, but its allowance has not been read yet.
+    NotRead,
+    /// The stored allowance.
+    Stored(HoprBalance),
+}
+
+/// Fetches the stored wxHOPR allowance of a Safe to the Channels contract.
+pub async fn fetch_safe_channels_allowance<C>(conn: &C, safe_address: &[u8]) -> Result<SafeChannelsAllowance, DbErr>
 where
     C: ConnectionTrait,
 {
-    hopr_safe_channels_allowance::Entity::find()
-        .inner_join(hopr_safe_contract::Entity)
+    let Some((_, allowance)) = hopr_safe_contract::Entity::find()
         .filter(hopr_safe_contract::Column::Address.eq(safe_address.to_vec()))
+        .find_also_related(hopr_safe_channels_allowance::Entity)
         .one(conn)
         .await?
-        .map(|row| safe_channels_allowance_from_bytes(&row.allowance))
-        .transpose()
+    else {
+        return Ok(SafeChannelsAllowance::NotIndexed);
+    };
+    match allowance {
+        Some(row) => Ok(SafeChannelsAllowance::Stored(safe_channels_allowance_from_bytes(
+            &row.allowance,
+        )?)),
+        None => Ok(SafeChannelsAllowance::NotRead),
+    }
 }
 
 pub async fn fetch_safe_owners_by_safe<C>(conn: &C) -> Result<HashMap<Vec<u8>, Vec<Address>>, sea_orm::DbErr>

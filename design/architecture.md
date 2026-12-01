@@ -370,9 +370,10 @@ deterministic resynchronization.
 
 Safe allowance subscriptions read the stored allowance of the Safe and register event and reorganization receivers under the indexer
 coordination lock, so no committed change falls between the read and the first update. They then stream each stored change of that Safe and
-skip a value equal to the last one sent. A Safe that is not indexed, or whose allowance has not been read yet, starts without a first value.
-The `safeHoprAllowance` query reads the same stored value and returns not found for such a Safe. Lag returns an explicit error and
-terminates the stream, while reorganization and indexer shutdown also terminate it. Reconnecting starts again with the stored value.
+skip a value equal to the last one sent. A Safe that is not indexed is rejected with a not-found error; an indexed Safe whose allowance has
+not been read yet starts without a first value. The `safeHoprAllowance` query reads the same stored value and returns not found for both
+cases, naming either the Safe or its allowance. Lag returns an explicit error and terminates the stream, while reorganization and indexer
+shutdown also terminate it. Reconnecting starts again with the stored value.
 
 The opened channel graph subscription is resumable. Every entry it sends after the snapshot, and the last snapshot entry, carries a cursor:
 the chain position of the channel state it describes. A client that reconnects passes its last cursor and receives, instead of the snapshot

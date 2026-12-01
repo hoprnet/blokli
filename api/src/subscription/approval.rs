@@ -41,8 +41,8 @@ fn shutdown(result: StdResult<(), RecvError>) -> Result<()> {
 /// Streams the stored allowance of `safe` to `spender` (the Channels contract), then each stored change.
 ///
 /// `stored` is the allowance read from the index under the coordination lock that also registered
-/// `event_receiver`, so no committed change is lost between the read and the first update. A Safe that is not
-/// indexed, or not read yet, starts without a first item and is streamed once its allowance is stored.
+/// `event_receiver`, so no committed change is lost between the read and the first update. `None` means the Safe
+/// is indexed but its allowance has not been read yet: the stream starts with the first stored value.
 pub(super) fn safe_hopr_approval_stream(
     safe: Address,
     spender: Address,
