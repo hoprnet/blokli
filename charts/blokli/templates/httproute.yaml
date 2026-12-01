@@ -1,0 +1,92 @@
+{{- if .Values.httpRoute.enabled -}}
+{{- $fullName := include "blokli.fullname" . -}}
+{{- $hostName := required "httpRoute.hostname is required" .Values.httpRoute.hostname -}}
+{{- $hosts := prepend .Values.httpRoute.additionalHostnames $hostName | uniq -}}
+{{- $gw := .Values.httpRoute.gateway -}}
+{{- $wildcard := .Values.httpRoute.wildcardDomain -}}
+{{- /* Hosts under the Gateway's wildcard certificate (one label + wildcardDomain) attach to its https listener; the others get their own certificate and ListenerSet listener */ -}}
+{{- $own := list -}}
+{{- range $hosts -}}
+{{- if not (and $wildcard (regexMatch (printf "^[^.]+\\.%s$" (quote $wildcard | trimAll "\"" | replace "." "\\.")) .)) -}}
+{{- $own = append $own . -}}
+{{- end -}}
+{{- end -}}
+{{- range $i, $host := $own }}
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: {{ $fullName }}-{{ $i }}
+  labels:
+    {{- include "blokli.labels" $ | nindent 4 }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "4"
+spec:
+  secretName: {{ $host | replace "." "-" | trunc 60 }}-tls
+  dnsNames:
+    - {{ $host }}
+  issuerRef:
+    name: {{ $.Values.httpRoute.certificate.issuer }}
+    kind: {{ $.Values.httpRoute.certificate.kind }}
+---
+{{- end }}
+{{- if $own }}
+apiVersion: gateway.networking.k8s.io/v1
+kind: ListenerSet
+metadata:
+  name: {{ $fullName }}
+  labels:
+    {{- include "blokli.labels" . | nindent 4 }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "4"
+spec:
+  parentRef:
+    group: gateway.networking.k8s.io
+    kind: Gateway
+    name: {{ $gw.name }}
+    namespace: {{ $gw.namespace }}
+  listeners:
+    {{- range $i, $host := $own }}
+    - name: https-{{ $i }}
+      protocol: HTTPS
+      port: 443
+      hostname: {{ $host }}
+      tls:
+        mode: Terminate
+        certificateRefs:
+          - name: {{ $host | replace "." "-" | trunc 60 }}-tls
+      allowedRoutes:
+        namespaces:
+          from: Same
+    {{- end }}
+---
+{{- end }}
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: {{ $fullName }}
+  labels:
+    {{- include "blokli.labels" . | nindent 4 }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "4"
+spec:
+  parentRefs:
+    {{- if lt (len $own) (len $hosts) }}
+    - name: {{ $gw.name }}
+      namespace: {{ $gw.namespace }}
+      sectionName: https
+    {{- end }}
+    {{- range $i, $host := $own }}
+    - group: gateway.networking.k8s.io
+      kind: ListenerSet
+      name: {{ $fullName }}
+      sectionName: https-{{ $i }}
+    {{- end }}
+  hostnames:
+    {{- range $hosts }}
+    - {{ . }}
+    {{- end }}
+  rules:
+    - backendRefs:
+        - name: {{ $fullName }}
+          port: {{ .Values.service.port }}
+{{- end }}

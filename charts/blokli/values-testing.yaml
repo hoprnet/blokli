@@ -1,12 +1,12 @@
 ---
 image:
   tag: latest
-ingress:
+httpRoute:
   enabled: true
-  className: nginx
-  annotations:
-    cert-manager.io/cluster-issuer: letsencrypt-issuer
   hostname: blokli.example.com
+  additionalHostnames:
+    - blokli.test.hoprnet.link
+  wildcardDomain: test.hoprnet.link
 resources:
   limits:
     cpu: 2000m
