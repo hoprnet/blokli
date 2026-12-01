@@ -1038,8 +1038,9 @@ Current state tables:
   `is_current_owner = false` so a replayed `AddedOwner` cannot revive them. `safe_owner_current` exposes the current owner set.
 - `hopr_safe_threshold_state` holds one row per Safe with the same guard, and `safe_threshold_current` exposes it.
 
-Reorgs do not revert owner, threshold and Channels allowance rows written from orphaned blocks. The next snapshot refresh (next start)
-corrects them.
+Owner, threshold and Channels allowance rows are not rebuilt from logs, so a reorg does not revert them. Instead, the reorg handler marks
+every Safe with such a row written in the reorganized block range for a new snapshot. The snapshot is pinned after those blocks and replaces
+the rows.
 
 ### Subscription Event Bus
 

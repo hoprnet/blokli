@@ -26,7 +26,10 @@ use blokli_db::{
     safe_allowance::BlokliDbSafeAllowanceOperations, safe_contracts::BlokliDbSafeContractOperations,
     safe_history::BlokliDbSafeHistoryOperations,
 };
-use blokli_db_entity::{channel_state, prelude::ChannelState};
+use blokli_db_entity::{
+    channel_state, hopr_safe_channels_allowance, hopr_safe_contract, hopr_safe_owner_state, hopr_safe_threshold_state,
+    prelude::{ChannelState, HoprSafeChannelsAllowance, HoprSafeContract, HoprSafeOwnerState, HoprSafeThresholdState},
+};
 use futures::{
     Stream, StreamExt,
     channel::mpsc::channel,
@@ -45,7 +48,8 @@ use hopr_types::{
     primitive::prelude::{Address, SerializableLog},
 };
 use sea_orm::{
-    ActiveModelTrait, ActiveValue::Set, ColumnTrait, Condition, EntityTrait, QueryFilter, QueryOrder, strum::Display,
+    ActiveModelTrait, ActiveValue::Set, ColumnTrait, Condition, ConnectionTrait, EntityTrait, QueryFilter, QueryOrder,
+    QuerySelect, strum::Display,
 };
 use tokio::time::sleep;
 use tracing::{debug, error, info, trace, warn};
@@ -178,6 +182,57 @@ async fn halt_if_verification_failed(indexer_state: &IndexerState, at_block: u64
 pub(crate) enum LogFilterPhase {
     HistoricalDiscovery,
     Continuous,
+}
+
+/// Safes whose stored owners, threshold or Channels allowance were written in `min_block..=max_block`.
+///
+/// These values are not rebuilt from logs, so after a reorg of those blocks the Safe is read again from the chain.
+async fn safes_with_state_in_blocks<C>(conn: &C, min_block: u64, max_block: u64) -> Result<HashSet<Address>>
+where
+    C: ConnectionTrait,
+{
+    let (min_block, max_block) = (u64_to_i64(min_block, "min_block")?, u64_to_i64(max_block, "max_block")?);
+    let query_error = |error| CoreEthereumIndexerError::ProcessError(format!("failed to query reorged Safes: {error}"));
+
+    let mut addresses: Vec<Vec<u8>> = HoprSafeContract::find()
+        .select_only()
+        .column(hopr_safe_contract::Column::Address)
+        .inner_join(HoprSafeChannelsAllowance)
+        .filter(hopr_safe_channels_allowance::Column::PublishedBlock.between(min_block, max_block))
+        .into_tuple()
+        .all(conn)
+        .await
+        .map_err(query_error)?;
+    addresses.extend(
+        HoprSafeContract::find()
+            .select_only()
+            .column(hopr_safe_contract::Column::Address)
+            .inner_join(HoprSafeThresholdState)
+            .filter(hopr_safe_threshold_state::Column::PublishedBlock.between(min_block, max_block))
+            .into_tuple::<Vec<u8>>()
+            .all(conn)
+            .await
+            .map_err(query_error)?,
+    );
+    addresses.extend(
+        HoprSafeContract::find()
+            .select_only()
+            .column(hopr_safe_contract::Column::Address)
+            .inner_join(HoprSafeOwnerState)
+            .filter(hopr_safe_owner_state::Column::PublishedBlock.between(min_block, max_block))
+            .into_tuple::<Vec<u8>>()
+            .all(conn)
+            .await
+            .map_err(query_error)?,
+    );
+
+    addresses
+        .into_iter()
+        .map(|address| {
+            Address::try_from(address.as_slice())
+                .map_err(|error| CoreEthereumIndexerError::ProcessError(format!("invalid Safe address: {error}")))
+        })
+        .collect()
 }
 
 /// Builds the RPC log filter set for the given indexing phase.
@@ -1786,6 +1841,19 @@ where
         }
 
         logs_handler.revert_block_derived_state(min_block).await?;
+
+        // Safe owners, threshold and Channels allowance are not rebuilt from logs. Read the Safes whose stored
+        // values came from the reorganized blocks again: the new snapshot is pinned after them and replaces them.
+        let reorged_safes = safes_with_state_in_blocks(db_conn, min_block, max_block).await?;
+        if !reorged_safes.is_empty() {
+            info!(
+                safes = reorged_safes.len(),
+                "Re-reading Safes whose stored state was reorganized"
+            );
+        }
+        for safe_address in reorged_safes {
+            indexer_state.mark_safe_owner_snapshot_pending(safe_address);
+        }
 
         // Step 1: Query channel_state table for all states in the affected block range
         // This tells us which channels were affected by the reorg
@@ -5045,6 +5113,43 @@ mod tests {
             .all(conn)
             .await?;
         Ok(states)
+    }
+
+    #[tokio::test]
+    async fn test_handle_reorg_rereads_safes_whose_stored_state_was_reorganized() -> anyhow::Result<()> {
+        let db = BlokliDb::new_in_memory().await?;
+        let (reorged, kept, unread) = (
+            Address::from([0x71; 20]),
+            Address::from([0x72; 20]),
+            Address::from([0x73; 20]),
+        );
+        for safe in [reorged, kept, unread] {
+            db.create_safe_contract(None, safe, Address::default(), safe, 1, 0, 0)
+                .await?;
+        }
+        db.set_safe_channels_allowance(None, reorged, HoprBalance::new_base(1), (100, 2, 0))
+            .await?;
+        db.set_safe_channels_allowance(None, kept, HoprBalance::new_base(1), (99, 0, 0))
+            .await?;
+
+        let state = IndexerState::default();
+        let reorg_info = ReorgInfo {
+            detected_at_block: 200,
+            affected_block_range: (100, 100),
+            removed_log_count: 1,
+        };
+        Indexer::<MockHoprIndexerOps, MockChainLogHandler, BlokliDb>::handle_reorg(
+            &create_reorg_log_handler(100),
+            &db,
+            &reorg_info,
+            200,
+            &state,
+        )
+        .await?;
+
+        assert_eq!(state.take_pending_safe_owner_snapshots(), vec![reorged]);
+        assert!(state.is_safe_owner_snapshot_unsynced(reorged));
+        Ok(())
     }
 
     #[tokio::test]
