@@ -169,6 +169,18 @@ where
         .collect())
 }
 
+/// Decodes the `allowance` column of `hopr_safe_channels_allowance` (a big-endian uint256).
+///
+/// # Errors
+///
+/// Returns an error when the stored value is not 32 bytes long.
+pub fn safe_channels_allowance_from_bytes(bytes: &[u8]) -> Result<HoprBalance, DbErr> {
+    let bytes: [u8; 32] = bytes
+        .try_into()
+        .map_err(|_| DbErr::Custom(format!("invalid allowance length: {}", bytes.len())))?;
+    Ok(HoprBalance::from_be_bytes(bytes))
+}
+
 /// Fetches the stored wxHOPR allowance of an indexed Safe to the Channels contract.
 ///
 /// Returns `None` when the Safe is not indexed or its allowance has not been read yet.
@@ -176,20 +188,13 @@ pub async fn fetch_safe_channels_allowance<C>(conn: &C, safe_address: &[u8]) -> 
 where
     C: ConnectionTrait,
 {
-    let Some(row) = hopr_safe_channels_allowance::Entity::find()
+    hopr_safe_channels_allowance::Entity::find()
         .inner_join(hopr_safe_contract::Entity)
         .filter(hopr_safe_contract::Column::Address.eq(safe_address.to_vec()))
         .one(conn)
         .await?
-    else {
-        return Ok(None);
-    };
-    let bytes: [u8; 32] = row
-        .allowance
-        .as_slice()
-        .try_into()
-        .map_err(|_| DbErr::Custom(format!("invalid allowance length: {}", row.allowance.len())))?;
-    Ok(Some(HoprBalance::from_be_bytes(bytes)))
+        .map(|row| safe_channels_allowance_from_bytes(&row.allowance))
+        .transpose()
 }
 
 pub async fn fetch_safe_owners_by_safe<C>(conn: &C) -> Result<HashMap<Vec<u8>, Vec<Address>>, sea_orm::DbErr>

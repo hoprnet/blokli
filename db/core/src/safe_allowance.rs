@@ -11,6 +11,7 @@
 
 use async_trait::async_trait;
 use blokli_db_entity::{
+    conversions::safe_aggregation::safe_channels_allowance_from_bytes,
     hopr_safe_channels_allowance, hopr_safe_contract,
     prelude::{HoprSafeChannelsAllowance, HoprSafeContract},
 };
@@ -36,13 +37,6 @@ fn position_to_i64(position: AllowancePosition) -> Result<(i64, i64, i64)> {
         convert(position.1, "tx index")?,
         convert(position.2, "log index")?,
     ))
-}
-
-fn allowance_from_bytes(bytes: &[u8]) -> Result<HoprBalance> {
-    let bytes: [u8; 32] = bytes
-        .try_into()
-        .map_err(|_| DbSqlError::Construction(format!("invalid allowance length: {}", bytes.len())))?;
-    Ok(HoprBalance::from_be_bytes(bytes))
 }
 
 #[async_trait]
@@ -141,7 +135,9 @@ impl BlokliDbSafeAllowanceOperations for BlokliDb {
             .one(tx.as_ref())
             .await?;
         tx.commit().await?;
-        row.map(|row| allowance_from_bytes(&row.allowance)).transpose()
+        Ok(row
+            .map(|row| safe_channels_allowance_from_bytes(&row.allowance))
+            .transpose()?)
     }
 }
 
