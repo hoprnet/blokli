@@ -1,7 +1,6 @@
 {{- if .Values.httpRoute.enabled -}}
 {{- $fullName := include "blokli.fullname" . -}}
 {{- $hostName := required "httpRoute.hostname is required" .Values.httpRoute.hostname -}}
-{{- $hosts := prepend .Values.httpRoute.additionalHostnames $hostName | uniq -}}
 {{- $gw := .Values.httpRoute.gateway -}}
 apiVersion: gateway.networking.k8s.io/v1
 kind: HTTPRoute
@@ -17,9 +16,7 @@ spec:
       namespace: {{ $gw.namespace }}
       sectionName: https
   hostnames:
-    {{- range $hosts }}
-    - {{ . }}
-    {{- end }}
+    - {{ $hostName }}
   rules:
     - backendRefs:
         - name: {{ $fullName }}

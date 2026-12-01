@@ -77,7 +77,6 @@ The command removes all the Kubernetes components associated with the chart and 
 | `service.annotations`                                                                  | Service annotations                                                                                                                                                                                                                                                                                                                                                                                                                                                        | `{}`                                                        |
 | `httpRoute.enabled` | Expose the GraphQL API through an Envoy Gateway HTTPRoute (Gateway API) | `false` |
 | `httpRoute.hostname` | Hostname for the GraphQL API | `""` |
-| `httpRoute.additionalHostnames` | Extra hostnames served by the same route; they must be covered by the Gateway's wildcard certificate | `[]` |
 | `httpRoute.gateway.name` | Gateway to attach to (internal = VPC only, external = public) | `internal` |
 | `httpRoute.gateway.namespace` | Namespace of the Gateway | `envoy` |
 | `httpRoute.timeouts.requestTimeout` | HTTPRoute request timeout; 0s disables it (needed for SSE subscriptions on /graphql). Empty leaves the Gateway default | `0s` |

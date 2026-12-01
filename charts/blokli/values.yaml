@@ -93,9 +93,6 @@ httpRoute:
   ## @param httpRoute.hostname Hostname for the GraphQL API
   ##
   hostname: ""
-  ## @param httpRoute.additionalHostnames Extra hostnames served by the same route; they must be covered by the Gateway's wildcard certificate
-  ##
-  additionalHostnames: []
   ## @param httpRoute.gateway.name Gateway to attach to (internal = VPC only, external = public)
   ## @param httpRoute.gateway.namespace Namespace of the Gateway
   ##
