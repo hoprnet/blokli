@@ -863,8 +863,8 @@ Historical catch-up uses a phased strategy instead of a single monolithic filter
 - Continuous mode combines the static HOPR contract filters with the current Safe-address filters.
 - At the switch, owners, threshold and Channels allowance of all known Safes are read from the chain (pinned at the last processed block)
   while the stream already runs.
-- When a new Safe is discovered in continuous mode, its owners, threshold and Channels allowance are read pinned at the discovery block, then
-  the active Safe filter set is refreshed from the next block onward.
+- When a new Safe is discovered in continuous mode, its owners, threshold and Channels allowance are read pinned at the discovery block,
+  then the active Safe filter set is refreshed from the next block onward.
 
 Historical sync therefore only discovers Safes and never scans Safe logs.
 
@@ -1025,9 +1025,9 @@ indexed Safe, including those indexed before the allowance was stored, gets its 
 - When a Safe becomes known while live, owners and threshold are read pinned at the discovery block and the Safe filter set is refreshed.
 - `hopr_safe_contract_state.owners_synced_block` is the block the snapshot is pinned at. Live owner and threshold events at or below it are
   ignored; events above it are applied.
-- `hopr_safe_channels_allowance` holds one row per indexed Safe. A snapshot is placed after every log of its block, and an `Approval` log
-  of the Safe for the Channels contract at its own position; a write at or before the stored position is ignored. A changed value is
-  published as an allowance update after the commit. Approvals of other spenders and of Safes that are not indexed are not stored.
+- `hopr_safe_channels_allowance` holds one row per indexed Safe. A snapshot is placed after every log of its block, and an `Approval` log of
+  the Safe for the Channels contract at its own position; a write at or before the stored position is ignored. A changed value is published
+  as an allowance update after the commit. Approvals of other spenders and of Safes that are not indexed are not stored.
 
 Current state tables:
 

@@ -380,8 +380,8 @@ where
 /// * A read pinned before an owner or threshold event that block processing handled since is dropped: it does not
 ///   contain the event, and the Safe is reported again to be read at a newer block.
 /// * A database error is logged and the Safe is reported again.
-/// * `apply_safe_owner_snapshot` itself ignores a snapshot older than the stored one, and the allowance is only
-///   written when it is newer than the stored one.
+/// * `apply_safe_owner_snapshot` itself ignores a snapshot older than the stored one, and the allowance is only written
+///   when it is newer than the stored one.
 /// * A changed Channels allowance is published as [`IndexerEvent::SafeHoprAllowanceUpdated`] after the commit.
 pub(crate) async fn store_safe_owner_snapshot<Db>(db: &Db, state: &IndexerState, read: SafeSnapshotRead)
 where

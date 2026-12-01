@@ -877,15 +877,17 @@ mod tests {
     use async_trait::async_trait;
     use blokli_chain_types::{AlloyAddressExt as _, ContractAddresses};
     use futures::StreamExt;
-    use hopr_bindings::exports::alloy::{
-        primitives::{Address as AlloyAddress, B256, Log as AlloyPrimitiveLog, LogData, U256 as TestU256},
-        rpc::{
-            client::ClientBuilder,
-            types::{Filter, Log as AlloyLog},
+    use hopr_bindings::{
+        exports::alloy::{
+            primitives::{Address as AlloyAddress, B256, Log as AlloyPrimitiveLog, LogData, U256 as TestU256},
+            rpc::{
+                client::ClientBuilder,
+                types::{Filter, Log as AlloyLog},
+            },
+            transports::http::ReqwestTransport,
         },
-        transports::http::ReqwestTransport,
+        hopr_token::HoprToken::allowanceCall,
     };
-    use hopr_bindings::hopr_token::HoprToken::allowanceCall;
     use hopr_types::{
         crypto::prelude::Hash,
         primitive::prelude::{Address, HoprBalance, IntoEndian},
