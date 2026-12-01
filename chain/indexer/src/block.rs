@@ -2271,11 +2271,7 @@ mod tests {
             word(other_address),
             word(channels_address),
         ]));
-        assert!(!approval_filter.matches_topics(&[
-            Approval::SIGNATURE_HASH,
-            word(safe_address),
-            word(other_address),
-        ]));
+        assert!(!approval_filter.matches_topics(&[Approval::SIGNATURE_HASH, word(safe_address), word(other_address),]));
         assert!(!approval_filter.matches_topics(&[
             Transfer::SIGNATURE_HASH,
             word(safe_address),
