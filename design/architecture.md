@@ -200,9 +200,10 @@ RPC Endpoint
 
 - **HoprAnnouncements**: Node multiaddress announcements for network discovery
 - **HoprChannels**: Payment channel lifecycle events (open, fund, close)
-- **HoprToken**: wxHOPR token approvals of indexed Safes. An `Approval` whose spender is the Channels contract updates the stored Channels
-  allowance of the Safe (`hopr_safe_channels_allowance`); approvals for other spenders are dropped. A change is published on the
-  synchronized live event path after the block commits.
+- **HoprToken**: wxHOPR token approvals that indexed Safes give to the Channels contract. The live log filter requests only `Approval`
+  logs whose owner is an indexed Safe and whose spender is the Channels contract; the handler drops anything else as a second guard. Each
+  one updates the stored Channels allowance of the Safe (`hopr_safe_channels_allowance`). A change is published on the synchronized live
+  event path after the block commits.
 - **HoprNodeSafeRegistry**: Safe contract address registration linking accounts to multisig wallets
 - **HoprNodeStakeFactory**: Safe contract deployment events with module and owner tracking
 - **HoprTicketPriceOracle**: Network-wide ticket price updates
