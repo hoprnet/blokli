@@ -111,6 +111,13 @@ httpRoute:
   certificate:
     issuer: gcp-issuer
     kind: ClusterIssuer
+  timeouts:
+    ## @param httpRoute.timeouts.requestTimeout HTTPRoute request timeout; 0s disables it (needed for SSE subscriptions on /graphql). Empty leaves the Gateway default
+    ##
+    requestTimeout: 0s
+    ## @param httpRoute.timeouts.connectionIdleTimeout Idle timeout of the upstream connection, set through a BackendTrafficPolicy (replaces the nginx proxy-read/send-timeout of 1 h). Empty skips the policy
+    ##
+    connectionIdleTimeout: 3600s
 networkPolicy:
   ## @param networkPolicy.enabled Create a NetworkPolicy allowing ingress to the GraphQL API port from namespaces opted in via networkPolicy.allowedNamespaceLabel and from the Envoy proxy pods of httpRoute.gateway when httpRoute.enabled
   ##

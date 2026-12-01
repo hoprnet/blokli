@@ -324,6 +324,17 @@
               "type": "string"
             }
           }
+        },
+        "timeouts": {
+          "type": "object",
+          "properties": {
+            "requestTimeout": {
+              "type": "string"
+            },
+            "connectionIdleTimeout": {
+              "type": "string"
+            }
+          }
         }
       }
     },
