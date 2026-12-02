@@ -138,10 +138,10 @@ mod tests {
 
     #[tokio::test]
     async fn stored_value_preserves_full_precision_and_normalizes_addresses() {
-        let amount: HoprBalance =
-            "115792089237316195423570985008687907853269984665640564039457.584007913129639935 wxHOPR"
-                .parse()
-                .unwrap();
+        let amount: HoprBalance = "115792089237316195423570985008687907853269984665640564039457.584007913129639935 \
+                                   wxHOPR"
+            .parse()
+            .unwrap();
         let (_events, _shutdown, mut stream) = stream(Some(amount), 4);
         let first = next(&mut stream).await.unwrap().unwrap();
         assert_eq!(first.owner, "0xabababababababababababababababababababab");

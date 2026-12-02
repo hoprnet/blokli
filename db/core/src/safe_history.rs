@@ -550,9 +550,8 @@ impl BlokliDbSafeHistoryOperations for BlokliDb {
 
 #[cfg(test)]
 mod tests {
-    use sea_orm::{DbBackend, QueryTrait, Statement};
-
     use hopr_types::primitive::prelude::HoprBalance;
+    use sea_orm::{DbBackend, QueryTrait, Statement};
 
     use super::*;
     use crate::{
