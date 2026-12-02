@@ -39,7 +39,7 @@ use tracing::{debug, error, info, warn};
 
 use crate::{IndexerState, state::IndexerEvent, utils::AbortOnDrop};
 
-/// Maximum number of Safes read in one batch (one Multicall3 call carries two sub-calls per Safe).
+/// Maximum number of Safes read in one batch (one Multicall3 call carries three sub-calls per Safe).
 pub(crate) const SAFE_SNAPSHOT_BATCH_SIZE: usize = 50;
 
 /// Maximum number of batches read concurrently.
