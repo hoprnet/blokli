@@ -98,8 +98,8 @@ pub struct ChainConfig {
     /// Hard cap on RPC requests per second, enforced by a token bucket on the shared RPC client
     /// (None = default of 100, Some(0) = unlimited). Retries count towards the cap.
     pub max_requests_per_sec: Option<u32>,
-    /// Expected block time in seconds (network-specific, affects indexer polling frequency)
-    pub expected_block_time: u64,
+    /// Expected block time in milliseconds (network-specific or configured, affects indexer polling frequency)
+    pub expected_block_time_ms: u64,
 }
 
 /// Holds addresses of all smart contracts.

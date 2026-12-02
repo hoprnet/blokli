@@ -359,7 +359,7 @@ impl Args {
             block_range_reprobe_interval: config.block_range_reprobe_interval,
             channel_contract_deploy_block: network_config.indexer_start_block_number,
             max_requests_per_sec: config.max_rpc_requests_per_sec,
-            expected_block_time: config.network.expected_block_time(),
+            expected_block_time_ms: expected_block_time_ms(&config),
         };
 
         config.chain_network = Some(chain_config.clone());
@@ -404,6 +404,11 @@ impl Args {
     }
 }
 
+/// Returns the expected block time of the chain in milliseconds, honouring `expected_block_time_ms`.
+fn expected_block_time_ms(config: &Config) -> u64 {
+    u64::try_from(config.expected_block_time().as_millis()).unwrap_or(u64::MAX)
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::{Mutex, MutexGuard};
@@ -420,6 +425,19 @@ mod tests {
     use std::{io::Write, os::unix::ffi::OsStringExt, time::Duration};
 
     use super::*;
+
+    #[test]
+    fn test_chain_expected_block_time_ms_uses_override() {
+        let config: Config = toml::from_str("network = \"anvil-localhost\"\nexpected_block_time_ms = 2500")
+            .expect("config should parse");
+        assert_eq!(expected_block_time_ms(&config), 2500);
+    }
+
+    #[test]
+    fn test_chain_expected_block_time_ms_defaults_to_network() {
+        let config: Config = toml::from_str("network = \"anvil-localhost\"").expect("config should parse");
+        assert_eq!(expected_block_time_ms(&config), 1000);
+    }
 
     #[test]
     fn test_peek_verbosity_counts_short_verbose_flags() {

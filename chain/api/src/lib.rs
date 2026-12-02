@@ -138,7 +138,7 @@ impl<T: BlokliDbAllOperations + Send + Sync + Clone + std::fmt::Debug + 'static>
         let rpc_cfg = RpcOperationsConfig {
             chain_id: chain_config.chain_id,
             contract_addrs: contract_addresses,
-            expected_block_time: Duration::from_secs(chain_config.expected_block_time),
+            expected_block_time: Duration::from_millis(chain_config.expected_block_time_ms),
             tx_polling_interval: Duration::from_millis(chain_config.tx_polling_interval),
             finality: chain_config.confirmations as u32,
             confirmation_depth: indexer_cfg.confirmation_depth,
