@@ -36,7 +36,7 @@ lazy_static::lazy_static! {
     static ref METRIC_EVENT_BUS_FILL_RATIO: Option<SimpleGauge> =
         SimpleGauge::new(
             "blokli_event_bus_fill_ratio",
-            "Fill of the subscription event bus (0 to 1): events not yet read by the slowest subscriber over the bus capacity, sampled when an event is published",
+            "Fill of the subscription event bus (0 to 1): events not yet read by the slowest subscriber over the bus capacity, sampled only when an event is published, so it can read stale-high while idle after a burst",
     ).inspect_err(|error| error!(%error, metric = "blokli_event_bus_fill_ratio", "failed to register telemetry metric")).ok();
 }
 

@@ -15,12 +15,16 @@
 //! - `blokli_subscription_events_delivered_total`: Counter of events delivered to subscribers.
 //! - `blokli_subscription_event_latency_seconds`: Histogram of the time from publishing an event on the event bus to
 //!   writing it to a subscriber.
-//! - `blokli_subscription_events_lost_total`: Counter of events lost because a subscriber lagged behind the event bus.
+//! - `blokli_subscription_events_lost_total`: Counter of events lost because a subscriber lagged behind the event bus
+//!   (indexer bus and transaction-status bus).
 
 use std::{
     sync::atomic::{AtomicI64, AtomicU64, Ordering},
     time::Instant,
 };
+
+#[cfg(test)]
+use tokio::sync::Mutex as AsyncMutex;
 
 /// All possible health status label values for `blokli_health`.
 pub const HEALTH_STATUS_OK: &str = "ok";
@@ -113,7 +117,7 @@ lazy_static::lazy_static! {
     static ref METRIC_BLOKLI_SUBSCRIPTION_EVENTS_LOST_TOTAL: hopr_metrics::SimpleCounter =
         hopr_metrics::SimpleCounter::new(
             "blokli_subscription_events_lost_total",
-            "Total number of events lost because a subscriber lagged behind the event bus",
+            "Total number of events lost because a subscriber lagged behind the event bus, including the transaction-status bus",
         )
         .unwrap();
 
@@ -144,9 +148,9 @@ pub struct ConnectionGuard(());
 impl ConnectionGuard {
     /// Registers one open SSE connection.
     pub fn new() -> Self {
-        let _value = OPEN_CONNECTIONS.fetch_add(1, Ordering::Relaxed) + 1;
+        OPEN_CONNECTIONS.fetch_add(1, Ordering::Relaxed);
         #[cfg(all(feature = "telemetry", not(test)))]
-        METRIC_BLOKLI_SUBSCRIPTION_CONNECTIONS.set(_value as f64);
+        METRIC_BLOKLI_SUBSCRIPTION_CONNECTIONS.increment(1.0);
         Self(())
     }
 }
@@ -159,9 +163,9 @@ impl Default for ConnectionGuard {
 
 impl Drop for ConnectionGuard {
     fn drop(&mut self) {
-        let _value = OPEN_CONNECTIONS.fetch_sub(1, Ordering::Relaxed) - 1;
+        OPEN_CONNECTIONS.fetch_sub(1, Ordering::Relaxed);
         #[cfg(all(feature = "telemetry", not(test)))]
-        METRIC_BLOKLI_SUBSCRIPTION_CONNECTIONS.set(_value as f64);
+        METRIC_BLOKLI_SUBSCRIPTION_CONNECTIONS.decrement(1.0);
     }
 }
 
@@ -174,9 +178,9 @@ pub struct SubscriptionGuard(());
 impl SubscriptionGuard {
     /// Registers one running subscription.
     pub fn new() -> Self {
-        let _value = ACTIVE_SUBSCRIPTIONS.fetch_add(1, Ordering::Relaxed) + 1;
+        ACTIVE_SUBSCRIPTIONS.fetch_add(1, Ordering::Relaxed);
         #[cfg(all(feature = "telemetry", not(test)))]
-        METRIC_BLOKLI_SUBSCRIPTIONS_ACTIVE.set(_value as f64);
+        METRIC_BLOKLI_SUBSCRIPTIONS_ACTIVE.increment(1.0);
         Self(())
     }
 }
@@ -189,9 +193,9 @@ impl Default for SubscriptionGuard {
 
 impl Drop for SubscriptionGuard {
     fn drop(&mut self) {
-        let _value = ACTIVE_SUBSCRIPTIONS.fetch_sub(1, Ordering::Relaxed) - 1;
+        ACTIVE_SUBSCRIPTIONS.fetch_sub(1, Ordering::Relaxed);
         #[cfg(all(feature = "telemetry", not(test)))]
-        METRIC_BLOKLI_SUBSCRIPTIONS_ACTIVE.set(_value as f64);
+        METRIC_BLOKLI_SUBSCRIPTIONS_ACTIVE.decrement(1.0);
     }
 }
 
@@ -284,4 +288,37 @@ pub fn increment_request_count(request_type: &str) {
 pub fn observe_request_duration(request_type: &str, duration_secs: f64) {
     #[cfg(all(feature = "telemetry", not(test)))]
     METRIC_BLOKLI_REQUEST_DURATION_SECONDS.observe(&[request_type], duration_secs);
+}
+
+/// The subscription gauges are process-wide, so tests that assert on them hold this lock.
+#[cfg(test)]
+pub(crate) static GAUGE_TEST_LOCK: AsyncMutex<()> = AsyncMutex::const_new(());
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn concurrent_guards_end_at_zero() {
+        let _lock = GAUGE_TEST_LOCK.blocking_lock();
+        let connections_before = open_connections();
+        let active_before = active_subscriptions();
+
+        let handles: Vec<_> = (0..16)
+            .map(|_| {
+                std::thread::spawn(|| {
+                    for _ in 0..1000 {
+                        let _connection = ConnectionGuard::new();
+                        let _subscription = SubscriptionGuard::new();
+                    }
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().expect("guard thread must not panic");
+        }
+
+        assert_eq!(open_connections(), connections_before);
+        assert_eq!(active_subscriptions(), active_before);
+    }
 }

@@ -141,13 +141,10 @@ mod tests {
 
     use async_graphql::ServerError;
     use futures::stream;
-    use tokio::sync::Mutex as AsyncMutex;
     use tracing_subscriber::fmt::MakeWriter;
 
     use super::*;
-
-    /// The subscription gauges are process-wide, so tests that open connections run one at a time.
-    static METRICS_LOCK: AsyncMutex<()> = AsyncMutex::const_new(());
+    use crate::metrics::GAUGE_TEST_LOCK as METRICS_LOCK;
 
     /// Collects formatted log output so a test can read it back.
     #[derive(Clone, Default)]
