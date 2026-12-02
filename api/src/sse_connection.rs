@@ -45,6 +45,8 @@ pub(crate) struct SseConnectionLog {
     /// Events that carried GraphQL errors.
     errors: u64,
     stream_ended: bool,
+    /// Decrements the open-connections gauge when the connection is dropped.
+    _gauge: metrics::ConnectionGuard,
 }
 
 impl SseConnectionLog {
@@ -58,6 +60,7 @@ impl SseConnectionLog {
             events: 0,
             errors: 0,
             stream_ended: false,
+            _gauge: metrics::ConnectionGuard::new(),
         }
     }
 
@@ -111,6 +114,8 @@ pub(crate) fn subscription_events(
         // Moved in by name: the close line must be logged when this stream is dropped, not when
         // the function returns.
         let mut connection = connection;
+        // Counts the running subscription until the response stream ends or this stream is dropped.
+        let _active = metrics::SubscriptionGuard::new();
         futures::pin_mut!(responses);
         while let Some(response) = responses.next().await {
             if !response.errors.is_empty() {
@@ -120,6 +125,7 @@ pub(crate) fn subscription_events(
             let json = serde_json::to_string(&response)
                 .unwrap_or_else(|_| r#"{"errors":[{"message":"Failed to serialize response"}]}"#.to_string());
             connection.events += 1;
+            metrics::increment_events_delivered();
             yield Ok::<_, Infallible>(Event::default().event("next").data(json));
         }
         connection.stream_ended = true;
@@ -135,9 +141,13 @@ mod tests {
 
     use async_graphql::ServerError;
     use futures::stream;
+    use tokio::sync::Mutex as AsyncMutex;
     use tracing_subscriber::fmt::MakeWriter;
 
     use super::*;
+
+    /// The subscription gauges are process-wide, so tests that open connections run one at a time.
+    static METRICS_LOCK: AsyncMutex<()> = AsyncMutex::const_new(());
 
     /// Collects formatted log output so a test can read it back.
     #[derive(Clone, Default)]
@@ -194,6 +204,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_client_that_goes_away_is_logged_at_debug() {
+        let _lock = METRICS_LOCK.lock().await;
         let (logs, _guard) = capture();
 
         let connection = SseConnectionLog::open(Uuid::new_v4(), "channel-updated");
@@ -214,6 +225,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_subscription_stream_that_ends_without_errors_is_logged_at_debug() {
+        let _lock = METRICS_LOCK.lock().await;
         let (logs, _guard) = capture();
 
         let connection = SseConnectionLog::open(Uuid::new_v4(), "safe-deployed");
@@ -231,6 +243,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_connection_that_carried_errors_is_logged_at_info() {
+        let _lock = METRICS_LOCK.lock().await;
         let (logs, _guard) = capture();
 
         let connection = SseConnectionLog::open(Uuid::new_v4(), "channel-updated");
@@ -251,6 +264,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_open_and_close_lines_carry_the_same_connection_id() {
+        let _lock = METRICS_LOCK.lock().await;
         let (logs, _guard) = capture();
 
         let connection_id = Uuid::new_v4();
@@ -263,5 +277,39 @@ mod tests {
             .unwrap_or_default();
         assert!(open.contains(&connection_id.to_string()), "{text}");
         assert!(close_line(&logs).contains(&connection_id.to_string()), "{text}");
+    }
+
+    #[tokio::test]
+    async fn subscription_gauges_rise_and_fall_with_connections() {
+        let _lock = METRICS_LOCK.lock().await;
+        let connections_before = metrics::open_connections();
+        let active_before = metrics::active_subscriptions();
+        let delivered_before = metrics::events_delivered();
+
+        let mut streams = Vec::new();
+        for _ in 0..3 {
+            let connection = SseConnectionLog::open(Uuid::new_v4(), "channel-updated");
+            let mut events = Box::pin(subscription_events(
+                responses(1).chain(stream::pending()),
+                connection,
+                "subscription",
+            ));
+            // The first event proves the stream was polled, which registers the active subscription.
+            assert!(events.next().await.is_some());
+            streams.push(events);
+        }
+
+        assert_eq!(metrics::open_connections(), connections_before + 3);
+        assert_eq!(metrics::active_subscriptions(), active_before + 3);
+        assert_eq!(metrics::events_delivered(), delivered_before + 3);
+
+        // Dropping the streams, as happens on client disconnect or cancellation, lowers both gauges.
+        streams.truncate(1);
+        assert_eq!(metrics::open_connections(), connections_before + 1);
+        assert_eq!(metrics::active_subscriptions(), active_before + 1);
+
+        streams.clear();
+        assert_eq!(metrics::open_connections(), connections_before);
+        assert_eq!(metrics::active_subscriptions(), active_before);
     }
 }

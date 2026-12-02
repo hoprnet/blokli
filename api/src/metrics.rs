@@ -10,6 +10,12 @@
 //! - `blokli_errors_total`: Counter of GraphQL errors, labelled by `type`.
 //! - `blokli_request_count`: Counter of GraphQL requests, labelled by `type` (query, mutation, subscription).
 //! - `blokli_request_duration_seconds`: Histogram of GraphQL request durations in seconds, labelled by `type`.
+//! - `blokli_subscription_connections`: Gauge of currently open subscription SSE connections.
+//! - `blokli_subscriptions_active`: Gauge of currently running subscription streams.
+//! - `blokli_subscription_events_delivered_total`: Counter of events delivered to subscribers.
+//! - `blokli_subscription_events_lost_total`: Counter of events lost because a subscriber lagged behind the event bus.
+
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 
 /// All possible health status label values for `blokli_health`.
 pub const HEALTH_STATUS_OK: &str = "ok";
@@ -73,6 +79,140 @@ lazy_static::lazy_static! {
             &["type"],
         )
         .unwrap();
+
+    /// Number of open subscription SSE connections.
+    static ref METRIC_BLOKLI_SUBSCRIPTION_CONNECTIONS: hopr_metrics::SimpleGauge =
+        hopr_metrics::SimpleGauge::new(
+            "blokli_subscription_connections",
+            "Number of currently open subscription SSE connections",
+        )
+        .unwrap();
+
+    /// Number of running subscription streams.
+    static ref METRIC_BLOKLI_SUBSCRIPTIONS_ACTIVE: hopr_metrics::SimpleGauge =
+        hopr_metrics::SimpleGauge::new(
+            "blokli_subscriptions_active",
+            "Number of currently active subscriptions",
+        )
+        .unwrap();
+
+    /// Total number of events delivered to subscribers.
+    static ref METRIC_BLOKLI_SUBSCRIPTION_EVENTS_DELIVERED_TOTAL: hopr_metrics::SimpleCounter =
+        hopr_metrics::SimpleCounter::new(
+            "blokli_subscription_events_delivered_total",
+            "Total number of events delivered to subscribers",
+        )
+        .unwrap();
+
+    /// Total number of events lost by subscribers that lagged behind the event bus.
+    static ref METRIC_BLOKLI_SUBSCRIPTION_EVENTS_LOST_TOTAL: hopr_metrics::SimpleCounter =
+        hopr_metrics::SimpleCounter::new(
+            "blokli_subscription_events_lost_total",
+            "Total number of events lost because a subscriber lagged behind the event bus",
+        )
+        .unwrap();
+}
+
+/// Plain counters that back the subscription metrics. They are always compiled, so that tests (where the
+/// Prometheus registration is disabled) can observe the values.
+static OPEN_CONNECTIONS: AtomicI64 = AtomicI64::new(0);
+static ACTIVE_SUBSCRIPTIONS: AtomicI64 = AtomicI64::new(0);
+static EVENTS_DELIVERED: AtomicU64 = AtomicU64::new(0);
+static EVENTS_LOST: AtomicU64 = AtomicU64::new(0);
+
+/// Keeps `blokli_subscription_connections` incremented while it is alive.
+///
+/// The gauge is decremented on drop, so cancellation and client disconnects are covered.
+#[derive(Debug)]
+pub struct ConnectionGuard(());
+
+impl ConnectionGuard {
+    /// Registers one open SSE connection.
+    pub fn new() -> Self {
+        let _value = OPEN_CONNECTIONS.fetch_add(1, Ordering::Relaxed) + 1;
+        #[cfg(all(feature = "telemetry", not(test)))]
+        METRIC_BLOKLI_SUBSCRIPTION_CONNECTIONS.set(_value as f64);
+        Self(())
+    }
+}
+
+impl Default for ConnectionGuard {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for ConnectionGuard {
+    fn drop(&mut self) {
+        let _value = OPEN_CONNECTIONS.fetch_sub(1, Ordering::Relaxed) - 1;
+        #[cfg(all(feature = "telemetry", not(test)))]
+        METRIC_BLOKLI_SUBSCRIPTION_CONNECTIONS.set(_value as f64);
+    }
+}
+
+/// Keeps `blokli_subscriptions_active` incremented while it is alive.
+///
+/// The gauge is decremented on drop, so cancellation and client disconnects are covered.
+#[derive(Debug)]
+pub struct SubscriptionGuard(());
+
+impl SubscriptionGuard {
+    /// Registers one running subscription.
+    pub fn new() -> Self {
+        let _value = ACTIVE_SUBSCRIPTIONS.fetch_add(1, Ordering::Relaxed) + 1;
+        #[cfg(all(feature = "telemetry", not(test)))]
+        METRIC_BLOKLI_SUBSCRIPTIONS_ACTIVE.set(_value as f64);
+        Self(())
+    }
+}
+
+impl Default for SubscriptionGuard {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for SubscriptionGuard {
+    fn drop(&mut self) {
+        let _value = ACTIVE_SUBSCRIPTIONS.fetch_sub(1, Ordering::Relaxed) - 1;
+        #[cfg(all(feature = "telemetry", not(test)))]
+        METRIC_BLOKLI_SUBSCRIPTIONS_ACTIVE.set(_value as f64);
+    }
+}
+
+/// Increment the `blokli_subscription_events_delivered_total` counter by one.
+pub fn increment_events_delivered() {
+    EVENTS_DELIVERED.fetch_add(1, Ordering::Relaxed);
+    #[cfg(all(feature = "telemetry", not(test)))]
+    METRIC_BLOKLI_SUBSCRIPTION_EVENTS_DELIVERED_TOTAL.increment();
+}
+
+/// Add `count` to the `blokli_subscription_events_lost_total` counter.
+#[allow(unused_variables)]
+pub fn add_events_lost(count: u64) {
+    EVENTS_LOST.fetch_add(count, Ordering::Relaxed);
+    #[cfg(all(feature = "telemetry", not(test)))]
+    METRIC_BLOKLI_SUBSCRIPTION_EVENTS_LOST_TOTAL.increment_by(count);
+}
+
+/// Number of currently open subscription SSE connections.
+pub fn open_connections() -> i64 {
+    OPEN_CONNECTIONS.load(Ordering::Relaxed)
+}
+
+/// Number of currently running subscriptions.
+pub fn active_subscriptions() -> i64 {
+    ACTIVE_SUBSCRIPTIONS.load(Ordering::Relaxed)
+}
+
+/// Total number of events delivered to subscribers since start.
+pub fn events_delivered() -> u64 {
+    EVENTS_DELIVERED.load(Ordering::Relaxed)
+}
+
+/// Total number of events lost to lagging subscribers since start.
+pub fn events_lost() -> u64 {
+    EVENTS_LOST.load(Ordering::Relaxed)
 }
 
 /// Update the `blokli_health` gauge to reflect a new health status.

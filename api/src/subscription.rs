@@ -57,7 +57,7 @@ use crate::{
         transaction_from_record,
     },
     curvy::{self, CurvyEventTable},
-    errors,
+    errors, metrics,
     query::owners_for_safe,
     readiness::{ReadinessChecker, ReadinessState},
     snapshot::{SnapshotLimiter, SnapshotPoint, SubscriptionSnapshots},
@@ -892,6 +892,7 @@ where
                         Ok(event) => Ok(event),
                         Err(async_broadcast::RecvError::Closed) => return,
                         Err(async_broadcast::RecvError::Overflowed(count)) => {
+                            metrics::add_events_lost(count);
                             Err(errors::graphql_subscription_lagged_error(
                                 "Curvy subscription event bus",
                                 count,
@@ -1296,6 +1297,7 @@ impl SubscriptionRoot {
                                 return;
                             }
                             Err(async_broadcast::RecvError::Overflowed(n)) => {
+                                metrics::add_events_lost(*n);
                                 warn!(
                                     subscription = "channelUpdated",
                                     missed = n,
@@ -1486,6 +1488,7 @@ impl SubscriptionRoot {
                                 return;
                             }
                             Err(async_broadcast::RecvError::Overflowed(n)) => {
+                                metrics::add_events_lost(*n);
                                 warn!(
                                     subscription = "openedChannelGraphUpdated",
                                     missed = n,
@@ -1605,6 +1608,7 @@ impl SubscriptionRoot {
                                 return;
                             }
                             Err(async_broadcast::RecvError::Overflowed(n)) => {
+                                metrics::add_events_lost(*n);
                                 warn!(
                                     subscription = "accountUpdated",
                                     missed = n,
@@ -1726,6 +1730,7 @@ impl SubscriptionRoot {
                                 return;
                             }
                             Err(async_broadcast::RecvError::Overflowed(n)) => {
+                                metrics::add_events_lost(*n);
                                 warn!("Event bus overflowed ({}); terminating serviceUpdated for resync", n);
                                 return;
                             }
@@ -1804,6 +1809,7 @@ impl SubscriptionRoot {
                                 return;
                             }
                             Err(async_broadcast::RecvError::Overflowed(n)) => {
+                                metrics::add_events_lost(*n);
                                 warn!("Event bus overflowed ({}); terminating serviceTypeUpdated for resync", n);
                                 return;
                             }
@@ -1868,6 +1874,7 @@ impl SubscriptionRoot {
                                 return;
                             }
                             Err(async_broadcast::RecvError::Overflowed(n)) => {
+                                metrics::add_events_lost(*n);
                                 warn!("Event bus overflowed ({}); terminating serviceRegistryConfigUpdated for resync", n);
                                 return;
                             }
@@ -1970,6 +1977,7 @@ impl SubscriptionRoot {
                                 return;
                             }
                             Err(async_broadcast::RecvError::Overflowed(n)) => {
+                                metrics::add_events_lost(*n);
                                 warn!(
                                     subscription = "ticketParametersUpdated",
                                     missed = n,
@@ -2086,6 +2094,7 @@ impl SubscriptionRoot {
                                 return;
                             }
                             Err(async_broadcast::RecvError::Overflowed(n)) => {
+                                metrics::add_events_lost(*n);
                                 warn!(
                                     subscription = "keyBindingFeeUpdated",
                                     missed = n,
@@ -2237,6 +2246,7 @@ impl SubscriptionRoot {
                                 return;
                             }
                             Err(async_broadcast::RecvError::Overflowed(n)) => {
+                                metrics::add_events_lost(*n);
                                 warn!(
                                     subscription = "safeDeployed",
                                     missed = n,
@@ -2314,6 +2324,7 @@ impl SubscriptionRoot {
                             Ok(TransactionEvent::StatusUpdated { id, .. }) => id == transaction_id,
                             Err(async_broadcast::RecvError::Closed) => break,
                             Err(async_broadcast::RecvError::Overflowed(missed)) => {
+                                metrics::add_events_lost(missed);
                                 warn!(
                                     %transaction_id,
                                     missed,
@@ -2438,6 +2449,7 @@ impl SubscriptionRoot {
                                 return;
                             }
                             Err(async_broadcast::RecvError::Overflowed(n)) => {
+                                metrics::add_events_lost(*n);
                                 warn!(
                                     subscription = "ticketRedeemed",
                                     missed = n,
@@ -2805,6 +2817,37 @@ mod tests {
             .expect_err("overflow must terminate the Curvy subscription with an error");
 
         assert!(error.message.contains("missed 1 events"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_lagging_receiver_increases_lost_events_counter() -> anyhow::Result<()> {
+        let (mut event_sender, event_receiver) = broadcast(1);
+        event_sender.set_overflow(true);
+        let (_shutdown_sender, shutdown_receiver) = broadcast(1);
+        // The receiver does not read while four events are published into a bus of capacity one.
+        for block in 1..=4 {
+            event_sender
+                .try_broadcast(Arc::new(IndexerEvent::CurvyCommittedNote(curvy_committed_note(block))))
+                .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+        }
+        let lost_before = metrics::events_lost();
+
+        let events = curvy_event_stream(
+            stream::empty(),
+            event_receiver,
+            shutdown_receiver,
+            None,
+            |event| match event {
+                IndexerEvent::CurvyCommittedNote(event) => Some(event.clone()),
+                _ => None,
+            },
+        );
+        pin_mut!(events);
+        assert!(events.next().await.is_some_and(|result| result.is_err()));
+
+        // Other tests may also lose events concurrently, so only a lower bound is asserted.
+        assert!(metrics::events_lost() >= lost_before + 3);
         Ok(())
     }
 
