@@ -16,7 +16,7 @@ use blokli_chain_api::transaction_store::{
 };
 use blokli_chain_indexer::{
     IndexerState,
-    state::{IndexerEvent, RedeemTicketDetailsInfo},
+    state::{IndexerEvent, PublishedEvent, RedeemTicketDetailsInfo},
 };
 use blokli_db_entity::{
     chain_info,
@@ -149,7 +149,7 @@ fn shuffled_order(len: usize) -> Vec<usize> {
 async fn capture_service_registry_config_synchronized(
     indexer_state: &IndexerState,
     db: &DatabaseConnection,
-) -> Result<(ServiceRegistryConfig, Receiver<Arc<IndexerEvent>>, Receiver<()>)> {
+) -> Result<(ServiceRegistryConfig, Receiver<Arc<PublishedEvent>>, Receiver<()>)> {
     indexer_state
         .read_synchronized(SYNCHRONIZED_READ_TIMEOUT, async {
             let model = ServiceRegistryConfigEntity::find()
@@ -207,7 +207,7 @@ async fn capture_service_types_synchronized(
     indexer_state: &IndexerState,
     db: &DatabaseConnection,
     service_type: Option<&ServiceType>,
-) -> Result<(Vec<ServiceTypeUpdate>, Receiver<Arc<IndexerEvent>>, Receiver<()>)> {
+) -> Result<(Vec<ServiceTypeUpdate>, Receiver<Arc<PublishedEvent>>, Receiver<()>)> {
     indexer_state
         .read_synchronized(SYNCHRONIZED_READ_TIMEOUT, async {
             let aggregates = match service_type {
@@ -278,7 +278,7 @@ pub struct Watermark {
 async fn capture_watermark_synchronized(
     indexer_state: &IndexerState,
     db: &DatabaseConnection,
-) -> Result<(Watermark, Receiver<Arc<IndexerEvent>>, Receiver<()>)> {
+) -> Result<(Watermark, Receiver<Arc<PublishedEvent>>, Receiver<()>)> {
     capture_snapshot_point_synchronized(indexer_state, db)
         .await
         .map(|(watermark, _, event_receiver, shutdown_receiver)| (watermark, event_receiver, shutdown_receiver))
@@ -293,7 +293,7 @@ async fn capture_watermark_synchronized(
 async fn capture_snapshot_point_synchronized(
     indexer_state: &IndexerState,
     db: &DatabaseConnection,
-) -> Result<(Watermark, SnapshotPoint, Receiver<Arc<IndexerEvent>>, Receiver<()>)> {
+) -> Result<(Watermark, SnapshotPoint, Receiver<Arc<PublishedEvent>>, Receiver<()>)> {
     // Acquire read lock - this waits for any in-progress block processing to complete.
     // The read is bounded: the indexer cannot process a block while the lock is held.
     indexer_state
@@ -840,7 +840,7 @@ where
 
 fn curvy_event_stream<T, H, F>(
     historical: H,
-    mut event_receiver: Receiver<Arc<IndexerEvent>>,
+    mut event_receiver: Receiver<Arc<PublishedEvent>>,
     mut shutdown_receiver: Receiver<()>,
     start_block: Option<u64>,
     select: F,
@@ -901,10 +901,11 @@ where
                     }
                 }
             }?;
-            if let Some(event) = select(&event)
-                && start_block.is_none_or(|start_block| event.position().block.0 >= start_block)
+            if let Some(selected) = select(event.event())
+                && start_block.is_none_or(|start_block| selected.position().block.0 >= start_block)
             {
-                yield event;
+                metrics::observe_emit_latency(Some(event.published_at));
+                yield selected;
             }
         }
     }
@@ -1257,7 +1258,8 @@ impl SubscriptionRoot {
 
                     // Receive event from event bus
                     event_result = event_receiver.recv() => {
-                        match event_result.as_deref() {
+                        let published_at = event_result.as_ref().ok().map(|published| published.published_at);
+                        match event_result.as_deref().map(PublishedEvent::event) {
                             Ok(IndexerEvent::ChannelUpdated(channel_update)) => {
                                 // Extract channel from event
                                 let channel = &channel_update.channel;
@@ -1271,6 +1273,7 @@ impl SubscriptionRoot {
                                     status,
                                 ) {
                                     debug!("Yielding channel update: {}", channel.concrete_channel_id);
+                                    metrics::observe_emit_latency(published_at);
                                     yield channel.clone();
                                 }
                             }
@@ -1457,10 +1460,12 @@ impl SubscriptionRoot {
 
                     // Receive event from event bus
                     event_result = event_receiver.recv() => {
-                        match event_result.as_deref() {
+                        let published_at = event_result.as_ref().ok().map(|published| published.published_at);
+                        match event_result.as_deref().map(PublishedEvent::event) {
                             Ok(IndexerEvent::ChannelUpdated(channel_update)) => {
                                 // Convert from ChannelUpdate (internal) to OpenedChannelsGraphEntry (API)
                                 let cursor = channel_update.position;
+                                metrics::observe_emit_latency(published_at);
                                 yield channel_update_to_graph_entry(ChannelUpdate::clone(channel_update), cursor);
                             }
                             Ok(IndexerEvent::AccountUpdated(_)) => {
@@ -1593,10 +1598,12 @@ impl SubscriptionRoot {
                         }
                     }
                     event_result = event_receiver.recv() => {
-                        match event_result.as_deref() {
+                        let published_at = event_result.as_ref().ok().map(|published| published.published_at);
+                        match event_result.as_deref().map(PublishedEvent::event) {
                             Ok(IndexerEvent::AccountUpdated(account)) => {
                                 // Apply filters
                                 if matches_account_filters(account, keyid, packet_key.as_deref(), chain_key.as_deref()) {
+                                    metrics::observe_emit_latency(published_at);
                                     yield account.clone();
                                 }
                             }
@@ -1716,9 +1723,11 @@ impl SubscriptionRoot {
                         }
                     }
                     event_result = event_receiver.recv() => {
-                        match event_result.as_deref() {
+                        let published_at = event_result.as_ref().ok().map(|published| published.published_at);
+                        match event_result.as_deref().map(PublishedEvent::event) {
                             Ok(IndexerEvent::ServiceEntryUpdated(update)) => {
                                 if matches_service_filters(update, service_type_filter.as_deref(), node_filter.as_deref()) {
+                                    metrics::observe_emit_latency(published_at);
                                     yield update.clone();
                                 }
                             }
@@ -1795,9 +1804,11 @@ impl SubscriptionRoot {
                         }
                     }
                     event_result = event_receiver.recv() => {
-                        match event_result.as_deref() {
+                        let published_at = event_result.as_ref().ok().map(|published| published.published_at);
+                        match event_result.as_deref().map(PublishedEvent::event) {
                             Ok(IndexerEvent::ServiceTypeUpdated(update)) => {
                                 if matches_service_type_filter(update, service_type_filter.as_deref()) {
+                                    metrics::observe_emit_latency(published_at);
                                     yield update.clone();
                                 }
                             }
@@ -1862,9 +1873,11 @@ impl SubscriptionRoot {
                         }
                     }
                     event_result = event_receiver.recv() => {
-                        match event_result.as_deref() {
+                        let published_at = event_result.as_ref().ok().map(|published| published.published_at);
+                        match event_result.as_deref().map(PublishedEvent::event) {
                             Ok(IndexerEvent::ServiceTypeUpdated(update)) => {
                                 if let Some(config) = &update.registry_config {
+                                    metrics::observe_emit_latency(published_at);
                                     yield config.clone();
                                 }
                             }
@@ -1946,11 +1959,13 @@ impl SubscriptionRoot {
                         }
                     }
                     event_result = event_receiver.recv() => {
-                        match event_result.as_deref() {
+                        let published_at = event_result.as_ref().ok().map(|published| published.published_at);
+                        match event_result.as_deref().map(PublishedEvent::event) {
                             Ok(IndexerEvent::TicketParametersUpdated(params)) => {
                                 // Only emit if value changed
                                 if last_params.as_ref() != Some(params) {
                                     last_params = Some(params.clone());
+                                    metrics::observe_emit_latency(published_at);
                                     yield params.clone();
                                 }
                             }
@@ -2064,10 +2079,12 @@ impl SubscriptionRoot {
                         }
                     }
                     event_result = event_receiver.recv() => {
-                        match event_result.as_deref() {
+                        let published_at = event_result.as_ref().ok().map(|published| published.published_at);
+                        match event_result.as_deref().map(PublishedEvent::event) {
                             Ok(IndexerEvent::KeyBindingFeeUpdated(fee)) => {
                                 if last_fee.as_ref() != Some(fee) {
                                     last_fee = Some(fee.clone());
+                                    metrics::observe_emit_latency(published_at);
                                     yield fee.clone();
                                 }
                             }
@@ -2161,7 +2178,8 @@ impl SubscriptionRoot {
                     }
                     event_result = event_receiver.recv() => {
                         debug!(?event_result, "received an event in safe_deployed subscription");
-                        match event_result.as_deref() {
+                        let published_at = event_result.as_ref().ok().map(|published| published.published_at);
+                        match event_result.as_deref().map(PublishedEvent::event) {
                             Ok(IndexerEvent::SafeDeployed(safe_addr)) => {
                                 let safe_addr_bytes = safe_addr.as_ref().to_vec();
                                 debug!(?safe_addr_bytes, "safe address");
@@ -2231,6 +2249,7 @@ impl SubscriptionRoot {
                                     }
                                 };
 
+                                metrics::observe_emit_latency(published_at);
                                 yield Safe {
                                     address: Address::new(&current.address).to_hex(),
                                     module_address: Address::new(&current.module_address).to_hex(),
@@ -2435,9 +2454,11 @@ impl SubscriptionRoot {
                         }
                     }
                     event_result = event_receiver.recv() => {
-                        match event_result.as_deref() {
+                        let published_at = event_result.as_ref().ok().map(|published| published.published_at);
+                        match event_result.as_deref().map(PublishedEvent::event) {
                             Ok(IndexerEvent::TicketRedeemed(ticket_redeemed)) => {
                                 if match_ticket_filters(ticket_redeemed, &channel_id, &issuer_address, &recipient_address) {
+                                metrics::observe_emit_latency(published_at);
                                 yield ticket_redeemed.clone().into();
                                 }
                             }
@@ -2793,10 +2814,14 @@ mod tests {
         event_sender.set_overflow(true);
         let (_shutdown_sender, shutdown_receiver) = broadcast(1);
         event_sender
-            .try_broadcast(Arc::new(IndexerEvent::CurvyCommittedNote(curvy_committed_note(1))))
+            .try_broadcast(Arc::new(PublishedEvent::new(IndexerEvent::CurvyCommittedNote(
+                curvy_committed_note(1),
+            ))))
             .map_err(|error| anyhow::anyhow!(error.to_string()))?;
         event_sender
-            .try_broadcast(Arc::new(IndexerEvent::CurvyCommittedNote(curvy_committed_note(2))))
+            .try_broadcast(Arc::new(PublishedEvent::new(IndexerEvent::CurvyCommittedNote(
+                curvy_committed_note(2),
+            ))))
             .map_err(|error| anyhow::anyhow!(error.to_string()))?;
 
         let events = curvy_event_stream(
@@ -2821,6 +2846,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_delivered_event_records_its_publish_to_emit_latency() -> anyhow::Result<()> {
+        let (event_sender, event_receiver) = broadcast(4);
+        let (_shutdown_sender, shutdown_receiver) = broadcast(1);
+        event_sender
+            .try_broadcast(Arc::new(PublishedEvent::new(IndexerEvent::CurvyCommittedNote(
+                curvy_committed_note(1),
+            ))))
+            .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+        let observations_before = metrics::emit_latency_observations();
+
+        let events = curvy_event_stream(
+            stream::empty(),
+            event_receiver,
+            shutdown_receiver,
+            None,
+            |event| match event {
+                IndexerEvent::CurvyCommittedNote(event) => Some(event.clone()),
+                _ => None,
+            },
+        );
+        pin_mut!(events);
+        assert!(events.next().await.is_some_and(|result| result.is_ok()));
+
+        // Other tests may also deliver events concurrently, so only a lower bound is asserted.
+        assert!(metrics::emit_latency_observations() > observations_before);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_lagging_receiver_increases_lost_events_counter() -> anyhow::Result<()> {
         let (mut event_sender, event_receiver) = broadcast(1);
         event_sender.set_overflow(true);
@@ -2828,7 +2882,9 @@ mod tests {
         // The receiver does not read while four events are published into a bus of capacity one.
         for block in 1..=4 {
             event_sender
-                .try_broadcast(Arc::new(IndexerEvent::CurvyCommittedNote(curvy_committed_note(block))))
+                .try_broadcast(Arc::new(PublishedEvent::new(IndexerEvent::CurvyCommittedNote(
+                    curvy_committed_note(block),
+                ))))
                 .map_err(|error| anyhow::anyhow!(error.to_string()))?;
         }
         let lost_before = metrics::events_lost();
@@ -3026,7 +3082,7 @@ mod tests {
 
         // Verify subscriber receives the event
         let received = event_rx.recv().await.unwrap();
-        assert!(matches!(*received, IndexerEvent::AccountUpdated(_)));
+        assert!(matches!(received.event(), IndexerEvent::AccountUpdated(_)));
     }
 
     #[tokio::test]

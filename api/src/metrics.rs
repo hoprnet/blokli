@@ -13,9 +13,14 @@
 //! - `blokli_subscription_connections`: Gauge of currently open subscription SSE connections.
 //! - `blokli_subscriptions_active`: Gauge of currently running subscription streams.
 //! - `blokli_subscription_events_delivered_total`: Counter of events delivered to subscribers.
+//! - `blokli_subscription_event_latency_seconds`: Histogram of the time from publishing an event on the event bus to
+//!   writing it to a subscriber.
 //! - `blokli_subscription_events_lost_total`: Counter of events lost because a subscriber lagged behind the event bus.
 
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::{
+    sync::atomic::{AtomicI64, AtomicU64, Ordering},
+    time::Instant,
+};
 
 /// All possible health status label values for `blokli_health`.
 pub const HEALTH_STATUS_OK: &str = "ok";
@@ -111,6 +116,15 @@ lazy_static::lazy_static! {
             "Total number of events lost because a subscriber lagged behind the event bus",
         )
         .unwrap();
+
+    /// Time from publishing an event on the event bus to handing it to a subscriber's stream.
+    static ref METRIC_BLOKLI_SUBSCRIPTION_EVENT_LATENCY_SECONDS: hopr_metrics::SimpleHistogram =
+        hopr_metrics::SimpleHistogram::new(
+            "blokli_subscription_event_latency_seconds",
+            "Time from publishing an event on the event bus to handing it to a subscriber, in seconds",
+            vec![0.0001, 0.0005, 0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1.0, 5.0],
+        )
+        .unwrap();
 }
 
 /// Plain counters that back the subscription metrics. They are always compiled, so that tests (where the
@@ -119,6 +133,7 @@ static OPEN_CONNECTIONS: AtomicI64 = AtomicI64::new(0);
 static ACTIVE_SUBSCRIPTIONS: AtomicI64 = AtomicI64::new(0);
 static EVENTS_DELIVERED: AtomicU64 = AtomicU64::new(0);
 static EVENTS_LOST: AtomicU64 = AtomicU64::new(0);
+static EVENT_LATENCY_OBSERVATIONS: AtomicU64 = AtomicU64::new(0);
 
 /// Keeps `blokli_subscription_connections` incremented while it is alive.
 ///
@@ -193,6 +208,23 @@ pub fn add_events_lost(count: u64) {
     EVENTS_LOST.fetch_add(count, Ordering::Relaxed);
     #[cfg(all(feature = "telemetry", not(test)))]
     METRIC_BLOKLI_SUBSCRIPTION_EVENTS_LOST_TOTAL.increment_by(count);
+}
+
+/// Record how long an event took from publication on the event bus to being handed to a subscriber.
+///
+/// `published_at` is the publish time carried by the bus entry; nothing is recorded when it is absent.
+pub fn observe_emit_latency(published_at: Option<Instant>) {
+    let Some(_published_at) = published_at else {
+        return;
+    };
+    EVENT_LATENCY_OBSERVATIONS.fetch_add(1, Ordering::Relaxed);
+    #[cfg(all(feature = "telemetry", not(test)))]
+    METRIC_BLOKLI_SUBSCRIPTION_EVENT_LATENCY_SECONDS.observe(_published_at.elapsed().as_secs_f64());
+}
+
+/// Number of event latencies recorded since start.
+pub fn emit_latency_observations() -> u64 {
+    EVENT_LATENCY_OBSERVATIONS.load(Ordering::Relaxed)
 }
 
 /// Number of currently open subscription SSE connections.
