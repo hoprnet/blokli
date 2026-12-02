@@ -229,6 +229,26 @@ just quick
 just doc
 ```
 
+## Integration Stack Block Time and Finality
+
+The Anvil container reads its block time from the `ANVIL_BLOCK_TIME` environment variable (`docker/blokli-anvil-entrypoint.sh`), which
+defaults to `1` second. To run the integration stack with a 2.5 second block time, for example to approximate a slower chain under load, set
+it in the environment of the Anvil container, for example when starting the stack:
+
+```bash
+ANVIL_BLOCK_TIME=2.5 just system-test
+```
+
+Whether the pinned Anvil accepts a fractional value for `--block-time` has not been verified here; if it rejects `2.5`, use a whole number
+of seconds.
+
+The default is unchanged, so runs that do not set the variable keep a 1 second block time.
+
+Finality and expected block time are fixed in code and do not follow `ANVIL_BLOCK_TIME` (`bloklid/src/network.rs`):
+
+- Finality is 1 confirmation on every network.
+- The expected block time of `AnvilLocalhost` is 1 second, so it differs from the real block time when `ANVIL_BLOCK_TIME` is changed.
+
 ## Troubleshooting
 
 ### Tests Failing Locally
