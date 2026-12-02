@@ -182,6 +182,31 @@ async fn capture_service_registry_config_synchronized(
         .map_err(|_| synchronized_read_timed_out("service registry config query"))?
 }
 
+/// Reads the stored Channels allowance of a Safe and subscribes to later changes atomically.
+///
+/// The read and the subscription happen under the watermark lock, so no committed change falls between the read and
+/// the first update. Like the other synchronized snapshots, the read is bounded by [`SYNCHRONIZED_READ_TIMEOUT`]: a
+/// stalled database query must not keep block processing waiting for the lock.
+async fn capture_safe_allowance_synchronized(
+    indexer_state: &IndexerState,
+    db: &DatabaseConnection,
+    safe: Address,
+) -> Result<(SafeChannelsAllowance, Receiver<Arc<IndexerEvent>>, Receiver<()>)> {
+    indexer_state
+        .read_synchronized(SYNCHRONIZED_READ_TIMEOUT, async {
+            let allowance = fetch_safe_channels_allowance(db, safe.as_ref())
+                .await
+                .map_err(|error| errors::graphql_error(errors::query_failed("query Safe allowance", error)))?;
+            Ok((
+                allowance,
+                indexer_state.subscribe_to_events(),
+                indexer_state.subscribe_to_shutdown(),
+            ))
+        })
+        .await
+        .map_err(|_| synchronized_read_timed_out("Safe allowance query"))?
+}
+
 async fn query_service_entries_at_watermark(
     db: &DatabaseConnection,
     watermark: &Watermark,
@@ -969,23 +994,14 @@ impl SubscriptionRoot {
         let db = ctx.data::<DatabaseConnection>()?;
         let indexer_state = ctx.data::<IndexerState>()?;
 
-        // Read the stored value and register the receivers under the coordination lock, so that no committed
-        // change falls between the read and the first update. The read is a single row.
-        let (stored, event_receiver, shutdown_receiver) = {
-            let _lock = indexer_state.acquire_watermark_lock().await;
-            let event_receiver = indexer_state.subscribe_to_events();
-            let shutdown_receiver = indexer_state.subscribe_to_shutdown();
-            let stored = match fetch_safe_channels_allowance(db, safe.as_ref())
-                .await
-                .map_err(|error| errors::graphql_error(errors::query_failed("query Safe allowance", error)))?
-            {
-                SafeChannelsAllowance::NotIndexed => {
-                    return Err(errors::graphql_error(errors::not_found("Safe", &address)));
-                }
-                SafeChannelsAllowance::NotRead => None,
-                SafeChannelsAllowance::Stored(allowance) => Some(allowance),
-            };
-            (stored, event_receiver, shutdown_receiver)
+        let (allowance, event_receiver, shutdown_receiver) =
+            capture_safe_allowance_synchronized(indexer_state, db, safe).await?;
+        let stored = match allowance {
+            SafeChannelsAllowance::NotIndexed => {
+                return Err(errors::graphql_error(errors::not_found("Safe", &address)));
+            }
+            SafeChannelsAllowance::NotRead => None,
+            SafeChannelsAllowance::Stored(allowance) => Some(allowance),
         };
 
         Ok(safe_hopr_approval_stream(
