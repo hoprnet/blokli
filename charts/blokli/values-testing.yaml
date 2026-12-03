@@ -1,11 +1,8 @@
 ---
 image:
   tag: latest
-ingress:
+httpRoute:
   enabled: true
-  className: nginx
-  annotations:
-    cert-manager.io/cluster-issuer: letsencrypt-issuer
   hostname: blokli.example.com
 resources:
   limits:
