@@ -1643,10 +1643,8 @@ type QueryRoot {
 	Returns the wxHOPR token allowance that the specified Safe contract has granted
 	to the HOPR channels contract.
 	
-	The allowance is served from the indexed state of indexed Safes: it is read from the chain together with
-	the Safe's owners and kept current by the Safe's Approval logs for the Channels contract. A Safe that is not
-	indexed returns a not-found error for the Safe; an indexed Safe whose allowance has not been read yet returns a
-	not-found error for its allowance.
+	This query makes a direct RPC call to the blockchain to get the current allowance.
+	No database storage is used - allowance is fetched directly from the chain.
 	"""
 	safeHoprAllowance(
 		"""
@@ -2165,24 +2163,6 @@ Result type for Safe HOPR allowance queries
 union SafeHoprAllowanceResult = SafeHoprAllowance | InvalidAddressError | QueryFailedError
 
 """
-A Safe's absolute wxHOPR allowance to the configured Channels contract.
-"""
-type SafeHoprApproval {
-	"""
-	Safe contract address that owns the tokens (0x-prefixed hexadecimal).
-	"""
-	owner: String!
-	"""
-	Configured Channels contract address (0x-prefixed hexadecimal).
-	"""
-	spender: String!
-	"""
-	Absolute allowance, using the same lossless token string as safeHoprAllowance (for example, "1 wxHOPR").
-	"""
-	allowance: TokenValueString!
-}
-
-"""
 Result type for deprecated single-safe queries (`safe`, `safeByChainKey`, `safeByRegisteredNode`).
 """
 union SafeResult = Safe | InvalidAddressError | QueryFailedError
@@ -2497,22 +2477,18 @@ union ServicesResult = ServicesList | MissingFilterError | QueryFailedError
 
 type SubscriptionRoot {
 	"""
-	Subscribe to a Safe's wxHOPR allowance to the configured Channels contract.
+	Subscribe to the wxHOPR allowance a Safe grants to the Channels contract.
 	
-	Emits the allowance stored for the indexed Safe, followed by each committed change. The stored value is
-	read from the chain together with the Safe's owners and kept current by the Safe's Approval logs for the
-	Channels contract; repeated values are skipped. A Safe that is not indexed is rejected with NOT_FOUND; an
-	indexed Safe whose allowance has not been read yet emits nothing until its allowance is stored.
-	
-	Lag reports SUBSCRIPTION_LAGGED and ends the stream; reorganization or indexer shutdown also ends it.
-	Reconnect to receive the stored value again.
+	Emits the current allowance read from the chain, then each new value from the Safe's Approval logs. Every
+	value is absolute. The chain read can be ahead of the indexer, so an older value may follow it briefly.
+	Lag, a reorganization or indexer shutdown ends the stream; reconnect to read the current value again.
 	"""
 	safeHoprApproval(
 		"""
 		Safe contract address (hexadecimal, with or without 0x prefix)
 		"""
 		address: String!
-	): SafeHoprApproval!
+	): SafeHoprAllowance!
 	"""
 	Stream indexed Curvy `PendingNotes` entries with an optional historical phase.
 	"""

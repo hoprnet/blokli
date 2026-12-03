@@ -16,7 +16,6 @@ mod m012_safe_module_address_index;
 mod m013_account_unique_chain_key;
 mod m014_safe_owner_snapshot;
 mod m015_post_finality_verification;
-mod m016_safe_channels_allowance;
 
 /// This is a special block ID that even pre-dates the v3 contract deployment on Gnosis chain,
 /// and therefore could be safely used to mark data added via the migration.
@@ -54,7 +53,6 @@ impl MigratorTrait for Migrator {
             Box::new(m013_account_unique_chain_key::Migration),
             Box::new(m014_safe_owner_snapshot::Migration),
             Box::new(m015_post_finality_verification::Migration),
-            Box::new(m016_safe_channels_allowance::Migration),
         ]
     }
 }
@@ -83,7 +81,6 @@ impl MigratorTrait for MigratorIndex {
             Box::new(m013_account_unique_chain_key::Migration),
             Box::new(m014_safe_owner_snapshot::Migration),
             Box::new(m015_post_finality_verification::Migration),
-            Box::new(m016_safe_channels_allowance::Migration),
         ]
     }
 }
@@ -190,7 +187,7 @@ mod tests {
         }
 
         let db = setup_test_db().await;
-        Migrator::up(&db, Some(15)).await.unwrap();
+        Migrator::up(&db, None).await.unwrap();
         Migrator::down(&db, Some(1)).await.unwrap();
         let column = db
             .query_one_raw(Statement::from_string(
@@ -200,24 +197,6 @@ mod tests {
             .await
             .unwrap();
         assert!(column.is_none(), "reverting m015 drops verification_failed_at");
-    }
-
-    /// m016 adds one Channels allowance row per Safe, and reverting it drops the table.
-    #[tokio::test]
-    async fn test_safe_channels_allowance_migration_up_and_down() {
-        for (db, use_index_only) in [(setup_test_db().await, false), (setup_test_db().await, true)] {
-            if use_index_only {
-                MigratorIndex::up(&db, None).await.unwrap();
-            } else {
-                Migrator::up(&db, None).await.unwrap();
-            }
-            assert!(table_exists(&db, "hopr_safe_channels_allowance").await);
-        }
-
-        let db = setup_test_db().await;
-        Migrator::up(&db, Some(16)).await.unwrap();
-        Migrator::down(&db, Some(1)).await.unwrap();
-        assert!(!table_exists(&db, "hopr_safe_channels_allowance").await);
     }
 
     #[tokio::test]

@@ -14,14 +14,11 @@ use std::{
 
 use anyhow::{Context, Result};
 use blokli_db::{
-    BlokliDbGeneralModelOperations, TargetDb,
-    db::BlokliDb,
-    safe_allowance::{BlokliDbSafeAllowanceOperations, snapshot_position},
-    safe_contracts::BlokliDbSafeContractOperations,
+    BlokliDbGeneralModelOperations, TargetDb, db::BlokliDb, safe_contracts::BlokliDbSafeContractOperations,
     safe_history::BlokliDbSafeHistoryOperations,
 };
 use blokli_db_entity::{hopr_safe_owner_state, prelude::HoprSafeOwnerState};
-use hopr_types::primitive::prelude::{Address, HoprBalance};
+use hopr_types::primitive::prelude::Address;
 use sea_orm::{ColumnTrait, ConnectionTrait, Database, EntityTrait, QueryFilter};
 use url::Url;
 
@@ -184,10 +181,7 @@ async fn owner_snapshot_flow_works_on_postgres() -> Result<()> {
         .await?;
     assert_eq!(db.get_safe_owners_synced_block(None, safe).await?, Some(210));
 
-    // Pending listing follows the marker, once the allowance is stored too.
-    assert!(db.get_safes_pending_owner_snapshot(None, 210).await?.contains(&safe));
-    db.set_safe_channels_allowance(None, safe, HoprBalance::zero(), snapshot_position(210))
-        .await?;
+    // Pending listing follows the marker.
     assert!(!db.get_safes_pending_owner_snapshot(None, 210).await?.contains(&safe));
     assert!(db.get_safes_pending_owner_snapshot(None, 211).await?.contains(&safe));
 

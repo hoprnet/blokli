@@ -1,212 +1,325 @@
-//! Integration tests for the Safe Channels allowance API: the `safeHoprAllowance` query and the `safeHoprApproval`
-//! subscription.
+//! Integration tests for Safe HOPR allowance API queries (safeHoprAllowance)
 //!
-//! Both serve the allowance stored for indexed Safes; no RPC call is made.
+//! These tests verify end-to-end functionality by:
+//! - Running a real Anvil instance with deployed HOPR contracts
+//! - Executing GraphQL queries against the schema
+//! - Verifying allowance values are correctly fetched from the blockchain via RPC
 
 mod common;
 
-use std::time::Duration;
+use std::{
+    str::FromStr,
+    time::{Duration, Instant},
+};
 
-use async_graphql::{Response, Schema};
+use async_graphql::Schema;
 use blokli_api::{mutation::MutationRoot, query::QueryRoot, subscription::SubscriptionRoot};
-use blokli_chain_indexer::state::IndexerEvent;
-use blokli_db::{
-    db::BlokliDb, safe_allowance::BlokliDbSafeAllowanceOperations, safe_contracts::BlokliDbSafeContractOperations,
+use blokli_chain_types::AlloyAddressExt;
+use hopr_bindings::exports::alloy::primitives::{Address as AlloyAddress, U256};
+use hopr_types::{
+    crypto::keypairs::Keypair,
+    primitive::{prelude::HoprBalance, traits::ToHex},
 };
-use futures::{StreamExt, stream::BoxStream};
-use hopr_types::primitive::{
-    prelude::{HoprBalance, U256},
-    primitives::Address,
-    traits::ToHex,
-};
-use serde_json::Value;
 
-type TestSchema = Schema<QueryRoot, MutationRoot, SubscriptionRoot>;
-
-fn safe() -> Address {
-    Address::from([0x5a; 20])
+/// Execute a GraphQL query against the schema and return the response
+async fn execute_graphql_query(
+    schema: &Schema<QueryRoot, MutationRoot, SubscriptionRoot>,
+    query: &str,
+) -> async_graphql::Response {
+    schema.execute(query).await
 }
 
-async fn indexed_safe_with_allowance(allowance: Option<HoprBalance>) -> anyhow::Result<BlokliDb> {
-    let db = BlokliDb::new_in_memory().await?;
-    db.create_safe_contract(
-        None,
-        safe(),
-        Address::from([0x11; 20]),
-        Address::from([0x22; 20]),
-        1,
-        0,
-        0,
-    )
-    .await?;
-    if let Some(allowance) = allowance {
-        db.set_safe_channels_allowance(None, safe(), allowance, (2, 0, 0))
-            .await?;
+/// Helper to query Safe HOPR allowance via GraphQL
+async fn query_safe_hopr_allowance(
+    schema: &Schema<QueryRoot, MutationRoot, SubscriptionRoot>,
+    address: &str,
+) -> anyhow::Result<Option<String>> {
+    let query = format!(
+        r#"query {{
+            safeHoprAllowance(address: "{}") {{
+                __typename
+                ... on SafeHoprAllowance {{ address allowance }}
+                ... on InvalidAddressError {{ code message address }}
+                ... on QueryFailedError {{ code message }}
+            }}
+        }}"#,
+        address
+    );
+
+    let response = execute_graphql_query(schema, &query).await;
+
+    if !response.errors.is_empty() {
+        anyhow::bail!("GraphQL errors: {:?}", response.errors);
     }
-    Ok(db)
+
+    let data = response.data.into_json()?;
+
+    match data["safeHoprAllowance"]["__typename"].as_str() {
+        Some("SafeHoprAllowance") => Ok(data["safeHoprAllowance"]["allowance"].as_str().map(|s| s.to_string())),
+        Some("InvalidAddressError") => anyhow::bail!(
+            "Invalid address error: {}",
+            data["safeHoprAllowance"]["message"].as_str().unwrap_or("unknown error")
+        ),
+        Some("QueryFailedError") => anyhow::bail!(
+            "Query failed error: {}",
+            data["safeHoprAllowance"]["message"].as_str().unwrap_or("unknown error")
+        ),
+        _ => anyhow::bail!("Unknown result type"),
+    }
 }
 
-async fn query_allowance(schema: &TestSchema, address: &str) -> anyhow::Result<Value> {
-    let response = schema
-        .execute(format!(
+/// Comprehensive allowance API integration test covering all scenarios.
+/// This consolidated test runs setup once for optimal performance.
+#[test_log::test(tokio::test)]
+async fn test_allowance_api_integration() -> anyhow::Result<()> {
+    let ctx = common::setup_simple_test_environment().await?;
+
+    // ========================================
+    // Phase 1: Input Validation Tests
+    // ========================================
+
+    // Test Case 1: Invalid address formats should return InvalidAddressError variant
+    {
+        let invalid_addresses = vec![
+            "not_an_address",
+            "0xinvalid",
+            "0x123",                                      // Too short
+            "0xZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ", // Invalid hex
+        ];
+
+        for invalid_addr in invalid_addresses {
+            let query = format!(
+                r#"query {{
+                    safeHoprAllowance(address: "{}") {{
+                        __typename
+                        ... on SafeHoprAllowance {{ address allowance }}
+                        ... on InvalidAddressError {{ code message address }}
+                        ... on QueryFailedError {{ code message }}
+                    }}
+                }}"#,
+                invalid_addr
+            );
+
+            let response = execute_graphql_query(&ctx.schema, &query).await;
+
+            // Should not have GraphQL errors
+            assert!(
+                response.errors.is_empty(),
+                "Query should not have GraphQL errors for invalid address '{}'",
+                invalid_addr
+            );
+
+            let data = response.data.into_json().expect("Should have data");
+
+            // Should return InvalidAddressError variant
+            assert_eq!(
+                data["safeHoprAllowance"]["__typename"].as_str(),
+                Some("InvalidAddressError"),
+                "Invalid address '{}' should return InvalidAddressError variant",
+                invalid_addr
+            );
+
+            // Should have error code
+            assert_eq!(
+                data["safeHoprAllowance"]["code"].as_str(),
+                Some("INVALID_ADDRESS"),
+                "Should have INVALID_ADDRESS error code"
+            );
+        }
+    }
+
+    // Test Case 2: Address without 0x prefix should be valid
+    {
+        let test_addr = ctx.test_accounts[0].public().to_address();
+        let addr_without_prefix = test_addr.to_hex().trim_start_matches("0x").to_string();
+
+        let allowance = query_safe_hopr_allowance(&ctx.schema, &addr_without_prefix).await?;
+
+        assert!(
+            allowance.is_some(),
+            "Allowance should be returned for address without 0x prefix"
+        );
+        let allowance_str = allowance.unwrap();
+        let _parsed_allowance =
+            HoprBalance::from_str(&allowance_str).expect("Allowance string should be valid HoprBalance format");
+    }
+
+    // ========================================
+    // Phase 2: Zero Allowance Query Tests
+    // ========================================
+
+    // Test Case 3: Query allowance for Safe that hasn't approved channels contract
+    {
+        let test_addr = ctx.test_accounts[2].public().to_address();
+        let allowance = query_safe_hopr_allowance(&ctx.schema, &test_addr.to_hex()).await?;
+
+        assert!(allowance.is_some(), "Allowance should be returned");
+        let allowance_str = allowance.unwrap();
+        let parsed_allowance =
+            HoprBalance::from_str(&allowance_str).expect("Allowance string should be valid HoprBalance format");
+        let expected_allowance = HoprBalance::from_str("0 wxHOPR").unwrap();
+        assert_eq!(parsed_allowance, expected_allowance, "Allowance should be zero");
+    }
+
+    // ========================================
+    // Phase 3: Non-Zero Allowance Tests
+    // ========================================
+
+    // Test Case 4: Approve channels contract and verify allowance
+    {
+        let safe_addr = ctx.test_accounts[0].public().to_address();
+        let channels_addr = ctx.contract_addrs.channels;
+
+        // Mint tokens to the Safe first
+        let token_amount = U256::from(1000) * U256::from(10).pow(U256::from(18));
+        blokli_chain_types::utils::mint_tokens(ctx.contract_instances.token.clone(), token_amount)
+            .await
+            .expect("Minting should succeed");
+
+        blokli_chain_types::utils::fund_node(
+            safe_addr,
+            U256::ZERO,
+            token_amount,
+            ctx.contract_instances.token.clone(),
+        )
+        .await
+        .expect("Funding should succeed");
+
+        // Approve the channels contract to spend tokens
+        let approval_amount = U256::from(500) * U256::from(10).pow(U256::from(18));
+        let channels_alloy_addr = AlloyAddress::from_hopr_address(channels_addr);
+        ctx.contract_instances
+            .token
+            .approve(channels_alloy_addr, approval_amount)
+            .send()
+            .await
+            .expect("Approval transaction should succeed")
+            .watch()
+            .await
+            .expect("Approval should be confirmed");
+
+        // Query allowance via GraphQL
+        let allowance = query_safe_hopr_allowance(&ctx.schema, &safe_addr.to_hex()).await?;
+
+        // Verify allowance
+        assert!(allowance.is_some(), "Allowance should be returned");
+        let allowance_str = allowance.unwrap();
+        tracing::info!(allowance = %allowance_str, unit = "HOPR", "retrieved allowance");
+
+        let parsed_allowance =
+            HoprBalance::from_str(&allowance_str).expect("Allowance string should be valid HoprBalance format");
+        let expected_allowance = HoprBalance::from_str("500 wxHOPR").unwrap();
+        assert_eq!(parsed_allowance, expected_allowance, "Allowance mismatch");
+    }
+
+    // ========================================
+    // Phase 4: Multi-Query Scenario Tests
+    // ========================================
+
+    // Test Case 5: Query allowance and balance in single GraphQL request
+    {
+        let safe_addr = ctx.test_accounts[0].public().to_address();
+        let addr_str = safe_addr.to_hex();
+
+        let query = format!(
             r#"query {{
-                safeHoprAllowance(address: "{address}") {{
+                safeHoprAllowance(address: "{}") {{
                     __typename
                     ... on SafeHoprAllowance {{ address allowance }}
                     ... on InvalidAddressError {{ code message address }}
                     ... on QueryFailedError {{ code message }}
                 }}
-            }}"#
-        ))
-        .await;
-    anyhow::ensure!(response.errors.is_empty(), "GraphQL errors: {:?}", response.errors);
-    Ok(response.data.into_json()?["safeHoprAllowance"].clone())
-}
+                hoprBalance(address: "{}") {{
+                    __typename
+                    ... on HoprBalance {{ address balance }}
+                    ... on InvalidAddressError {{ code message address }}
+                    ... on QueryFailedError {{ code message }}
+                }}
+            }}"#,
+            addr_str, addr_str
+        );
 
-fn subscribe(schema: &TestSchema, address: &str) -> BoxStream<'static, Response> {
-    schema
-        .execute_stream(format!(
-            r#"subscription {{ safeHoprApproval(address: "{address}") {{ owner spender allowance }} }}"#
-        ))
-        .boxed()
-}
+        let response = execute_graphql_query(&ctx.schema, &query).await;
 
-async fn next_allowance(stream: &mut BoxStream<'static, Response>) -> anyhow::Result<String> {
-    let response = tokio::time::timeout(Duration::from_secs(2), stream.next())
-        .await?
-        .ok_or_else(|| anyhow::anyhow!("subscription ended"))?;
-    anyhow::ensure!(response.errors.is_empty(), "GraphQL errors: {:?}", response.errors);
-    Ok(response.data.into_json()?["safeHoprApproval"]["allowance"]
-        .as_str()
-        .unwrap_or_default()
-        .to_string())
-}
+        assert!(response.errors.is_empty(), "Query should succeed without errors");
 
-fn allowance_update(safe: Address, allowance: HoprBalance) -> IndexerEvent {
-    IndexerEvent::SafeHoprAllowanceUpdated { safe, allowance }
-}
+        let data = response.data.into_json()?;
 
-#[tokio::test]
-async fn invalid_addresses_return_invalid_address_error() -> anyhow::Result<()> {
-    let db = indexed_safe_with_allowance(None).await?;
-    let (schema, _state) = common::create_test_schema(&db);
-
-    for address in [
-        "not_an_address",
-        "0xinvalid",
-        "0x123",
-        "0xZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ",
-    ] {
-        let result = query_allowance(&schema, address).await?;
-        assert_eq!(result["__typename"], "InvalidAddressError", "for {address}");
-        assert_eq!(result["code"], "INVALID_ADDRESS", "for {address}");
-    }
-    Ok(())
-}
-
-#[tokio::test]
-async fn query_serves_the_stored_allowance_of_an_indexed_safe() -> anyhow::Result<()> {
-    let max = HoprBalance::from(U256::MAX);
-    let db = indexed_safe_with_allowance(Some(max)).await?;
-    let (schema, _state) = common::create_test_schema(&db);
-
-    for address in [safe().to_hex(), safe().to_hex().trim_start_matches("0x").to_string()] {
-        let result = query_allowance(&schema, &address).await?;
-        assert_eq!(result["__typename"], "SafeHoprAllowance");
+        // Check safeHoprAllowance is SafeHoprAllowance variant
         assert_eq!(
-            result["allowance"]
-                .as_str()
-                .map(str::parse::<HoprBalance>)
-                .transpose()?,
-            Some(max)
+            data["safeHoprAllowance"]["__typename"].as_str(),
+            Some("SafeHoprAllowance"),
+            "Should return SafeHoprAllowance variant"
         );
-    }
-    Ok(())
-}
-
-#[tokio::test]
-async fn query_returns_not_found_for_unindexed_or_unread_safes() -> anyhow::Result<()> {
-    // Indexed, but the allowance has not been read yet.
-    let db = indexed_safe_with_allowance(None).await?;
-    let (schema, _state) = common::create_test_schema(&db);
-
-    for (address, message) in [
-        (safe().to_hex(), "Safe allowance not found"),
-        (Address::from([0x77; 20]).to_hex(), "Safe not found"),
-    ] {
-        let result = query_allowance(&schema, &address).await?;
-        assert_eq!(result["__typename"], "QueryFailedError", "for {address}");
-        assert_eq!(result["code"], "NOT_FOUND", "for {address}");
         assert!(
-            result["message"].as_str().unwrap_or_default().starts_with(message),
-            "for {address}: {result}"
+            data["safeHoprAllowance"]["allowance"].is_string(),
+            "Allowance should be returned"
         );
+        let allowance_str = data["safeHoprAllowance"]["allowance"].as_str().unwrap();
+        let _allowance_parsed =
+            HoprBalance::from_str(allowance_str).expect("Allowance string should be valid HoprBalance format");
+
+        // Check hoprBalance is HoprBalance variant
+        assert_eq!(
+            data["hoprBalance"]["__typename"].as_str(),
+            Some("HoprBalance"),
+            "Should return HoprBalance variant"
+        );
+        assert!(data["hoprBalance"]["balance"].is_string(), "Balance should be returned");
+        let balance_str = data["hoprBalance"]["balance"].as_str().unwrap();
+        let _balance_parsed =
+            HoprBalance::from_str(balance_str).expect("Balance string should be valid HoprBalance format");
     }
-    Ok(())
-}
 
-#[tokio::test]
-async fn subscription_rejects_a_safe_that_is_not_indexed() -> anyhow::Result<()> {
-    let db = indexed_safe_with_allowance(Some(HoprBalance::new_base(1))).await?;
-    let (schema, _state) = common::create_test_schema(&db);
-    let mut stream = subscribe(&schema, &Address::from([0x77; 20]).to_hex());
+    // ========================================
+    // Phase 5: Concurrency & Performance Tests
+    // ========================================
 
-    let response = tokio::time::timeout(Duration::from_secs(2), stream.next())
-        .await?
-        .ok_or_else(|| anyhow::anyhow!("subscription ended without a response"))?;
-    let error = response
-        .errors
-        .first()
-        .ok_or_else(|| anyhow::anyhow!("expected an error, got {:?}", response.data))?;
-    assert_eq!(
-        error
-            .extensions
-            .as_ref()
-            .and_then(|extensions| extensions.get("code"))
-            .map(ToString::to_string)
-            .as_deref(),
-        Some("\"NOT_FOUND\"")
-    );
-    Ok(())
-}
+    // Test Case 6: Concurrent allowance queries
+    {
+        let mut handles = vec![];
+        for account in &ctx.test_accounts {
+            let schema = ctx.schema.clone();
+            let address = account.public().to_address().to_hex();
 
-#[tokio::test]
-async fn subscription_streams_the_stored_allowance_then_changes_of_the_safe() -> anyhow::Result<()> {
-    let db = indexed_safe_with_allowance(Some(HoprBalance::new_base(1000))).await?;
-    let (schema, state) = common::create_test_schema(&db);
-    let mut stream = subscribe(&schema, &safe().to_hex());
+            handles.push(tokio::spawn(async move {
+                query_safe_hopr_allowance(&schema, &address).await
+            }));
+        }
 
-    assert_eq!(
-        next_allowance(&mut stream).await?,
-        HoprBalance::new_base(1000).to_string()
-    );
+        let results: Vec<_> = futures::future::join_all(handles).await;
 
-    state.publish_event(allowance_update(Address::from([0x77; 20]), HoprBalance::new_base(1)));
-    state.publish_event(allowance_update(safe(), HoprBalance::new_base(1000)));
-    state.publish_event(allowance_update(safe(), HoprBalance::new_base(962)));
-    assert_eq!(
-        next_allowance(&mut stream).await?,
-        HoprBalance::new_base(962).to_string()
-    );
-    Ok(())
-}
+        for result in results {
+            assert!(result.is_ok(), "Concurrent query task should not panic");
+            let allowance = result.unwrap().expect("Concurrent query should succeed");
+            if let Some(allowance_str) = allowance {
+                let _parsed =
+                    HoprBalance::from_str(&allowance_str).expect("Allowance string should be valid HoprBalance format");
+            }
+        }
+    }
 
-#[tokio::test]
-async fn subscription_of_a_safe_without_stored_allowance_waits_for_its_first_value() -> anyhow::Result<()> {
-    let db = indexed_safe_with_allowance(None).await?;
-    let (schema, state) = common::create_test_schema(&db);
-    let mut stream = subscribe(&schema, &safe().to_hex());
+    // Test Case 7: Query performance measurement
+    {
+        let safe_addr = ctx.test_accounts[0].public().to_address().to_hex();
 
-    assert!(
-        tokio::time::timeout(Duration::from_millis(200), stream.next())
-            .await
-            .is_err(),
-        "nothing is stored yet"
-    );
-    state.publish_event(allowance_update(safe(), HoprBalance::new_base(500)));
-    assert_eq!(
-        next_allowance(&mut stream).await?,
-        HoprBalance::new_base(500).to_string()
-    );
+        let start = Instant::now();
+        let allowance = query_safe_hopr_allowance(&ctx.schema, &safe_addr).await?;
+        let duration = start.elapsed();
+
+        if let Some(allowance_str) = allowance {
+            let _parsed =
+                HoprBalance::from_str(&allowance_str).expect("Allowance string should be valid HoprBalance format");
+        }
+
+        assert!(
+            duration < Duration::from_millis(10),
+            "Allowance query took too long: {:?}",
+            duration
+        );
+
+        println!("Allowance query completed in: {:?}", duration);
+    }
+
     Ok(())
 }

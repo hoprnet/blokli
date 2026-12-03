@@ -164,16 +164,6 @@ CREATE TABLE "hopr_node_safe_registration" (
     "registered_log_index" integer NOT NULL
 );
 
-CREATE TABLE "hopr_safe_channels_allowance" (
-    "id" integer NOT NULL PRIMARY KEY AUTOINCREMENT,
-    "hopr_safe_contract_id" integer NOT NULL UNIQUE,
-    "allowance" blob (32) NOT NULL,
-    "published_block" integer NOT NULL,
-    "published_tx_index" integer NOT NULL,
-    "published_log_index" integer NOT NULL,
-    FOREIGN KEY ("hopr_safe_contract_id") REFERENCES "hopr_safe_contract" ("id") ON DELETE CASCADE ON UPDATE CASCADE
-);
-
 CREATE TABLE "hopr_safe_contract" (
     "id" integer NOT NULL PRIMARY KEY AUTOINCREMENT,
     "address" blob (20) NOT NULL UNIQUE

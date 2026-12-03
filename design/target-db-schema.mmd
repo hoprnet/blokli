@@ -146,17 +146,6 @@ erDiagram
     }
     %% Unique constraint: UNIQUE(hopr_safe_contract_id) (one row per safe, position-guarded)
 
-    hopr_safe_channels_allowance {
-        int id PK "Primary key"
-        bigint hopr_safe_contract_id FK "Foreign key to hopr_safe_contract.id (NOT NULL, UNIQUE)"
-        binary(32) allowance "wxHOPR allowance of the Safe to the Channels contract, big-endian uint256 (NOT NULL)"
-        bigint published_block "Block of the last write (NOT NULL)"
-        bigint published_tx_index "Tx index of the last write; maximal for a snapshot read at the end of the block (NOT NULL)"
-        bigint published_log_index "Log index of the last write; maximal for a snapshot read at the end of the block (NOT NULL)"
-    }
-    %% One row per indexed Safe, position-guarded. Written by the Safe snapshot (RPC, pinned at a block) and by
-    %% live Approval logs of the Safe for the Channels contract; other spenders and unindexed Safes are not stored.
-
     hopr_safe_redeemed_stats {
         int id PK "Primary key"
         binary(20) safe_address "Safe contract address (40-character hex string in bytes, NOT NULL; part of unique (safe_address,node_address) pair)"
@@ -315,7 +304,6 @@ erDiagram
     account ||--o| hopr_safe_contract : "has 0 or 1"
     hopr_safe_contract ||--o{ hopr_safe_owner_state : "has current owner membership"
     hopr_safe_contract ||--o{ hopr_safe_threshold_state : "has current threshold"
-    hopr_safe_contract ||--o| hopr_safe_channels_allowance : "has current Channels allowance"
     hopr_safe_contract ||--o{ hopr_safe_redeemed_stats : "has 0 or more (one per safe/node pair)"
     channel ||--o{ channel_state : "has version history"
     service_type ||--o{ service_type_state : "has version history"

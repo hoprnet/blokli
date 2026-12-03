@@ -2,16 +2,10 @@
 
 use std::collections::HashMap;
 
-use hopr_types::primitive::{
-    prelude::{HoprBalance, IntoEndian},
-    primitives::Address,
-};
-use sea_orm::{ColumnTrait, ConnectionTrait, DbErr, EntityTrait, QueryFilter, QueryOrder};
+use hopr_types::primitive::primitives::Address;
+use sea_orm::{ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, QueryOrder};
 
-use crate::{
-    codegen::{hopr_safe_channels_allowance, hopr_safe_contract},
-    views::{safe_contract_current, safe_owner_current, safe_threshold_current},
-};
+use crate::views::{safe_contract_current, safe_owner_current, safe_threshold_current};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CurrentSafe {
@@ -167,50 +161,6 @@ where
         .into_iter()
         .filter_map(|row| Address::try_from(row.owner_address.as_slice()).ok())
         .collect())
-}
-
-/// Decodes the `allowance` column of `hopr_safe_channels_allowance` (a big-endian uint256).
-///
-/// # Errors
-///
-/// Returns an error when the stored value is not 32 bytes long.
-pub fn safe_channels_allowance_from_bytes(bytes: &[u8]) -> Result<HoprBalance, DbErr> {
-    let bytes: [u8; 32] = bytes
-        .try_into()
-        .map_err(|_| DbErr::Custom(format!("invalid allowance length: {}", bytes.len())))?;
-    Ok(HoprBalance::from_be_bytes(bytes))
-}
-
-/// The stored wxHOPR allowance of a Safe to the Channels contract.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SafeChannelsAllowance {
-    /// The Safe is not indexed.
-    NotIndexed,
-    /// The Safe is indexed, but its allowance has not been read yet.
-    NotRead,
-    /// The stored allowance.
-    Stored(HoprBalance),
-}
-
-/// Fetches the stored wxHOPR allowance of a Safe to the Channels contract.
-pub async fn fetch_safe_channels_allowance<C>(conn: &C, safe_address: &[u8]) -> Result<SafeChannelsAllowance, DbErr>
-where
-    C: ConnectionTrait,
-{
-    let Some((_, allowance)) = hopr_safe_contract::Entity::find()
-        .filter(hopr_safe_contract::Column::Address.eq(safe_address.to_vec()))
-        .find_also_related(hopr_safe_channels_allowance::Entity)
-        .one(conn)
-        .await?
-    else {
-        return Ok(SafeChannelsAllowance::NotIndexed);
-    };
-    match allowance {
-        Some(row) => Ok(SafeChannelsAllowance::Stored(safe_channels_allowance_from_bytes(
-            &row.allowance,
-        )?)),
-        None => Ok(SafeChannelsAllowance::NotRead),
-    }
 }
 
 pub async fn fetch_safe_owners_by_safe<C>(conn: &C) -> Result<HashMap<Vec<u8>, Vec<Address>>, sea_orm::DbErr>
