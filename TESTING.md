@@ -229,6 +229,22 @@ just quick
 just doc
 ```
 
+## Integration Stack Block Time and Finality
+
+The Anvil container started through `docker/blokli-anvil-entrypoint.sh` reads its block time from the `ANVIL_BLOCK_TIME` environment
+variable and defaults to `1` second. The entrypoint is used by the flake docker image and by the blokli-client integration stack, which
+passes the variable through, for example `ANVIL_BLOCK_TIME=2.5`. Anvil 1.10.1-nightly accepts a fractional `--block-time` (2.5 verified).
+
+`just system-test` does not honour the variable: the smoke stack in `tests/smoke/docker-compose.yml` starts Anvil with a hardcoded
+`--block-time 1` and bypasses the entrypoint.
+
+The default is unchanged, so runs that do not set the variable keep a 1 second block time.
+
+Finality and expected block time are fixed in code and do not follow `ANVIL_BLOCK_TIME` (`bloklid/src/network.rs`):
+
+- Finality is 1 confirmation on every network.
+- The expected block time of `AnvilLocalhost` is 1 second, so it differs from the real block time when `ANVIL_BLOCK_TIME` is changed.
+
 ## Troubleshooting
 
 ### Tests Failing Locally

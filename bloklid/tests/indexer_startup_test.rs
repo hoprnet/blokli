@@ -26,7 +26,7 @@ async fn persisted_halt_is_visible_before_indexer_start() -> anyhow::Result<()> 
             block_range_reprobe_interval: 0,
             channel_contract_deploy_block: 0,
             max_requests_per_sec: None,
-            expected_block_time: 5,
+            expected_block_time_ms: 5000,
         },
         ContractAddresses::default(),
         IndexerConfig::default(),
