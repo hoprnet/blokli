@@ -436,15 +436,13 @@ impl BlockWithLogs {
     }
 }
 
-/// Owners, threshold and Channels allowance of a Safe as read from the chain at a specific block.
+/// Owners and threshold of a Safe as read from the chain at a specific block.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SafeOwnersSnapshot {
     /// Current owners of the Safe (`getOwners()`).
     pub owners: Vec<Address>,
     /// Current signature threshold of the Safe (`getThreshold()`).
     pub threshold: u64,
-    /// wxHOPR allowance of the Safe to the Channels contract (`allowance(safe, channels)` on the token).
-    pub channels_allowance: HoprBalance,
 }
 
 /// Trait with RPC provider functionality required by the Indexer.
@@ -577,15 +575,13 @@ pub trait HoprIndexerRpcOperations {
         to_block: u64,
     ) -> Result<Vec<Log>>;
 
-    /// Reads `getOwners()` and `getThreshold()` of a Safe and its wxHOPR allowance to the Channels contract, all
-    /// pinned at `block`.
+    /// Reads `getOwners()` and `getThreshold()` of a Safe, both pinned at `block`.
     ///
-    /// All calls use the same block, so the result is a consistent view of the Safe
+    /// Both calls use the same block, so the result is a consistent view of the Safe
     /// as of the end of that block.
     async fn get_safe_owners_and_threshold(&self, safe_address: Address, block: u64) -> Result<SafeOwnersSnapshot>;
 
-    /// Reads owners, threshold and Channels allowance of several Safes pinned at `block`, one result per Safe in
-    /// input order.
+    /// Reads owners and threshold of several Safes pinned at `block`, one result per Safe in input order.
     ///
     /// Implementations may batch the reads (Multicall3). A failing Safe (not a Safe, reverting call)
     /// only fails its own entry; an error of the whole call (RPC failure, pruned state) is the outer

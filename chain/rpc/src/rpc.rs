@@ -18,7 +18,7 @@ use curvy_bindings::{
 use hopr_bindings::{
     exports::alloy::{
         contract::Error as AlloyContractError,
-        eips::{BlockId, BlockNumberOrTag},
+        eips::BlockNumberOrTag,
         primitives::{Address as AlloyAddress, FixedBytes, U256},
         providers::{
             Identity, PendingTransaction, Provider, ProviderBuilder, RootProvider,
@@ -782,22 +782,6 @@ impl<R: HttpRequestor + 'static + Clone> RpcOperations<R> {
                     AlloyAddress::from_hopr_address(owner),
                     AlloyAddress::from_hopr_address(spender),
                 )
-                .call()
-                .await?
-                .to_be_bytes::<32>(),
-        ))
-    }
-
-    /// Reads the wxHOPR allowance that `owner` grants to the Channels contract, pinned at `block`.
-    pub(crate) async fn get_channels_allowance_at(&self, owner: Address, block: u64) -> Result<HoprBalance> {
-        Ok(HoprBalance::from_be_bytes(
-            self.contract_instances
-                .token
-                .allowance(
-                    AlloyAddress::from_hopr_address(owner),
-                    AlloyAddress::from_hopr_address(self.cfg.contract_addrs.channels),
-                )
-                .block(BlockId::number(block))
                 .call()
                 .await?
                 .to_be_bytes::<32>(),

@@ -18,18 +18,15 @@ use async_stream::stream;
 use async_trait::async_trait;
 use blokli_chain_types::AlloyAddressExt;
 use futures::{Stream, StreamExt, stream::BoxStream};
-use hopr_bindings::{
-    exports::alloy::{
-        eips::{BlockId, eip2718::Encodable2718},
-        primitives::{Address as AlloyAddress, B256, Bytes, U256, address},
-        providers::Provider,
-        rpc::{
-            client::BatchRequest,
-            types::{Filter, Log as AlloyLog, Transaction as AlloyTransaction},
-        },
-        sol_types::SolCall,
+use hopr_bindings::exports::alloy::{
+    eips::{BlockId, eip2718::Encodable2718},
+    primitives::{Address as AlloyAddress, B256, Bytes, U256, address},
+    providers::Provider,
+    rpc::{
+        client::BatchRequest,
+        types::{Filter, Log as AlloyLog, Transaction as AlloyTransaction},
     },
-    hopr_token::HoprToken::allowanceCall,
+    sol_types::SolCall,
 };
 #[cfg(all(feature = "telemetry", not(test)))]
 use hopr_types::telemetry::SimpleGauge;
@@ -79,22 +76,15 @@ async fn wait_for_confirmed_tip(
     .is_err()
 }
 
-fn snapshot_from_returns(
-    owners_return: &[u8],
-    threshold_return: &[u8],
-    allowance_return: &[u8],
-) -> Result<SafeOwnersSnapshot> {
+fn snapshot_from_returns(owners_return: &[u8], threshold_return: &[u8]) -> Result<SafeOwnersSnapshot> {
     let owners = getOwnersCall::abi_decode_returns(owners_return)
         .map_err(|e| RpcError::Other(format!("cannot decode getOwners: {e}")))?;
     let threshold = getThresholdCall::abi_decode_returns(threshold_return)
         .map_err(|e| RpcError::Other(format!("cannot decode getThreshold: {e}")))?;
-    let allowance = allowanceCall::abi_decode_returns(allowance_return)
-        .map_err(|e| RpcError::Other(format!("cannot decode allowance: {e}")))?;
     Ok(SafeOwnersSnapshot {
         owners: owners.into_iter().map(|owner| owner.to_hopr_address()).collect(),
         threshold: u64::try_from(threshold)
             .map_err(|_| RpcError::Other(format!("Safe threshold {threshold} exceeds maximum u64 value")))?,
-        channels_allowance: HoprBalance::from_be_bytes(allowance.to_be_bytes::<32>()),
     })
 }
 
@@ -632,17 +622,14 @@ impl<R: HttpRequestor + 'static + Clone> HoprIndexerRpcOperations for RpcOperati
 
         let owners_call = safe_contract.getOwners().block(block_id);
         let threshold_call = safe_contract.getThreshold().block(block_id);
-        let (owners, threshold, channels_allowance) = futures::try_join!(
-            async { Ok::<_, RpcError>(owners_call.call().await?) },
-            async { Ok::<_, RpcError>(threshold_call.call().await?) },
-            self.get_channels_allowance_at(safe_address, block),
-        )?;
+        let (owners, threshold) = futures::try_join!(async { owners_call.call().await }, async {
+            threshold_call.call().await
+        })?;
 
         Ok(SafeOwnersSnapshot {
             owners: owners.into_iter().map(|owner| owner.to_hopr_address()).collect(),
             threshold: u64::try_from(threshold)
                 .map_err(|_| RpcError::Other(format!("Safe threshold {threshold} exceeds maximum u64 value")))?,
-            channels_allowance,
         })
     }
 
@@ -670,24 +657,11 @@ impl<R: HttpRequestor + 'static + Clone> HoprIndexerRpcOperations for RpcOperati
 
         let owners_call: Bytes = getOwnersCall {}.abi_encode().into();
         let threshold_call: Bytes = getThresholdCall {}.abi_encode().into();
-        let token = AlloyAddress::from_hopr_address(self.cfg.contract_addrs.token);
-        let channels = AlloyAddress::from_hopr_address(self.cfg.contract_addrs.channels);
         let calls = safe_addresses
             .iter()
             .flat_map(|safe_address| {
                 let target = AlloyAddress::from_hopr_address(*safe_address);
-                let allowance_call: Bytes = allowanceCall {
-                    holder: target,
-                    spender: channels,
-                }
-                .abi_encode()
-                .into();
-                [
-                    (target, owners_call.clone()),
-                    (target, threshold_call.clone()),
-                    (token, allowance_call),
-                ]
-                .map(|(target, call_data)| Multicall3::Call3 {
+                [owners_call.clone(), threshold_call.clone()].map(|call_data| Multicall3::Call3 {
                     target,
                     allowFailure: true,
                     callData: call_data,
@@ -700,28 +674,27 @@ impl<R: HttpRequestor + 'static + Clone> HoprIndexerRpcOperations for RpcOperati
             .block(BlockId::number(block))
             .call()
             .await?;
-        if results.len() != safe_addresses.len() * 3 {
+        if results.len() != safe_addresses.len() * 2 {
             return Err(RpcError::Other(format!(
                 "Multicall3 returned {} results for {} calls",
                 results.len(),
-                safe_addresses.len() * 3
+                safe_addresses.len() * 2
             )));
         }
 
-        // Three results per Safe, in call order: getOwners, getThreshold, then the token allowance.
+        // Two results per Safe, in call order: getOwners then getThreshold.
         let mut results = results.into_iter();
         let mut snapshots = Vec::with_capacity(safe_addresses.len());
         for index in 0..safe_addresses.len() {
-            let (Some(owners), Some(threshold), Some(allowance)) = (results.next(), results.next(), results.next())
-            else {
+            let (Some(owners), Some(threshold)) = (results.next(), results.next()) else {
                 break;
             };
-            snapshots.push(if owners.success && threshold.success && allowance.success {
-                snapshot_from_returns(&owners.returnData, &threshold.returnData, &allowance.returnData)
+            snapshots.push(if owners.success && threshold.success {
+                snapshot_from_returns(&owners.returnData, &threshold.returnData)
             } else {
                 Err(RpcError::MulticallFailure(
                     index,
-                    "getOwners, getThreshold or allowance reverted".to_string(),
+                    "getOwners or getThreshold reverted".to_string(),
                 ))
             });
         }
@@ -877,21 +850,15 @@ mod tests {
     use async_trait::async_trait;
     use blokli_chain_types::{AlloyAddressExt as _, ContractAddresses};
     use futures::StreamExt;
-    use hopr_bindings::{
-        exports::alloy::{
-            primitives::{Address as AlloyAddress, B256, Log as AlloyPrimitiveLog, LogData, U256 as TestU256},
-            rpc::{
-                client::ClientBuilder,
-                types::{Filter, Log as AlloyLog},
-            },
-            transports::http::ReqwestTransport,
+    use hopr_bindings::exports::alloy::{
+        primitives::{Address as AlloyAddress, B256, Log as AlloyPrimitiveLog, LogData, U256 as TestU256},
+        rpc::{
+            client::ClientBuilder,
+            types::{Filter, Log as AlloyLog},
         },
-        hopr_token::HoprToken::allowanceCall,
+        transports::http::ReqwestTransport,
     };
-    use hopr_types::{
-        crypto::prelude::Hash,
-        primitive::prelude::{Address, HoprBalance, IntoEndian},
-    };
+    use hopr_types::{crypto::prelude::Hash, primitive::prelude::Address};
     use serde_json::json;
     use tokio::{sync::watch, time::sleep};
     use url::Url;
@@ -1613,19 +1580,12 @@ mod tests {
         let owners_return = getOwnersCall::abi_encode_returns(&vec![owner]);
         let threshold_return = getThresholdCall::abi_encode_returns(&TestU256::from(2_u64));
 
-        let allowance_return = allowanceCall::abi_encode_returns(&TestU256::MAX);
-
-        let snapshot = snapshot_from_returns(&owners_return, &threshold_return, &allowance_return).expect("decodes");
+        let snapshot = snapshot_from_returns(&owners_return, &threshold_return).expect("decodes");
         assert_eq!(snapshot.owners, vec![owner.to_hopr_address()]);
         assert_eq!(snapshot.threshold, 2);
-        assert_eq!(
-            snapshot.channels_allowance,
-            HoprBalance::from_be_bytes(TestU256::MAX.to_be_bytes::<32>())
-        );
 
         // The empty return data of a reverted or non-Safe target does not decode.
-        assert!(snapshot_from_returns(&[], &threshold_return, &allowance_return).is_err());
-        assert!(snapshot_from_returns(&owners_return, &threshold_return, &[]).is_err());
+        assert!(snapshot_from_returns(&[], &threshold_return).is_err());
     }
 
     #[test]

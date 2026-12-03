@@ -132,7 +132,6 @@ where
 mod tests {
     use std::sync::Arc;
 
-    use async_broadcast::Receiver;
     use blokli_chain_rpc::{SafeOwnersSnapshot, errors::RpcError};
     use blokli_chain_types::AlloyAddressExt;
     use blokli_db::{
@@ -146,7 +145,7 @@ mod tests {
     };
     use hopr_types::{
         crypto::types::Hash,
-        primitive::prelude::{Address, HoprBalance, SerializableLog},
+        primitive::prelude::{Address, SerializableLog},
     };
     use mockall::predicate::*;
     use sea_orm::{ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter};
@@ -158,17 +157,6 @@ mod tests {
         traits::ChainLogHandler,
     };
 
-    /// Next event other than a Channels allowance update: storing a snapshot also stores the Safe's allowance
-    /// and announces it when it changed, which these tests do not look at.
-    fn try_recv_safe_event(receiver: &mut Receiver<Arc<IndexerEvent>>) -> Option<IndexerEvent> {
-        loop {
-            match try_recv_event(receiver) {
-                Some(IndexerEvent::SafeHoprAllowanceUpdated { .. }) => continue,
-                other => return other,
-            }
-        }
-    }
-
     fn snapshot_read(safe_address: Address, block: u64) -> SafeSnapshotRead {
         SafeSnapshotRead {
             safe_address,
@@ -176,7 +164,6 @@ mod tests {
             snapshot: SafeOwnersSnapshot {
                 owners: vec![random_address()],
                 threshold: 1,
-                channels_allowance: HoprBalance::zero(),
             },
         }
     }
@@ -251,21 +238,18 @@ mod tests {
         assert!(safe, "Safe should be created and verified");
 
         // The announcement waits for the owner snapshot: nothing is published (or returned) yet
-        assert!(
-            try_recv_safe_event(&mut event_rx).is_none(),
-            "SafeDeployed must be deferred"
-        );
+        assert!(try_recv_event(&mut event_rx).is_none(), "SafeDeployed must be deferred");
         assert_eq!(state.take_pending_safe_owner_snapshots(), vec![safe_address]);
 
         // Storing the snapshot announces the Safe, once
         store_safe_owner_snapshot(&db, &state, snapshot_read(safe_address, 100)).await;
-        match try_recv_safe_event(&mut event_rx).expect("Should receive event") {
+        match try_recv_event(&mut event_rx).expect("Should receive event") {
             IndexerEvent::SafeDeployed(addr) => assert_eq!(addr, safe_address),
             _ => panic!("Unexpected event type"),
         }
         store_safe_owner_snapshot(&db, &state, snapshot_read(safe_address, 101)).await;
         assert!(
-            try_recv_safe_event(&mut event_rx).is_none(),
+            try_recv_event(&mut event_rx).is_none(),
             "SafeDeployed is announced once"
         );
 
@@ -317,17 +301,17 @@ mod tests {
             .await?;
 
         assert!(
-            try_recv_safe_event(&mut event_rx).is_none(),
+            try_recv_event(&mut event_rx).is_none(),
             "SafeDeployed must wait for the first snapshot"
         );
 
         store_safe_owner_snapshot(&db, &state, snapshot_read(safe_address, 100)).await;
-        match try_recv_safe_event(&mut event_rx).expect("SafeDeployed is announced once the snapshot is stored") {
+        match try_recv_event(&mut event_rx).expect("SafeDeployed is announced once the snapshot is stored") {
             IndexerEvent::SafeDeployed(addr) => assert_eq!(addr, safe_address),
             _ => panic!("Unexpected event type"),
         }
         assert!(
-            try_recv_safe_event(&mut event_rx).is_none(),
+            try_recv_event(&mut event_rx).is_none(),
             "SafeDeployed is announced once"
         );
 
@@ -429,12 +413,9 @@ mod tests {
         assert!(safe_exists, "Safe should be created after first processing");
 
         // The first deployment defers its announcement until the owner snapshot is stored
-        assert!(
-            try_recv_safe_event(&mut event_rx).is_none(),
-            "SafeDeployed must be deferred"
-        );
+        assert!(try_recv_event(&mut event_rx).is_none(), "SafeDeployed must be deferred");
         store_safe_owner_snapshot(&db, &state, snapshot_read(safe_address, 100)).await;
-        let first_event = try_recv_safe_event(&mut event_rx).expect("Should receive first event");
+        let first_event = try_recv_event(&mut event_rx).expect("Should receive first event");
         match first_event {
             IndexerEvent::SafeDeployed(addr) => assert_eq!(addr, safe_address),
             _ => panic!("Unexpected event type"),
@@ -448,7 +429,7 @@ mod tests {
         assert!(still_exists, "Safe should still exist and verify correctly");
 
         // Verify second event published
-        let second_event = try_recv_safe_event(&mut event_rx).expect("Should receive second event");
+        let second_event = try_recv_event(&mut event_rx).expect("Should receive second event");
         match second_event {
             IndexerEvent::SafeDeployed(addr) => assert_eq!(addr, safe_address),
             _ => panic!("Unexpected event type"),

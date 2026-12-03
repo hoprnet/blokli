@@ -79,9 +79,9 @@ impl From<RedeemTicketDetailsInfo> for RedeemTicketDetails {
 
 /// Event type for the subscription event bus
 ///
-/// Represents contract updates that should be broadcast to subscribers.
-/// Events contain observed contract values or complete GraphQL data to avoid
-/// additional database queries per subscriber and to ensure temporal consistency.
+/// Represents changes to accounts, channels, and protocol parameters that should be broadcast to subscribers.
+/// Events contain complete GraphQL data to avoid additional database queries per subscriber
+/// and to ensure temporal consistency.
 ///
 /// The bus carries each event as an [`Arc`], so delivering it to a subscriber is a reference count
 /// increment; a subscriber clones only the payload it actually yields.
@@ -103,16 +103,8 @@ pub enum IndexerEvent {
     /// A new safe was deployed
     SafeDeployed(Address),
 
-    /// The stored wxHOPR allowance of an indexed Safe to the Channels contract changed.
-    ///
-    /// Published after the change is committed, from a live `Approval` log or from a Safe snapshot read
-    /// from the chain. The allowance is the absolute uint256 value, including reductions and zero.
-    SafeHoprAllowanceUpdated {
-        /// Indexed Safe that granted the allowance.
-        safe: Address,
-        /// Absolute allowance in wxHOPR base units.
-        allowance: HoprBalance,
-    },
+    /// A tracked Safe approved a new wxHOPR allowance (absolute value) for the Channels contract.
+    SafeHoprAllowanceUpdated { safe: Address, allowance: HoprBalance },
 
     /// Ticket parameters (price or winning probability) were updated
     ///

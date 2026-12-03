@@ -1,4 +1,4 @@
-//! Background refresh of Safe owners, thresholds and Channels allowances from the chain.
+//! Background refresh of Safe owners and thresholds from the chain.
 //!
 //! The refresh runs as its own task for the whole life of the indexer and performs RPC reads only: it
 //! never opens a database transaction or runs a query, so it cannot hold a database lock that block
@@ -25,21 +25,17 @@ use std::{
 };
 
 use blokli_chain_rpc::{HoprIndexerRpcOperations, SafeOwnersSnapshot};
-use blokli_db::{
-    errors::DbSqlError,
-    safe_allowance::{BlokliDbSafeAllowanceOperations, snapshot_position},
-    safe_history::BlokliDbSafeHistoryOperations,
-};
+use blokli_db::safe_history::BlokliDbSafeHistoryOperations;
 use futures::{SinkExt, StreamExt, channel::mpsc::Sender};
-use hopr_types::primitive::prelude::{Address, HoprBalance};
+use hopr_types::primitive::prelude::Address;
 #[cfg(all(feature = "telemetry", not(test)))]
 use hopr_types::telemetry::SimpleGauge;
 use tokio::time::Instant;
 use tracing::{debug, error, info, warn};
 
-use crate::{IndexerState, state::IndexerEvent, utils::AbortOnDrop};
+use crate::{IndexerState, utils::AbortOnDrop};
 
-/// Maximum number of Safes read in one batch (one Multicall3 call carries three sub-calls per Safe).
+/// Maximum number of Safes read in one batch (one Multicall3 call carries two sub-calls per Safe).
 pub(crate) const SAFE_SNAPSHOT_BATCH_SIZE: usize = 50;
 
 /// Maximum number of batches read concurrently.
@@ -341,51 +337,15 @@ where
     }
 }
 
-/// Stores the owners, threshold and Channels allowance of one snapshot in a single transaction.
-///
-/// Returns the new allowance when the stored allowance changed.
-async fn store_snapshot<Db>(
-    db: &Db,
-    safe_address: Address,
-    snapshot: SafeOwnersSnapshot,
-    block: u64,
-) -> Result<Option<HoprBalance>, DbSqlError>
-where
-    Db: BlokliDbSafeHistoryOperations + BlokliDbSafeAllowanceOperations + Sync,
-{
-    let tx = db.begin_transaction().await?;
-    db.apply_safe_owner_snapshot(
-        Some(&tx),
-        safe_address,
-        snapshot.owners,
-        snapshot.threshold.to_string(),
-        block,
-    )
-    .await?;
-    // The snapshot reflects the end of the block, so it is placed after every log of that block.
-    let changed = db
-        .set_safe_channels_allowance(
-            Some(&tx),
-            safe_address,
-            snapshot.channels_allowance,
-            snapshot_position(block),
-        )
-        .await?;
-    tx.commit().await?;
-    Ok(changed)
-}
-
-/// Stores a Safe snapshot read by the refresh task (called by the indexing loop, between blocks).
+/// Stores a Safe owner snapshot read by the refresh task (called by the indexing loop, between blocks).
 ///
 /// * A read pinned before an owner or threshold event that block processing handled since is dropped: it does not
 ///   contain the event, and the Safe is reported again to be read at a newer block.
 /// * A database error is logged and the Safe is reported again.
-/// * `apply_safe_owner_snapshot` itself ignores a snapshot older than the stored one, and the allowance is only written
-///   when it is newer than the stored one.
-/// * A changed Channels allowance is published as [`IndexerEvent::SafeHoprAllowanceUpdated`] after the commit.
+/// * `apply_safe_owner_snapshot` itself ignores a snapshot older than the stored one.
 pub(crate) async fn store_safe_owner_snapshot<Db>(db: &Db, state: &IndexerState, read: SafeSnapshotRead)
 where
-    Db: BlokliDbSafeHistoryOperations + BlokliDbSafeAllowanceOperations + Sync,
+    Db: BlokliDbSafeHistoryOperations + Sync,
 {
     let SafeSnapshotRead {
         safe_address,
@@ -402,18 +362,21 @@ where
         return;
     }
 
-    match store_snapshot(db, safe_address, snapshot, block).await {
-        Ok(changed) => {
+    match db
+        .apply_safe_owner_snapshot(
+            None,
+            safe_address,
+            snapshot.owners,
+            snapshot.threshold.to_string(),
+            block,
+        )
+        .await
+    {
+        Ok(()) => {
             state.clear_safe_owner_events_up_to(safe_address, block);
             state.mark_safe_owner_snapshot_synced(safe_address);
             update_pending_gauge(state);
             state.announce_safe_deployed_if_awaiting(safe_address);
-            if let Some(allowance) = changed {
-                state.publish_event(IndexerEvent::SafeHoprAllowanceUpdated {
-                    safe: safe_address,
-                    allowance,
-                });
-            }
         }
         Err(error) => {
             error!(%safe_address, %error, "failed to store Safe owner snapshot, retrying shortly");
