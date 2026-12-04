@@ -8,8 +8,8 @@ use async_stream::{stream, try_stream};
 use blokli_api_types::{
     Account, Channel, ChannelStateCursor, ChannelStatePosition, ChannelUpdate, CurvyCommittedNote,
     CurvyCommittedNullifier, CurvyEventPosition, CurvyPendingNote, OpenedChannelsGraphEntry, RedeemTicketDetails, Safe,
-    ServiceRegistryConfig, ServiceTypeUpdate, ServiceTypeUpdateKind, ServiceUpdate, ServiceUpdateKind,
-    TicketParameters, TokenValueString, Transaction, UInt64,
+    SafeHoprAllowance, ServiceRegistryConfig, ServiceTypeUpdate, ServiceTypeUpdateKind, ServiceUpdate,
+    ServiceUpdateKind, TicketParameters, TokenValueString, Transaction, UInt64,
 };
 use blokli_chain_api::transaction_store::{
     TransactionEvent, TransactionStatus as StoreTransactionStatus, TransactionStore,
@@ -18,6 +18,8 @@ use blokli_chain_indexer::{
     IndexerState,
     state::{IndexerEvent, RedeemTicketDetailsInfo},
 };
+use blokli_chain_rpc::{HoprIndexerRpcOperations, ReqwestClient, rpc::RpcOperations};
+use blokli_chain_types::ContractAddresses;
 use blokli_db_entity::{
     chain_info,
     chain_info::Entity as ChainInfoEntity,
@@ -63,6 +65,41 @@ use crate::{
     snapshot::{SnapshotLimiter, SnapshotPoint, SubscriptionSnapshots},
     validation::{parse_service_type, validate_eth_address},
 };
+
+/// The `initial` allowance of `safe`, then each different value approved by the Safe, until shutdown or bus closure.
+fn safe_allowance_stream(
+    safe: Address,
+    initial: impl Future<Output = Result<PrimitiveHoprBalance>> + Send + 'static,
+    mut events: Receiver<Arc<IndexerEvent>>,
+    mut shutdown: Receiver<()>,
+) -> impl Stream<Item = Result<PrimitiveHoprBalance>> {
+    try_stream! {
+        let mut last = initial.await?;
+        yield last;
+
+        loop {
+            let event = tokio::select! {
+                biased;
+                _ = shutdown.recv() => Ok(None),
+                event = events.recv() => match event {
+                    Ok(event) => Ok(Some(event)),
+                    Err(async_broadcast::RecvError::Closed) => Ok(None),
+                    Err(async_broadcast::RecvError::Overflowed(missed)) => {
+                        Err(errors::graphql_subscription_lagged_error("safeHoprApproval", missed))
+                    }
+                },
+            }?;
+            let Some(event) = event else { break };
+            if let IndexerEvent::SafeHoprAllowanceUpdated { safe: updated, allowance } = *event
+                && updated == safe
+                && allowance != last
+            {
+                last = allowance;
+                yield allowance;
+            }
+        }
+    }
+}
 
 /// Builds the error for a read that held the indexer's watermark lock for too long
 fn synchronized_read_timed_out(operation: &str) -> async_graphql::Error {
@@ -936,6 +973,43 @@ pub struct SubscriptionRoot;
 
 #[Subscription]
 impl SubscriptionRoot {
+    /// Subscribe to the wxHOPR allowance a Safe grants to the Channels contract.
+    ///
+    /// Emits the current allowance read from the chain, then each new value from the Safe's Approval logs. Every
+    /// value is absolute. The chain read can be ahead of the indexer, so an older value may follow it briefly.
+    /// Lag, a reorganization or indexer shutdown ends the stream; reconnect to read the current value again.
+    #[graphql(name = "safeHoprApproval")]
+    async fn safe_hopr_approval(
+        &self,
+        ctx: &Context<'_>,
+        #[graphql(desc = "Safe contract address (hexadecimal, with or without 0x prefix)")] address: String,
+    ) -> Result<impl Stream<Item = Result<SafeHoprAllowance>>> {
+        validate_eth_address(&address)
+            .map_err(|error| errors::graphql_error(errors::invalid_address_query_failed(error.message)))?;
+        let safe = Address::from_hex(&address)
+            .map_err(|error| errors::graphql_error(errors::invalid_address_query_failed(error.to_string())))?;
+        let channels = ctx.data::<ContractAddresses>()?.channels;
+        let rpc = ctx.data::<Arc<RpcOperations<ReqwestClient>>>()?.clone();
+        let indexer_state = ctx.data::<IndexerState>()?;
+        // Subscribe before the chain read, so no approval between the read and the first event is missed.
+        let events = indexer_state.subscribe_to_events();
+        let shutdown = indexer_state.subscribe_to_shutdown();
+
+        let initial = async move {
+            rpc.get_hopr_allowance(safe, channels)
+                .await
+                .map_err(|error| errors::graphql_error(errors::rpc_query_failed("query HOPR allowance", error)))
+        };
+        Ok(
+            safe_allowance_stream(safe, initial, events, shutdown).map(move |allowance| {
+                allowance.map(|allowance| SafeHoprAllowance {
+                    address: address.clone(),
+                    allowance: TokenValueString(allowance.to_string()),
+                })
+            }),
+        )
+    }
+
     /// Stream indexed Curvy `PendingNotes` entries with an optional historical phase.
     #[graphql(name = "curvyPendingNote")]
     async fn curvy_pending_note(
@@ -2748,6 +2822,49 @@ mod tests {
 
     use super::*;
     use crate::schema::GasMultiplier;
+
+    #[tokio::test]
+    async fn safe_allowance_stream_emits_the_initial_value_then_changes_of_that_safe() -> anyhow::Result<()> {
+        let safe = Address::from([0x5a; 20]);
+        let update = |safe, amount| {
+            Arc::new(IndexerEvent::SafeHoprAllowanceUpdated {
+                safe,
+                allowance: PrimitiveHoprBalance::new_base(amount),
+            })
+        };
+        let (events_tx, events) = broadcast(16);
+        let (shutdown_tx, shutdown) = broadcast(1);
+        let stream = safe_allowance_stream(
+            safe,
+            async { Ok(PrimitiveHoprBalance::new_base(100)) },
+            events,
+            shutdown,
+        );
+        pin_mut!(stream);
+
+        assert_eq!(
+            stream
+                .next()
+                .await
+                .transpose()
+                .map_err(|e| anyhow::anyhow!(e.message))?,
+            Some(PrimitiveHoprBalance::new_base(100))
+        );
+        events_tx.broadcast(update(Address::from([0x77; 20]), 1)).await?; // another Safe
+        events_tx.broadcast(update(safe, 100)).await?; // same value
+        events_tx.broadcast(update(safe, 62)).await?;
+        assert_eq!(
+            stream
+                .next()
+                .await
+                .transpose()
+                .map_err(|e| anyhow::anyhow!(e.message))?,
+            Some(PrimitiveHoprBalance::new_base(62))
+        );
+        shutdown_tx.broadcast(()).await?;
+        assert!(stream.next().await.is_none());
+        Ok(())
+    }
 
     // Dummy Query root
     #[derive(Default)]

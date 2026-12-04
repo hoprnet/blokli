@@ -15,6 +15,7 @@ use std::{
 use async_graphql::Schema;
 use blokli_api::{mutation::MutationRoot, query::QueryRoot, subscription::SubscriptionRoot};
 use blokli_chain_types::AlloyAddressExt;
+use futures::StreamExt;
 use hopr_bindings::exports::alloy::primitives::{Address as AlloyAddress, U256};
 use hopr_types::{
     crypto::keypairs::Keypair,
@@ -210,6 +211,30 @@ async fn test_allowance_api_integration() -> anyhow::Result<()> {
             HoprBalance::from_str(&allowance_str).expect("Allowance string should be valid HoprBalance format");
         let expected_allowance = HoprBalance::from_str("500 wxHOPR").unwrap();
         assert_eq!(parsed_allowance, expected_allowance, "Allowance mismatch");
+
+        // The subscription starts with the same chain read.
+        let first = ctx
+            .schema
+            .execute_stream(format!(
+                r#"subscription {{ safeHoprApproval(address: "{}") {{ address allowance }} }}"#,
+                safe_addr.to_hex()
+            ))
+            .next()
+            .await
+            .expect("subscription should emit the current allowance");
+        assert!(first.errors.is_empty(), "subscription errors: {:?}", first.errors);
+        assert_eq!(
+            first.data.into_json()?["safeHoprApproval"]["allowance"].as_str(),
+            Some(allowance_str.as_str())
+        );
+
+        let invalid = ctx
+            .schema
+            .execute_stream(r#"subscription { safeHoprApproval(address: "0xinvalid") { allowance } }"#)
+            .next()
+            .await
+            .expect("subscription should report the invalid address");
+        assert!(!invalid.errors.is_empty(), "an invalid address must be rejected");
     }
 
     // ========================================
