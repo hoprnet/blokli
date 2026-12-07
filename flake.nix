@@ -12,7 +12,7 @@
     nixpkgs.url = "github:NixOS/nixpkgs/release-26.11";
 
     # HOPR Nix library: Rust builders, dev shells, Docker images, and treefmt
-    nix-lib.url = "github:hoprnet/nix-lib/v2.0.0";
+    nix-lib.url = "github:hoprnet/nix-lib/v2.2.9";
 
     # Only used to pin the crane version nix-lib builds with (see follows below)
     crane.url = "github:ipetkov/crane";
