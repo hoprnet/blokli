@@ -4,7 +4,7 @@ description = "Implements the main HOPR chain interface"
 edition     = "2021"
 license     = "GPL-3.0-only"
 name        = "blokli-chain-api"
-version     = "0.7.2"
+version     = "0.7.3"
 
 [lib]
 crate-type = ["rlib"]
@@ -60,7 +60,7 @@ blokli-db          = { workspace = true, features = ["runtime-tokio"] }
 env_logger         = { workspace = true }
 insta              = { workspace = true, features = ["redactions", "yaml"] }
 rand               = { workspace = true }
-tokio              = { workspace = true }
+tokio              = { workspace = true, features = ["test-util"] }
 
 hopr-types = { workspace = true, features = [
   "chain",

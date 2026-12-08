@@ -11,6 +11,10 @@
 //!
 //! Tests can use this shared setup to ensure consistency and reduce maintenance burden.
 
+// Each test crate compiles this module on its own and uses only some of its helpers. `expect` cannot
+// replace `allow` here, because the lint fires in some test crates and not in others.
+#![allow(dead_code)]
+
 use std::{sync::Arc, time::Duration};
 
 use async_graphql::Schema;
@@ -20,8 +24,9 @@ use blokli_api::{
     mutation::MutationRoot,
     query::QueryRoot,
     readiness::ReadinessChecker,
-    schema::{GasFeeFloors, build_schema},
+    schema::{GasFeePolicy, build_schema},
     server::{ApiDatabases, build_app},
+    snapshot::SubscriptionSnapshots,
     subscription::SubscriptionRoot,
 };
 use blokli_chain_api::{
@@ -48,6 +53,9 @@ use hopr_types::crypto::keypairs::{ChainKeypair, Keypair};
 use migration::{Migrator, MigratorTrait};
 use sea_orm::DatabaseConnection;
 use tokio::task::AbortHandle;
+
+/// Service version injected into the API under test; deliberately unlike the blokli-api crate version.
+pub const TEST_APP_VERSION: &str = "0.0.0-test";
 
 /// Test environment configuration options
 #[derive(Debug, Clone)]
@@ -156,16 +164,18 @@ fn build_subscription_test_schema(
         db.conn(TargetDb::Logs).clone(),
         1,
         "test-network".to_string(),
+        TEST_APP_VERSION.to_string(),
         ContractAddresses::default(),
         1,
         3,
         1.0,
-        GasFeeFloors::default(),
+        GasFeePolicy::default(),
         indexer_state,
         transaction_executor,
         transaction_store,
         rpc_operations,
         readiness_checker,
+        SubscriptionSnapshots::default(),
         None,
     )
 }
@@ -301,16 +311,18 @@ pub async fn setup_test_environment(config: TestEnvironmentConfig) -> anyhow::Re
         db.clone(),
         chain_id,
         "test-network".to_string(),
+        TEST_APP_VERSION.to_string(),
         contract_addrs,
         config.expected_block_time.as_secs(),
         3, // Test finality value
         1.0,
-        GasFeeFloors::default(),
+        GasFeePolicy::default(),
         indexer_state,
         transaction_executor.clone(),
         transaction_store.clone(),
         rpc_operations.clone(),
         readiness_checker,
+        SubscriptionSnapshots::default(),
         None,
     );
 
@@ -379,6 +391,8 @@ pub struct HttpTestContext {
     pub rpc_operations: Arc<RpcOperations<ReqwestClient>>,
     /// In-memory transaction store used by the HTTP API
     pub transaction_store: Arc<TransactionStore>,
+    /// Shared indexer state, with the post-finality verification status
+    pub indexer_state: IndexerState,
 }
 
 /// Setup test environment for HTTP endpoint testing.
@@ -449,6 +463,7 @@ pub async fn setup_http_test_environment() -> anyhow::Result<HttpTestContext> {
     // Create API config with health settings
     let api_config = ApiConfig {
         playground_enabled: false,
+        app_version: TEST_APP_VERSION.to_string(),
         chain_id,
         contract_addresses: contract_addrs,
         sse_keepalive: SseKeepAliveConfig {
@@ -470,7 +485,7 @@ pub async fn setup_http_test_environment() -> anyhow::Result<HttpTestContext> {
         api_config,
         expected_block_time.as_secs(),
         3, // Test finality value
-        indexer_state,
+        indexer_state.clone(),
         transaction_executor,
         transaction_store.clone(),
         rpc_operations.clone(),
@@ -484,6 +499,7 @@ pub async fn setup_http_test_environment() -> anyhow::Result<HttpTestContext> {
         db,
         rpc_operations,
         transaction_store,
+        indexer_state,
     })
 }
 
@@ -612,10 +628,9 @@ pub async fn setup_transaction_test_environment_with_policy(
 
     let monitor_config = TransactionMonitorConfig {
         poll_interval,
-        timeout: Duration::from_secs(30),
+        unmined_timeout: Duration::from_secs(30),
         terminal_transaction_ttl: Duration::from_secs(24 * 60 * 60),
         max_terminal_transactions: 10_000,
-        per_transaction_delay: Duration::from_millis(10),
         request_timeout: Duration::from_secs(5),
         safe_inspection_timeout: Duration::from_secs(5),
         revert_reason_timeout: Duration::from_secs(5),
@@ -623,6 +638,7 @@ pub async fn setup_transaction_test_environment_with_policy(
         max_queued_trace_jobs: 8,
         max_concurrent_trace_jobs: 4,
         enable_revert_reason_tracing: true,
+        ..Default::default()
     };
 
     let transaction_monitor = Arc::new(TransactionMonitor::new(

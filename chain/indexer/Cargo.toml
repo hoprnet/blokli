@@ -6,7 +6,7 @@ homepage    = "https://hoprnet.org/"
 license     = "GPL-3.0"
 name        = "blokli-chain-indexer"
 repository  = "https://github.com/hoprnet/hoprnet"
-version     = "0.16.5"
+version     = "0.16.6"
 
 [lib]
 crate-type = ["rlib"]
@@ -34,11 +34,13 @@ lazy_static       = { workspace = true }
 multiaddr         = { workspace = true }
 reqwest           = { workspace = true, features = ["brotli", "json", "stream", "zstd"] }
 sea-orm           = { workspace = true }
+serde             = { workspace = true }
+sha2              = { workspace = true }
 smart-default     = { workspace = true }
 sysinfo           = { workspace = true }
 tempfile          = { workspace = true }
 thiserror         = { workspace = true }
-tokio             = { workspace = true, features = ["io-util"] }
+tokio             = { workspace = true, features = ["io-util", "rt"] }
 tracing           = { workspace = true }
 url               = { workspace = true }
 
@@ -82,3 +84,9 @@ hopr-types = { workspace = true, features = [
 [[bench]]
 harness = false
 name    = "event_bus"
+
+[lints.rust]
+# `tests/indexer_integration_test.rs` keeps its disabled tests behind this cfg until they are refactored.
+unexpected_cfgs = { level = "warn", check-cfg = [
+  "cfg(disabled_pending_refactor)",
+] }

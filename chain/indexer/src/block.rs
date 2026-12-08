@@ -1,23 +1,33 @@
 #[cfg(test)]
 use std::error::Error as StdError;
+#[cfg(test)]
+use std::sync::Mutex;
+#[cfg(all(feature = "telemetry", not(test)))]
+use std::time::{SystemTime, UNIX_EPOCH};
 use std::{
     collections::HashSet,
+    fmt::Display as FmtDisplay,
+    future::{Future, pending},
     path::Path,
+    result::Result as StdResult,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
+    time::{Duration, Instant},
 };
 
 use blokli_chain_rpc::{BlockWithLogs, FilterSet, HoprIndexerRpcOperations};
 use blokli_chain_types::AlloyAddressExt;
+#[cfg(test)]
+use blokli_db::api::errors::DbError;
 use blokli_db::{
     BlokliDbGeneralModelOperations, TargetDb, api::logs::BlokliDbLogOperations, info::BlokliDbInfoOperations,
-    safe_contracts::BlokliDbSafeContractOperations,
+    safe_contracts::BlokliDbSafeContractOperations, safe_history::BlokliDbSafeHistoryOperations,
 };
 use blokli_db_entity::{channel_state, prelude::ChannelState};
 use futures::{
-    StreamExt,
+    Stream, StreamExt,
     channel::mpsc::channel,
     future::{AbortHandle, abortable},
 };
@@ -28,7 +38,7 @@ use hopr_bindings::{
 #[cfg(all(feature = "telemetry", not(test)))]
 use hopr_types::primitive::prelude::ToHex;
 #[cfg(all(feature = "telemetry", not(test)))]
-use hopr_types::telemetry::{MultiGauge, SimpleGauge};
+use hopr_types::telemetry::{MultiGauge, MultiHistogram, SimpleGauge};
 use hopr_types::{
     crypto::types::Hash,
     primitive::prelude::{Address, SerializableLog},
@@ -36,21 +46,225 @@ use hopr_types::{
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, Condition, EntityTrait, QueryFilter, QueryOrder, strum::Display,
 };
+use tokio::time::sleep;
 use tracing::{debug, error, info, trace, warn};
 
 use crate::{
     IndexerConfig, IndexerState,
+    constants::topics,
     errors::{CoreEthereumIndexerError, Result},
     numeric::{u64_to_i64, u64_to_u32},
+    safe_owner_refresh::{
+        RefreshTimings, SAFE_SNAPSHOT_CONCURRENCY, SafeSnapshotRead, store_safe_owner_snapshot,
+        supervise_safe_owner_refresh,
+    },
     snapshot::{SnapshotInfo, SnapshotManager},
-    traits::ChainLogHandler,
+    traits::{ChainLogHandler, PrefetchedLogData},
+    utils::AbortOnDrop,
+    verification::{VerificationContext, run_verification},
 };
 
+/// Number of not-yet-committed blocks whose chain data the indexer fetches ahead of time.
+///
+/// Only the read-only RPC lookups overlap: blocks are still stored, processed and committed
+/// strictly in canonical order, one database transaction per block.
+const BLOCK_PREFETCH_DEPTH: usize = 4;
+
+/// Number of blocks behind the confirmed tip that still sample the head lag.
+#[cfg(any(feature = "telemetry", test))]
+const HEAD_LAG_SAMPLE_WINDOW: u64 = BLOCK_PREFETCH_DEPTH as u64;
+
+/// Attempts made to mark a committed block's logs as processed before giving up.
+///
+/// The block's handler transaction has already committed when the flags are written, so a failure
+/// here makes the next start replay the whole block. Writing the flags is idempotent and a short
+/// logs-database stall is by far the likeliest reason for it to fail, so it is retried first.
+const MARK_PROCESSED_ATTEMPTS: u32 = 5;
+
+/// Wait before the first retry of marking logs as processed; it doubles after every failure.
+const MARK_PROCESSED_INITIAL_BACKOFF: Duration = Duration::from_millis(200);
+
+/// Attempts made to update the indexed block after a block's writes have completed.
+///
+/// The writes have already committed when the marker is updated, so a failure leaves the watermark
+/// behind them and lets a snapshot cached before the block be reused after it. Updating the marker is
+/// idempotent, so it is retried before the failure is counted. The retries run while block
+/// processing holds the processing lock that synchronized API reads wait for, so these attempts and
+/// their backoff bound how long such a read can stall: five attempts with 200 ms, 400 ms, 800 ms and
+/// 1.6 s waits between them (3 s in total), plus whatever each attempt spends waiting for a pooled
+/// connection.
+const MARK_INDEXED_BLOCK_ATTEMPTS: u32 = 5;
+
+/// Wait before the first retry of the indexed-block update; it doubles after every failure.
+#[cfg(not(test))]
+const MARK_INDEXED_BLOCK_INITIAL_BACKOFF: Duration = Duration::from_millis(200);
+
+/// Test builds use a short wait so retry-exhaustion tests finish immediately.
+#[cfg(test)]
+const MARK_INDEXED_BLOCK_INITIAL_BACKOFF: Duration = Duration::from_millis(1);
+
+/// Runs `operation` until it succeeds, at most `attempts` times, waiting `initial_backoff` after
+/// the first failure and twice as long after each further one.
+async fn retry_with_backoff<T, E, F, Fut>(attempts: u32, initial_backoff: Duration, mut operation: F) -> StdResult<T, E>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = StdResult<T, E>>,
+    E: FmtDisplay,
+{
+    let mut backoff = initial_backoff;
+    let mut attempt = 1;
+
+    loop {
+        match operation().await {
+            Ok(value) => return Ok(value),
+            Err(error) if attempt >= attempts => return Err(error),
+            Err(error) => {
+                warn!(attempt, attempts, %error, ?backoff, "operation failed, retrying");
+                sleep(backoff).await;
+                backoff = backoff.saturating_mul(2);
+                attempt += 1;
+            }
+        }
+    }
+}
+
+/// Attempts made to list the Safes pending an owner snapshot when the continuous phase starts.
+const PENDING_SAFES_LOOKUP_ATTEMPTS: u32 = 5;
+
+/// Wait before the first retry of the pending Safes lookup; it doubles after every failure.
+const PENDING_SAFES_LOOKUP_INITIAL_BACKOFF: Duration = Duration::from_millis(500);
+
+/// Lists the Safes still missing an owner snapshot (retrying the lookup) and reports each to the refresh task.
+///
+/// Returns the number of Safes queued, or the last error once the attempts are used up.
+async fn queue_pending_safe_owner_snapshots<E, F, Fut>(
+    lookup: F,
+    state: &IndexerState,
+    attempts: u32,
+    initial_backoff: Duration,
+) -> StdResult<usize, E>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = StdResult<Vec<Address>, E>>,
+    E: FmtDisplay,
+{
+    let pending = retry_with_backoff(attempts, initial_backoff, lookup).await?;
+    let queued = pending.len();
+    for safe_address in pending {
+        state.mark_safe_owner_snapshot_pending(safe_address);
+    }
+    Ok(queued)
+}
+
+/// Parks the caller forever after post-finality verification found a mismatch.
+///
+/// If verification did not fail, the function returns at once. The flag is sticky, so a parked
+/// caller never continues. The wait never ends, so the process stays alive. The API continues to
+/// serve the indexed data until an operator restarts the daemon.
+async fn halt_if_verification_failed(indexer_state: &IndexerState, at_block: u64) {
+    if !indexer_state.verification_failed() {
+        return;
+    }
+
+    error!(
+        at_block,
+        "post-finality verification failed; restore or rebuild the index before resuming"
+    );
+    pending::<()>().await;
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Display)]
-enum LogFilterPhase {
+pub(crate) enum LogFilterPhase {
     HistoricalDiscovery,
-    HistoricalSafeBackfill,
     Continuous,
+}
+
+/// Builds the RPC log filter set for the given indexing phase.
+///
+/// # Errors
+///
+/// Returns an error when the database cannot read the Safe contract addresses.
+pub(crate) async fn generate_log_filters<U, Db>(db: &Db, logs_handler: &U, phase: LogFilterPhase) -> Result<FilterSet>
+where
+    U: ChainLogHandler,
+    Db: BlokliDbSafeContractOperations,
+{
+    let static_addresses = logs_handler.contract_addresses();
+    let addresses_no_token = static_addresses
+        .iter()
+        .copied()
+        .filter(|a| *a != logs_handler.contract_addresses_map().token)
+        .collect::<Vec<_>>();
+
+    let mut filter_base_addresses = vec![];
+    let mut filter_base_topics = vec![];
+
+    addresses_no_token.iter().for_each(|address| {
+        let topics = logs_handler.contract_address_topics(*address);
+        if !topics.is_empty() {
+            filter_base_addresses.push(AlloyAddress::from_hopr_address(*address));
+            filter_base_topics.extend(topics);
+        }
+    });
+
+    let filter_base = Filter::new()
+        .address(filter_base_addresses)
+        .event_signature(filter_base_topics);
+    let safe_addresses = db.get_safe_contract_addresses(None).await?;
+    let safe_filter = (!safe_addresses.is_empty()).then(|| {
+        Filter::new()
+            .address(
+                safe_addresses
+                    .iter()
+                    .copied()
+                    .map(AlloyAddress::from_hopr_address)
+                    .collect::<Vec<_>>(),
+            )
+            .event_signature(topics::safe_contract())
+    });
+    let filter_token_approval = (!safe_addresses.is_empty()).then(|| {
+        Filter::new()
+            .address(AlloyAddress::from_hopr_address(
+                logs_handler.contract_addresses_map().token,
+            ))
+            .event_signature(Approval::SIGNATURE_HASH)
+            .topic1(
+                safe_addresses
+                    .iter()
+                    .copied()
+                    .map(AlloyAddress::from_hopr_address)
+                    .map(|address| address.into_word())
+                    .collect::<Vec<_>>(),
+            )
+    });
+
+    match phase {
+        LogFilterPhase::HistoricalDiscovery => Ok(FilterSet {
+            all: vec![filter_base.clone()],
+            token: vec![],
+            no_token: vec![filter_base],
+        }),
+        LogFilterPhase::Continuous => {
+            let mut all_filters = vec![filter_base.clone()];
+            if let Some(filter_safe_contract) = safe_filter.clone() {
+                all_filters.push(filter_safe_contract);
+            }
+            if let Some(filter_token_approval) = filter_token_approval.clone() {
+                all_filters.push(filter_token_approval);
+            }
+
+            let mut no_token_filters = vec![filter_base];
+            if let Some(filter_safe_contract) = safe_filter {
+                no_token_filters.push(filter_safe_contract);
+            }
+
+            Ok(FilterSet {
+                all: all_filters,
+                token: filter_token_approval.into_iter().collect(),
+                no_token: no_token_filters,
+            })
+        }
+    }
 }
 
 #[cfg(all(feature = "telemetry", not(test)))]
@@ -77,7 +291,26 @@ lazy_static::lazy_static! {
             "Current data source of the Indexer",
             &["source"],
     ).inspect_err(|error| error!(%error, metric = "blokli_indexer_data_source", "failed to register telemetry metric")).ok();
+    static ref METRIC_INDEXER_HEAD_LAG_SECONDS: Option<SimpleGauge> =
+        SimpleGauge::new(
+            "blokli_indexer_head_lag_seconds",
+            "Seconds from block timestamp to commit, sampled near the confirmed tip when the timestamp is cached",
+    ).inspect_err(|error| error!(%error, metric = "blokli_indexer_head_lag_seconds", "failed to register telemetry metric")).ok();
 
+
+    /// Wall-clock time the indexer spends in each per-block step.
+    ///
+    /// The historical phases run these steps sequentially, so `rate(..._sum[5m])` per step reads
+    /// as the fraction of wall-clock time that step accounts for. Comparing it against
+    /// `blokli_rpc_call_time_sec` shows whether a sync is bound by the RPC endpoint or by the
+    /// database.
+    static ref METRIC_INDEXER_BLOCK_STEP_TIME: Option<MultiHistogram> =
+        MultiHistogram::new(
+            "blokli_indexer_block_step_time_sec",
+            "Wall-clock time spent per block in each indexing step",
+            vec![0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 5.0],
+            &["step"]
+    ).inspect_err(|error| error!(%error, metric = "blokli_indexer_block_step_time_sec", "failed to register telemetry metric")).ok();
 }
 
 /// Information about a detected blockchain reorganization.
@@ -91,6 +324,83 @@ pub struct ReorgInfo {
     pub removed_log_count: usize,
 }
 
+/// Returns whether a committed block is close enough to the confirmed tip to sample the head lag.
+///
+/// While the indexer works through a backlog, the confirmed tip is far ahead of the committed
+/// block. Only blocks inside the prefetch window of the confirmed tip measure the live head lag.
+#[cfg(any(feature = "telemetry", test))]
+fn is_near_confirmed_tip(confirmed: u64, block_id: u64) -> bool {
+    confirmed.saturating_sub(block_id) <= HEAD_LAG_SAMPLE_WINDOW
+}
+
+/// Samples the head lag of a committed block when the block is near the confirmed tip.
+///
+/// The gauge changes only when it is registered. If a cache entry is missing, the gauge does not
+/// change.
+#[cfg(feature = "telemetry")]
+fn maybe_record_head_lag<T>(rpc: &T, block_id: u64)
+where
+    T: HoprIndexerRpcOperations + Sync,
+{
+    if !rpc
+        .cached_confirmed_block()
+        .is_some_and(|confirmed| is_near_confirmed_tip(confirmed, block_id))
+    {
+        return;
+    }
+
+    #[cfg(not(test))]
+    let observed_at_secs = match SystemTime::now().duration_since(UNIX_EPOCH) {
+        Ok(now) => now.as_secs(),
+        Err(error) => {
+            debug!(%error, block_id, "failed to read the wall clock for the head lag sample");
+            return;
+        }
+    };
+
+    #[cfg(test)]
+    let observed_at_secs = 0;
+
+    record_indexer_head_lag(rpc.cached_header_timestamp(block_id), observed_at_secs);
+}
+
+/// Skips the head lag sample in builds without telemetry.
+///
+/// These builds have no gauge, so the function makes no RPC call.
+#[cfg(not(feature = "telemetry"))]
+fn maybe_record_head_lag<T>(_rpc: &T, _block_id: u64)
+where
+    T: HoprIndexerRpcOperations + Sync,
+{
+}
+
+/// Records the head lag of a block that the indexer just committed.
+///
+/// The sample comes after the writes of the block, so it includes the time that the indexer
+/// spent on the block. The lag is the wall-clock time minus the header timestamp of the committed
+/// block. The caller reads the wall-clock time before the header lookup.
+#[cfg(feature = "telemetry")]
+fn record_indexer_head_lag(header_timestamp: Option<u64>, observed_at_secs: u64) {
+    #[cfg(not(test))]
+    if let (Some(metric), Some(header_timestamp)) = (METRIC_INDEXER_HEAD_LAG_SECONDS.as_ref(), header_timestamp) {
+        metric.set(observed_at_secs.saturating_sub(header_timestamp) as f64);
+    }
+
+    #[cfg(test)]
+    let _ = (header_timestamp, observed_at_secs);
+}
+
+/// Records how long one per-block indexing step took.
+///
+/// Steps are recorded separately so a sync can be attributed to the database (`store`, `load`,
+/// `process`) or, by comparison with `blokli_rpc_call_time_sec`, to the RPC endpoint.
+fn record_block_step(_step: &str, _started: Instant) {
+    #[cfg(all(feature = "telemetry", not(test)))]
+    if let Some(metric) = METRIC_INDEXER_BLOCK_STEP_TIME.as_ref() {
+        metric.observe(&[_step], _started.elapsed().as_secs_f64());
+    }
+}
+
 #[cfg(any(test, feature = "telemetry"))]
 fn checksum_low_32_bits(checksum_hash: &Hash) -> u32 {
     let checksum_bytes: &[u8] = checksum_hash.as_ref();
@@ -98,6 +408,80 @@ fn checksum_low_32_bits(checksum_hash: &Hash) -> u32 {
         .get(checksum_bytes.len().saturating_sub(4)..)
         .and_then(|bytes| bytes.try_into().ok())
         .map(u32::from_be_bytes)
+        .unwrap_or_default()
+}
+
+/// Attempts made at a read that precedes a block's writes before giving up.
+///
+/// Repeating such a read cannot apply anything twice, and it lets indexing ride out a short
+/// database outage - a failover, a momentarily exhausted connection pool - instead of ending the
+/// process. The retries run while block processing holds the processing lock that synchronized API
+/// reads wait for, so these attempts and their backoff bound how long such a read can stall: four
+/// attempts with 500 ms, 1 s and 2 s waits between them (3.5 s in total), plus whatever each
+/// attempt spends waiting for a pooled connection.
+const PRE_WRITE_READ_ATTEMPTS: u32 = 4;
+
+/// Wait before the first retry of a failed pre-write read; it doubles after every failure.
+#[cfg(not(test))]
+const PRE_WRITE_READ_INITIAL_BACKOFF: Duration = Duration::from_millis(500);
+
+/// Test builds use a short wait so retry-exhaustion tests finish immediately.
+#[cfg(test)]
+const PRE_WRITE_READ_INITIAL_BACKOFF: Duration = Duration::from_millis(1);
+
+#[cfg(test)]
+static PRE_WRITE_READ_FAILURES: Mutex<Vec<(u64, u32)>> = Mutex::new(Vec::new());
+#[cfg(test)]
+static PRE_WRITE_READ_COUNTS: Mutex<Vec<(u64, u32)>> = Mutex::new(Vec::new());
+
+/// Makes the next `failures` processed-log reads of `block_id` fail.
+#[cfg(test)]
+fn inject_pre_write_read_failures(block_id: u64, failures: u32) {
+    let mut injected = PRE_WRITE_READ_FAILURES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    match injected.iter_mut().find(|(block, _)| *block == block_id) {
+        Some((_, remaining)) => *remaining = failures,
+        None => injected.push((block_id, failures)),
+    }
+}
+
+/// Consumes one injected failure for `block_id`, if any is left.
+#[cfg(test)]
+fn take_pre_write_read_failure(block_id: u64) -> bool {
+    let mut injected = PRE_WRITE_READ_FAILURES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    match injected.iter_mut().find(|(block, _)| *block == block_id) {
+        Some((_, remaining)) if *remaining > 0 => {
+            *remaining -= 1;
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Counts one processed-log read attempt for `block_id`.
+#[cfg(test)]
+fn record_pre_write_read_attempt(block_id: u64) {
+    let mut counts = PRE_WRITE_READ_COUNTS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    match counts.iter_mut().find(|(block, _)| *block == block_id) {
+        Some((_, attempts)) => *attempts += 1,
+        None => counts.push((block_id, 1)),
+    }
+}
+
+/// Returns how often the processed-log read of `block_id` was attempted.
+#[cfg(test)]
+fn pre_write_read_attempts(block_id: u64) -> u32 {
+    PRE_WRITE_READ_COUNTS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .iter()
+        .find(|(block, _)| *block == block_id)
+        .map(|(_, attempts)| *attempts)
         .unwrap_or_default()
 }
 
@@ -123,6 +507,7 @@ where
         + BlokliDbInfoOperations
         + BlokliDbLogOperations
         + BlokliDbSafeContractOperations
+        + BlokliDbSafeHistoryOperations
         + Clone
         + Send
         + Sync
@@ -146,6 +531,7 @@ where
         + BlokliDbInfoOperations
         + BlokliDbLogOperations
         + BlokliDbSafeContractOperations
+        + BlokliDbSafeHistoryOperations
         + Clone
         + Send
         + Sync
@@ -176,6 +562,7 @@ where
             + BlokliDbInfoOperations
             + BlokliDbLogOperations
             + BlokliDbSafeContractOperations
+            + BlokliDbSafeHistoryOperations
             + Clone
             + Send
             + Sync
@@ -188,6 +575,18 @@ where
         }
 
         info!("Starting chain indexing");
+
+        // If a mismatch is not resolved, do not start fast sync or historical replay. This also
+        // applies when verification is now disabled. Return normally so that the daemon can serve
+        // /readyz.
+        if let Some(from) = self.db.verification_failed_at().await? {
+            self.indexer_state.mark_verification_failed();
+            error!(
+                from,
+                "index halted by post-finality verification; restore or rebuild the index"
+            );
+            return Ok(AbortHandle::new_pair().0);
+        }
 
         let rpc = self
             .rpc
@@ -369,8 +768,45 @@ where
 
         info!(next_block_to_process, "Indexer start point");
 
+        let last_indexed_at_startup = u64::from(self.db.get_indexer_state_info(None).await?.latest_block_number);
+
         let indexer_state = self.indexer_state.clone();
+        let tip_updates = if self.cfg.verify_finalized {
+            rpc.subscribe_tip()
+        } else {
+            info!("post-finality verification is disabled by configuration");
+            None
+        };
+        // The indexer never indexes blocks below the configured start, so verification never checks them.
+        let verification_floor = self.cfg.start_block_number.saturating_sub(1);
+        let verification_db = db.clone();
+        let verification_handler = logs_handler.clone();
+        let verification_state = indexer_state.clone();
         let (indexing_process, indexing_abort_handle) = abortable(async move {
+            // The verification task, the indexing loop and the Safe owner refresh task share this client.
+            let rpc = Arc::new(rpc);
+            let verification_guard = tip_updates.map(|tip_updates| {
+                let rpc_for_verification = rpc.clone();
+                AbortOnDrop(tokio::spawn(async move {
+                    run_verification(
+                        tip_updates,
+                        rpc_for_verification.as_ref(),
+                        VerificationContext {
+                            db: verification_db,
+                            logs_handler: verification_handler,
+                            indexer_state: verification_state,
+                            last_indexed_at_startup,
+                            floor: verification_floor,
+                            round_updates: None,
+                        },
+                    )
+                    .await;
+                }))
+            });
+            if verification_guard.is_none() {
+                debug!("chain tip tracking is unavailable, post-finality verification is off");
+            }
+
             // Update the chain head once again
             debug!("Updating chain head at indexer startup");
             let historical_sync_head = Self::update_chain_head(&rpc, chain_head.clone()).await;
@@ -383,7 +819,6 @@ where
                 }
                 if let Some(metric) = METRIC_INDEXER_SYNC_PROGRESS.as_ref() {
                     metric.set(&[&LogFilterPhase::HistoricalDiscovery.to_string()], 0.0);
-                    metric.set(&[&LogFilterPhase::HistoricalSafeBackfill.to_string()], 0.0);
                     metric.set(&[&LogFilterPhase::Continuous.to_string()], 0.0);
                 }
             }
@@ -406,7 +841,7 @@ where
                 info!(
                     start_block = stream_start_block,
                     end_block = historical_sync_head,
-                    "Starting historical discovery phase without Safe log filters"
+                    "Starting historical discovery phase (Safe discovery only, no Safe log filters)"
                 );
                 if let Err(error) = Self::run_historical_phase(
                     &rpc,
@@ -417,7 +852,6 @@ where
                     historical_sync_head,
                     LogFilterPhase::HistoricalDiscovery,
                     "discover-safes",
-                    self.cfg.enable_safe_indexing,
                 )
                 .await
                 {
@@ -425,27 +859,11 @@ where
                     return;
                 }
 
-                info!(
-                    start_block = stream_start_block,
-                    end_block = historical_sync_head,
-                    "Starting historical Safe backfill phase for discovered Safes"
-                );
-                if let Err(error) = Self::run_historical_phase(
-                    &rpc,
-                    &db,
-                    &logs_handler,
-                    &indexer_state,
-                    stream_start_block,
-                    historical_sync_head,
-                    LogFilterPhase::HistoricalSafeBackfill,
-                    "backfill-safe-logs",
-                    self.cfg.enable_safe_indexing,
-                )
-                .await
-                {
-                    error!(%error, "historical Safe backfill phase failed");
-                    return;
+                if indexer_state.verification_failed() {
+                    let _ = tx.try_send(());
+                    halt_if_verification_failed(&indexer_state, historical_sync_head).await;
                 }
+
                 let checksum = match db.update_logs_checksums().await {
                     Ok(checksum) => checksum,
                     Err(error) => {
@@ -468,6 +886,7 @@ where
             }
 
             is_synced.store(true, Ordering::Relaxed);
+
             if let Err(error) = tx.try_send(()) {
                 error!(%error, "failed to notify about achieving indexer synchronization")
             }
@@ -477,41 +896,123 @@ where
             }
             let mut safe_filter_epoch = indexer_state.safe_filter_epoch();
 
+            // Owners and threshold come from the chain. The refresh runs as its own task and only performs
+            // RPC reads; this loop lists the pending Safes, stores the results between blocks and reports
+            // Safes that need another read (see `safe_owner_refresh`). The task lives as long as this one.
+            let refresh_goal_block = stream_start_block.saturating_sub(1);
+            let latest_processed_block = Arc::new(AtomicU64::new(refresh_goal_block));
+            let (snapshot_tx, mut snapshot_rx) = channel::<SafeSnapshotRead>(SAFE_SNAPSHOT_CONCURRENCY * 2);
+            // The lookup of the Safes to refresh is retried; if it keeps failing the phase fails below, because
+            // nothing rescans later and Safes whose owners changed during downtime would stay stale.
+            let mut startup_failure: Option<String> = None;
+            let mut owner_refresh_guard = {
+                match queue_pending_safe_owner_snapshots(
+                    || db.get_safes_pending_owner_snapshot(None, refresh_goal_block),
+                    &indexer_state,
+                    PENDING_SAFES_LOOKUP_ATTEMPTS,
+                    PENDING_SAFES_LOOKUP_INITIAL_BACKOFF,
+                )
+                .await
+                {
+                    Ok(queued) => {
+                        info!(
+                            safes = queued,
+                            snapshot_block = refresh_goal_block,
+                            "Safes pending an owner snapshot"
+                        );
+                        Some(AbortOnDrop(tokio::spawn(supervise_safe_owner_refresh(
+                            rpc.clone(),
+                            indexer_state.clone(),
+                            latest_processed_block.clone(),
+                            snapshot_tx,
+                            RefreshTimings::default(),
+                        ))))
+                    }
+                    Err(error) => {
+                        startup_failure = Some(format!("failed to list Safes pending an owner snapshot: {error}"));
+                        None
+                    }
+                }
+            };
+
             // Reason why the continuous phase stopped, if it stopped because of a failure.
             // A failure here must not leave the process running without an indexer, so it is
             // funnelled into the same termination handling as an exhausted event stream.
             let termination_reason: Option<String> = 'stream_refresh: loop {
-                let log_filters = match Self::generate_log_filters(
-                    &db,
-                    &logs_handler,
-                    LogFilterPhase::Continuous,
-                    self.cfg.enable_safe_indexing,
-                )
-                .await
+                if let Some(reason) = startup_failure.take() {
+                    break 'stream_refresh Some(reason);
+                }
+                let log_filters = match Self::generate_log_filters(&db, &logs_handler, LogFilterPhase::Continuous).await
                 {
                     Ok(log_filters) => log_filters,
                     Err(error) => {
                         break 'stream_refresh Some(format!("failed to construct continuous log filters: {error}"));
                     }
                 };
-                let mut event_stream = match rpc.try_stream_logs(stream_start_block, log_filters, true) {
-                    Ok(event_stream) => event_stream,
+                let block_stream = match rpc.try_stream_logs(stream_start_block, log_filters, true) {
+                    Ok(block_stream) => block_stream,
                     Err(error) => {
                         break 'stream_refresh Some(format!("failed to construct continuous block stream: {error}"));
                     }
                 };
+                let mut event_stream = Box::pin(Self::prefetch_block_data(&logs_handler, block_stream, true));
 
-                while let Some(block) = event_stream.next().await {
+                loop {
+                    if indexer_state.verification_failed() {
+                        // Dropping the guard aborts the Safe owner refresh task.
+                        drop(owner_refresh_guard.take());
+                        halt_if_verification_failed(&indexer_state, stream_start_block).await;
+                    }
+
+                    let (block, prefetched) = tokio::select! {
+                        item = event_stream.next() => match item {
+                            Some(item) => item,
+                            None => break,
+                        },
+                        read = snapshot_rx.next() => {
+                            match read {
+                                Some(read) => store_safe_owner_snapshot(&db, &indexer_state, read).await,
+                                // The supervisor only ends when it gave up restarting the task. Without the
+                                // refresh, Safes would silently keep missing owners: fail like any other
+                                // unrecoverable indexer failure.
+                                None => {
+                                    error!("Safe owner refresh task has stopped");
+                                    break 'stream_refresh Some("the Safe owner refresh task has stopped".into());
+                                }
+                            }
+                            continue;
+                        }
+                    };
+
+                    let store_started = Instant::now();
                     if let Err(error) = Self::store_block_logs(&db, &logs_handler, &block).await {
                         break 'stream_refresh Some(format!(
                             "failed to store logs of live block {}: {error}",
                             block.block_id
                         ));
                     }
+                    record_block_step("store", store_started);
 
-                    Self::process_block(&db, &logs_handler, block.clone(), false, true, &indexer_state, true).await;
+                    let process_started = Instant::now();
+                    let processed = Self::process_block(
+                        &db,
+                        &logs_handler,
+                        block.clone(),
+                        false,
+                        true,
+                        &indexer_state,
+                        true,
+                        prefetched,
+                    )
+                    .await;
+                    record_block_step("process", process_started);
+
+                    if processed.is_some() {
+                        maybe_record_head_lag(rpc.as_ref(), block.block_id);
+                    }
 
                     stream_start_block = block.block_id.saturating_add(1);
+                    latest_processed_block.store(block.block_id, Ordering::Relaxed);
 
                     let latest_safe_filter_epoch = indexer_state.safe_filter_epoch();
                     if latest_safe_filter_epoch != safe_filter_epoch {
@@ -625,93 +1126,33 @@ where
     /// * `all` contains every active filter.
     /// * `token` contains owner-filtered token Approval filters.
     /// * `no_token` contains non-token filters for historical discovery.
-    async fn generate_log_filters(
-        db: &Db,
-        logs_handler: &U,
-        phase: LogFilterPhase,
-        enable_safe_indexing: bool,
-    ) -> Result<FilterSet> {
-        let static_addresses = logs_handler.contract_addresses();
-        let addresses_no_token = static_addresses
-            .iter()
-            .copied()
-            .filter(|a| *a != logs_handler.contract_addresses_map().token)
-            .collect::<Vec<_>>();
+    async fn generate_log_filters(db: &Db, logs_handler: &U, phase: LogFilterPhase) -> Result<FilterSet> {
+        generate_log_filters(db, logs_handler, phase).await
+    }
 
-        let mut filter_base_addresses = vec![];
-        let mut filter_base_topics = vec![];
-
-        addresses_no_token.iter().for_each(|address| {
-            let topics = logs_handler.contract_address_topics(*address);
-            if !topics.is_empty() {
-                filter_base_addresses.push(AlloyAddress::from_hopr_address(*address));
-                filter_base_topics.extend(topics);
-            }
-        });
-
-        let filter_base = Filter::new()
-            .address(filter_base_addresses)
-            .event_signature(filter_base_topics);
-        let safe_addresses = db.get_safe_contract_addresses(None).await?;
-        let safe_filter = (enable_safe_indexing && !safe_addresses.is_empty()).then(|| {
-            Filter::new()
-                .address(
-                    safe_addresses
-                        .iter()
-                        .copied()
-                        .map(AlloyAddress::from_hopr_address)
-                        .collect::<Vec<_>>(),
-                )
-                .event_signature(crate::constants::topics::safe_contract())
-        });
-        let filter_token_approval = (!safe_addresses.is_empty()).then(|| {
-            Filter::new()
-                .address(AlloyAddress::from_hopr_address(
-                    logs_handler.contract_addresses_map().token,
-                ))
-                .event_signature(Approval::SIGNATURE_HASH)
-                .topic1(
-                    safe_addresses
-                        .iter()
-                        .copied()
-                        .map(AlloyAddress::from_hopr_address)
-                        .map(|address| address.into_word())
-                        .collect::<Vec<_>>(),
-                )
-        });
-
-        match phase {
-            LogFilterPhase::HistoricalDiscovery => Ok(FilterSet {
-                all: vec![filter_base.clone()],
-                token: vec![],
-                no_token: vec![filter_base],
-            }),
-            LogFilterPhase::HistoricalSafeBackfill => Ok(FilterSet {
-                all: safe_filter.clone().into_iter().collect(),
-                token: vec![],
-                no_token: safe_filter.into_iter().collect(),
-            }),
-            LogFilterPhase::Continuous => {
-                let mut all_filters = vec![filter_base.clone()];
-                if let Some(filter_safe_contract) = safe_filter.clone() {
-                    all_filters.push(filter_safe_contract);
-                }
-                if let Some(filter_token_approval) = filter_token_approval.clone() {
-                    all_filters.push(filter_token_approval);
-                }
-
-                let mut no_token_filters = vec![filter_base];
-                if let Some(filter_safe_contract) = safe_filter {
-                    no_token_filters.push(filter_safe_contract);
-                }
-
-                Ok(FilterSet {
-                    all: all_filters,
-                    token: filter_token_approval.into_iter().collect(),
-                    no_token: no_token_filters,
-                })
-            }
-        }
+    /// Wraps a stream of blocks so that each block's chain data is fetched ahead of its turn.
+    ///
+    /// Up to [`BLOCK_PREFETCH_DEPTH`] blocks are pre-fetched concurrently, but items are yielded
+    /// strictly in stream order. Only the read-only RPC lookups are pipelined: the consumer still
+    /// stores, processes and commits one block at a time, in canonical order, each in its own
+    /// database transaction. Reorg detection, failure handling and ordering are therefore
+    /// unaffected — a pre-fetch that fails simply yields no entry and is retried inline.
+    fn prefetch_block_data<'a, S>(
+        logs_handler: &'a U,
+        blocks: S,
+        is_synced: bool,
+    ) -> impl Stream<Item = (BlockWithLogs, PrefetchedLogData)> + 'a
+    where
+        S: Stream<Item = BlockWithLogs> + 'a,
+        U: ChainLogHandler,
+    {
+        blocks
+            .map(move |block| async move {
+                let logs = block.logs.iter().cloned().collect::<Vec<_>>();
+                let prefetched = logs_handler.prefetch_log_data(&logs, is_synced).await;
+                (block, prefetched)
+            })
+            .buffered(BLOCK_PREFETCH_DEPTH)
     }
 
     /// Processes a block by its ID.
@@ -739,6 +1180,7 @@ where
         U: ChainLogHandler + 'static,
         Db: BlokliDbLogOperations + 'static,
     {
+        let load_started = Instant::now();
         let logs = db.get_logs(Some(block_id), Some(0)).await?;
         let mut block = BlockWithLogs {
             block_id,
@@ -758,7 +1200,23 @@ where
             }
         }
 
-        Ok(Self::process_block(db, logs_handler, block, true, is_synced, indexer_state, true).await)
+        record_block_step("load", load_started);
+
+        let process_started = Instant::now();
+        let result = Self::process_block(
+            db,
+            logs_handler,
+            block,
+            true,
+            is_synced,
+            indexer_state,
+            true,
+            PrefetchedLogData::default(),
+        )
+        .await;
+        record_block_step("process", process_started);
+
+        Ok(result)
     }
 
     async fn store_block_logs(db: &Db, logs_handler: &U, block: &BlockWithLogs) -> Result<()>
@@ -774,21 +1232,12 @@ where
             .filter(|log| log.address != logs_handler.contract_addresses_map().token)
             .collect::<Vec<_>>();
 
-        match db.store_logs(logs_vec).await {
-            Ok(store_results) => {
-                if let Some(error) = store_results.into_iter().find_map(|result| result.err()) {
-                    return Err(CoreEthereumIndexerError::ProcessError(format!(
-                        "failed to store logs from block {}: {error}",
-                        block.block_id
-                    )));
-                }
-                Ok(())
-            }
-            Err(error) => Err(CoreEthereumIndexerError::ProcessError(format!(
+        db.store_logs(logs_vec).await.map_err(|error| {
+            CoreEthereumIndexerError::ProcessError(format!(
                 "failed to store logs from block {}: {error}",
                 block.block_id
-            ))),
-        }
+            ))
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -801,7 +1250,6 @@ where
         end_block: u64,
         filter_phase: LogFilterPhase,
         phase_name: &str,
-        enable_safe_indexing: bool,
     ) -> Result<()>
     where
         T: HoprIndexerRpcOperations + 'static,
@@ -812,7 +1260,7 @@ where
             return Ok(());
         }
 
-        let log_filters = Self::generate_log_filters(db, logs_handler, filter_phase, enable_safe_indexing).await?;
+        let log_filters = Self::generate_log_filters(db, logs_handler, filter_phase).await?;
         if log_filters.no_token.is_empty() {
             info!(
                 phase = phase_name,
@@ -821,15 +1269,35 @@ where
             return Ok(());
         }
 
-        let mut event_stream = rpc.try_stream_logs(start_block, log_filters, false)?;
+        let block_stream = rpc.try_stream_logs(start_block, log_filters, false)?;
+        let mut event_stream = Box::pin(Self::prefetch_block_data(logs_handler, block_stream, false));
 
-        while let Some(block) = event_stream.next().await {
+        while let Some((block, prefetched)) = event_stream.next().await {
             if block.block_id > end_block {
                 break;
             }
 
+            if indexer_state.verification_failed() {
+                return Ok(());
+            }
+
+            let store_started = Instant::now();
             Self::store_block_logs(db, logs_handler, &block).await?;
-            Self::process_block(db, logs_handler, block.clone(), false, false, indexer_state, false).await;
+            record_block_step("store", store_started);
+
+            let process_started = Instant::now();
+            Self::process_block(
+                db,
+                logs_handler,
+                block.clone(),
+                false,
+                false,
+                indexer_state,
+                false,
+                prefetched,
+            )
+            .await;
+            record_block_step("process", process_started);
 
             let progress = if end_block == start_block {
                 100_f64
@@ -874,6 +1342,7 @@ where
     /// # Returns
     ///
     /// An Option with unit type if the operation succeeds.
+    #[allow(clippy::too_many_arguments)]
     async fn process_block(
         db: &Db,
         logs_handler: &U,
@@ -882,6 +1351,7 @@ where
         is_synced: bool,
         indexer_state: &IndexerState,
         finalize_block: bool,
+        prefetched: PrefetchedLogData,
     ) -> Option<()>
     where
         U: ChainLogHandler + 'static,
@@ -929,6 +1399,8 @@ where
             }
         }
 
+        let mut logs_to_process = Vec::new();
+
         // A log that has already been applied to the index must not be applied again: replaying it
         // re-runs handler writes whose idempotency is only as good as each handler's conflict
         // handling. Blocks are re-delivered routinely - the historical phases re-stream their whole
@@ -941,7 +1413,18 @@ where
         let processed_logs = if block.logs.is_empty() {
             HashSet::new()
         } else {
-            match db.get_processed_log_identities(block_id).await {
+            match retry_with_backoff(PRE_WRITE_READ_ATTEMPTS, PRE_WRITE_READ_INITIAL_BACKOFF, || async {
+                #[cfg(test)]
+                {
+                    record_pre_write_read_attempt(block_id);
+                    if take_pre_write_read_failure(block_id) {
+                        return Err(DbError::General("injected pre-write read failure".to_string()));
+                    }
+                }
+                db.get_processed_log_identities(block_id).await
+            })
+            .await
+            {
                 Ok(identities) => identities,
                 Err(error) => {
                     // The logs DB is unreachable; dispatching now would mean marking the logs as
@@ -979,20 +1462,88 @@ where
                 }
                 continue;
             }
-            match logs_handler.collect_log_event(log.clone(), is_synced).await {
-                Ok(()) => match db.set_log_processed(log).await {
-                    Ok(_) => {}
-                    Err(error) => {
-                        error!(block_id, %error, "failed to mark log as processed, panicking to prevent data loss");
-                        panic!("failed to mark log as processed, panicking to prevent data loss")
+
+            logs_to_process.push(log);
+        }
+
+        if logs_handler.supports_atomic_batches() && !logs_to_process.is_empty() {
+            match logs_handler
+                .collect_log_events(logs_to_process.clone(), is_synced, prefetched.clone())
+                .await
+            {
+                Ok(()) => {
+                    let marked = retry_with_backoff(MARK_PROCESSED_ATTEMPTS, MARK_PROCESSED_INITIAL_BACKOFF, || {
+                        db.set_log_batch_processed(logs_to_process.clone())
+                    })
+                    .await;
+
+                    if let Err(error) = marked {
+                        error!(block_id, %error, "failed to mark batched logs as processed, panicking to prevent data loss");
+                        panic!("failed to mark batched logs as processed, panicking to prevent data loss")
                     }
-                },
+                }
+                // Only a failure raised by the batch itself is known to have rolled back. Every
+                // other error can equally come from the commit, where the batch's effects may
+                // already be durable and its events already published: replaying the logs would
+                // then apply and publish them a second time, which accumulating state such as the
+                // Safe rejection aggregates cannot absorb.
                 Err(CoreEthereumIndexerError::ProcessError(error)) => {
-                    error!(block_id, %error, "failed to process log, continuing indexing");
+                    error!(block_id, %error, "failed to process batched logs, retrying individually");
+
+                    // Each log is replayed as an atomic batch of its own, handed the block's
+                    // pre-fetched chain data: it is keyed by transaction hash and by Safe discovery
+                    // block, so it holds exactly what the replayed log would otherwise fetch again.
+                    for log in logs_to_process {
+                        match logs_handler
+                            .collect_log_events(vec![log.clone()], is_synced, prefetched.clone())
+                            .await
+                        {
+                            Ok(()) => match db.set_log_processed(log).await {
+                                Ok(_) => {}
+                                Err(error) => {
+                                    error!(block_id, %error, "failed to mark log as processed, panicking to prevent data loss");
+                                    panic!("failed to mark log as processed, panicking to prevent data loss")
+                                }
+                            },
+                            Err(CoreEthereumIndexerError::ProcessError(error)) => {
+                                error!(block_id, %error, "failed to process log, continuing indexing");
+                            }
+                            Err(error) => {
+                                error!(block_id, %error, "failed to process log, panicking to prevent data loss");
+                                panic!("failed to process log, panicking to prevent data loss")
+                            }
+                        }
+                    }
                 }
                 Err(error) => {
-                    error!(block_id, %error, "failed to process log, panicking to prevent data loss");
-                    panic!("failed to process log, panicking to prevent data loss")
+                    error!(
+                        block_id,
+                        %error,
+                        "batched logs failed with an outcome that is not known to have rolled back, \
+                         panicking to prevent duplicate state"
+                    );
+                    panic!(
+                        "batched logs failed with an unknown transaction outcome, panicking to prevent duplicate state"
+                    )
+                }
+            }
+        } else {
+            for log in logs_to_process {
+                match logs_handler.collect_log_event(log.clone(), is_synced).await {
+                    Ok(()) => match db.set_log_processed(log).await {
+                        Ok(_) => {}
+                        Err(error) => {
+                            error!(block_id, %error, "failed to mark log as processed, panicking to prevent data loss");
+                            panic!("failed to mark log as processed, panicking to prevent data loss")
+                        }
+                    },
+                    Err(CoreEthereumIndexerError::ProcessError(error)) => {
+                        error!(block_id, %error, "failed to process log, continuing indexing");
+                    }
+                    Err(error) => {
+                        error!(block_id, %error, "failed to process log, panicking to prevent data loss");
+                        panic!("failed to process log, panicking to prevent data loss")
+                    }
                 }
             }
         }
@@ -1039,7 +1590,12 @@ where
                         }
                     }
                 }
-                match db.set_indexer_state_info(None, block_id_u32).await {
+                let marked =
+                    retry_with_backoff(MARK_INDEXED_BLOCK_ATTEMPTS, MARK_INDEXED_BLOCK_INITIAL_BACKOFF, || {
+                        db.set_indexer_state_info(None, block_id_u32)
+                    })
+                    .await;
+                match marked {
                     Ok(_) => {
                         #[cfg(all(feature = "telemetry", not(test)))]
                         if let Some(metric) = METRIC_INDEXER_CURRENT_BLOCK.as_ref() {
@@ -1047,7 +1603,10 @@ where
                         }
                         trace!(block_id, "updated indexer state info");
                     }
-                    Err(error) => error!(block_id, %error, "failed to update indexer state info"),
+                    Err(error) => {
+                        indexer_state.mark_indexed_block_update_failed();
+                        error!(block_id, %error, "failed to update indexer state info");
+                    }
                 }
             }
             Err(error) => {
@@ -1372,17 +1931,22 @@ where
 
         let data_dir = Path::new(&self.cfg.data_directory);
 
-        // The URL has been verified so we can just use it.
-        if let Some(url) = &self.cfg.logs_snapshot_url {
-            snapshot_manager
-                .download_and_setup_snapshot(url, data_dir)
-                .await
-                .map_err(|e| CoreEthereumIndexerError::SnapshotError(e.to_string()))
-        } else {
-            Err(CoreEthereumIndexerError::SnapshotError(
+        // The URL and digest have been verified so we can just use them.
+        let Some(url) = &self.cfg.logs_snapshot_url else {
+            return Err(CoreEthereumIndexerError::SnapshotError(
                 "Logs snapshot URL is not configured".to_string(),
-            ))
-        }
+            ));
+        };
+        let Some(expected_sha256) = &self.cfg.logs_snapshot_sha256 else {
+            return Err(CoreEthereumIndexerError::SnapshotError(
+                "Logs snapshot SHA-256 is not configured".to_string(),
+            ));
+        };
+
+        snapshot_manager
+            .download_and_setup_snapshot(url, expected_sha256, data_dir)
+            .await
+            .map_err(|e| CoreEthereumIndexerError::SnapshotError(e.to_string()))
     }
 }
 
@@ -1392,23 +1956,24 @@ mod tests {
         collections::BTreeSet,
         pin::Pin,
         sync::{
-            Arc,
-            atomic::{AtomicBool as StdAtomicBool, Ordering as StdOrdering},
+            Arc, Mutex as StdMutex,
+            atomic::{AtomicBool as StdAtomicBool, AtomicUsize as StdAtomicUsize, Ordering as StdOrdering},
         },
         time::Duration,
     };
 
     use async_trait::async_trait;
-    use blokli_chain_rpc::BlockWithLogs;
+    use blokli_chain_rpc::{BlockWithLogs, SafeOwnersSnapshot, errors::RpcError, tip::ChainTip};
     use blokli_chain_types::{ContractAddresses, chain_events::ChainEventType};
     use blokli_db::{
-        TargetDb, accounts::BlokliDbAccountOperations, db::BlokliDb, safe_contracts::BlokliDbSafeContractOperations,
+        TargetDb, accounts::BlokliDbAccountOperations, db::BlokliDb, errors::DbSqlError,
+        safe_contracts::BlokliDbSafeContractOperations, safe_history::BlokliDbSafeHistoryOperations,
     };
     use blokli_db_entity::{
-        account, channel,
+        account, chain_info, channel,
         prelude::{Account, Channel},
     };
-    use futures::{Stream, channel::mpsc::unbounded, join};
+    use futures::{FutureExt, Stream, channel::mpsc::unbounded, join};
     use hex_literal::hex;
     use hopr_bindings::{
         exports::alloy::{
@@ -1427,9 +1992,14 @@ mod tests {
     };
     use mockall::{mock, predicate};
     use multiaddr::Multiaddr;
+    use tokio::sync::{Notify, watch};
 
     use super::*;
-    use crate::traits::{ChainLogHandler, MockChainLogHandler};
+    use crate::{
+        safe_owner_refresh::SAFE_SNAPSHOT_BATCH_SIZE,
+        traits::{ChainLogHandler, MockChainLogHandler, PrefetchedTransactions},
+        verification::compare_logs,
+    };
 
     lazy_static::lazy_static! {
         static ref ALICE_OKP: OffchainKeypair = OffchainKeypair::random();
@@ -1494,8 +2064,12 @@ mod tests {
         #[async_trait]
         impl HoprIndexerRpcOperations for HoprIndexerOps {
             async fn block_number(&self) -> blokli_chain_rpc::errors::Result<u64>;
+            async fn block_hash(&self, block: u64) -> blokli_chain_rpc::errors::Result<Option<hopr_types::crypto::types::Hash>>;
+            fn cached_confirmed_block(&self) -> Option<u64>;
+            fn cached_header_timestamp(&self, block: u64) -> Option<u64>;
             async fn get_transaction_sender(&self, tx_hash: hopr_types::crypto::types::Hash) -> blokli_chain_rpc::errors::Result<Address>;
             async fn get_transaction_bytes(&self, tx_hash: hopr_types::crypto::types::Hash) -> blokli_chain_rpc::errors::Result<Vec<u8>>;
+            async fn get_transaction_bytes_batch(&self, tx_hashes: &[hopr_types::crypto::types::Hash]) -> Vec<blokli_chain_rpc::errors::Result<Vec<u8>>>;
 
             fn try_stream_logs<'a>(
                 &'a self,
@@ -1512,6 +2086,8 @@ mod tests {
                 to_block: u64,
             ) -> blokli_chain_rpc::errors::Result<Vec<blokli_chain_rpc::Log>>;
 
+            async fn get_safe_owners_and_threshold(&self, safe_address: Address, block: u64) -> blokli_chain_rpc::errors::Result<blokli_chain_rpc::SafeOwnersSnapshot>;
+            async fn get_safe_owners_and_thresholds(&self, safe_addresses: Vec<Address>, block: u64) -> blokli_chain_rpc::errors::Result<Vec<blokli_chain_rpc::errors::Result<blokli_chain_rpc::SafeOwnersSnapshot>>>;
             async fn get_xdai_balance(&self, address: Address) -> blokli_chain_rpc::errors::Result<XDaiBalance>;
             async fn get_hopr_balance(&self, address: Address) -> blokli_chain_rpc::errors::Result<HoprBalance>;
             async fn get_xhopr_balance(&self, address: Address) -> blokli_chain_rpc::errors::Result<XHoprBalance>;
@@ -1519,7 +2095,53 @@ mod tests {
             async fn get_transaction_count(&self, address: Address) -> blokli_chain_rpc::errors::Result<u64>;
             async fn get_channel_closure_notice_period(&self) -> blokli_chain_rpc::errors::Result<std::time::Duration>;
             async fn get_hopr_module_from_safe(&self, safe_address: Address) -> blokli_chain_rpc::errors::Result<Option<Address>>;
+
+            fn subscribe_tip(&self) -> Option<watch::Receiver<Option<ChainTip>>>;
+            async fn get_logs_for_block_range(
+                &self,
+                filters: Vec<Filter>,
+                from_block: u64,
+                to_block: u64,
+            ) -> blokli_chain_rpc::errors::Result<Vec<SerializableLog>>;
         }
+    }
+
+    /// Returns mock RPC operations without a chain tip, so post-finality verification stays off.
+    fn mock_rpc() -> MockHoprIndexerOps {
+        let mut rpc = MockHoprIndexerOps::new();
+        rpc.expect_subscribe_tip().returning(|| None);
+        rpc.expect_cached_confirmed_block().return_const(None);
+        rpc
+    }
+
+    /// Time that a test gives the indexer to take one more step after the halt check.
+    ///
+    /// Each test first waits for a mocked call that runs before the check. Thus this period elapses
+    /// without progress only when the indexer is parked.
+    const HALT_QUIET_PERIOD: Duration = Duration::from_millis(500);
+
+    /// Asserts that the indexer does not take one more step after its halt check.
+    async fn assert_halts_without_progress<F>(progress: F, what: &str)
+    where
+        F: Future<Output = ()>,
+    {
+        assert!(
+            tokio::time::timeout(HALT_QUIET_PERIOD, progress).await.is_err(),
+            "{what}"
+        );
+    }
+
+    /// Upper bound for a setup step of a halt test.
+    const HALT_SETUP_TIMEOUT: Duration = Duration::from_secs(5);
+
+    /// Waits for a setup signal of a halt test and fails when the signal does not arrive in time.
+    async fn wait_for_setup(signal: &Notify, what: &str) {
+        assert!(
+            tokio::time::timeout(HALT_SETUP_TIMEOUT, signal.notified())
+                .await
+                .is_ok(),
+            "{what}"
+        );
     }
 
     #[derive(Clone)]
@@ -1617,13 +2239,12 @@ mod tests {
             &db,
             &handler,
             LogFilterPhase::Continuous,
-            false,
         )
         .await?;
 
         assert_eq!(filters.token.len(), 1);
         assert!(
-            !filters
+            filters
                 .no_token
                 .iter()
                 .any(|filter| filter.matches_address(AlloyAddress::from_hopr_address(safe_address)))
@@ -1652,6 +2273,560 @@ mod tests {
                 .filter(|filter| filter.matches_address(AlloyAddress::from_hopr_address(token_address)))
                 .count(),
             1
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn historical_filters_never_request_safe_owner_events() -> anyhow::Result<()> {
+        let db = BlokliDb::new_in_memory().await?;
+        let safe_address = Address::from([0x33; 20]);
+        let contract_addresses = Arc::new(ContractAddresses {
+            announcements: Address::from([0x11; 20]),
+            token: Address::from([0x22; 20]),
+            ..ContractAddresses::default()
+        });
+        let handler = ApprovalFilterHandler {
+            contract_addresses,
+            primary_topic: B256::repeat_byte(0x55),
+        };
+
+        db.create_safe_contract(None, safe_address, Address::default(), safe_address, 1, 0, 0)
+            .await?;
+
+        let filters = Indexer::<MockHoprIndexerOps, ApprovalFilterHandler, BlokliDb>::generate_log_filters(
+            &db,
+            &handler,
+            LogFilterPhase::HistoricalDiscovery,
+        )
+        .await?;
+
+        let safe_topics = crate::constants::topics::safe_contract();
+        for filter in filters.all.iter().chain(filters.no_token.iter()) {
+            assert!(!filter.matches_address(AlloyAddress::from_hopr_address(safe_address)));
+            for topic in &safe_topics {
+                assert!(!filter.matches_topics(&[*topic]));
+            }
+        }
+
+        // The continuous phase does request them for the tracked Safe.
+        let live = Indexer::<MockHoprIndexerOps, ApprovalFilterHandler, BlokliDb>::generate_log_filters(
+            &db,
+            &handler,
+            LogFilterPhase::Continuous,
+        )
+        .await?;
+        assert!(
+            live.all
+                .iter()
+                .any(|filter| filter.matches_address(AlloyAddress::from_hopr_address(safe_address)))
+        );
+
+        Ok(())
+    }
+
+    fn snapshot_of(owner: Address, threshold: u64) -> SafeOwnersSnapshot {
+        SafeOwnersSnapshot {
+            owners: vec![owner],
+            threshold,
+        }
+    }
+
+    fn fast_timings() -> RefreshTimings {
+        RefreshTimings {
+            retry_min: Duration::from_millis(5),
+            retry_max: Duration::from_millis(20),
+            long_tail_after: 100,
+            long_tail: Duration::from_secs(60),
+        }
+    }
+
+    /// A running refresh task with the channel to the (test-driven) indexing loop.
+    struct RefreshHarness {
+        state: IndexerState,
+        latest: Arc<AtomicU64>,
+        results: futures::channel::mpsc::Receiver<SafeSnapshotRead>,
+        _task: AbortOnDrop,
+    }
+
+    fn start_refresh(rpc: MockHoprIndexerOps, latest_block: u64, timings: RefreshTimings) -> RefreshHarness {
+        let state = IndexerState::default();
+        let latest = Arc::new(AtomicU64::new(latest_block));
+        let (tx, results) = channel::<SafeSnapshotRead>(SAFE_SNAPSHOT_CONCURRENCY * 2);
+        let task = tokio::spawn(supervise_safe_owner_refresh(
+            Arc::new(rpc),
+            state.clone(),
+            latest.clone(),
+            tx,
+            timings,
+        ));
+        RefreshHarness {
+            state,
+            latest,
+            results,
+            _task: AbortOnDrop(task),
+        }
+    }
+
+    impl RefreshHarness {
+        /// Stores `count` results like the indexing loop does.
+        async fn store(&mut self, db: &BlokliDb, count: usize) {
+            for _ in 0..count {
+                let read = tokio::time::timeout(Duration::from_secs(10), self.results.next())
+                    .await
+                    .expect("refresh result in time")
+                    .expect("refresh task alive");
+                store_safe_owner_snapshot(db, &self.state, read).await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn safe_owner_refresh_stores_the_chain_state_for_reported_safes() -> anyhow::Result<()> {
+        let db = BlokliDb::new_in_memory().await?;
+        let (safe_one, safe_two) = (Address::from([0x31; 20]), Address::from([0x32; 20]));
+        let (stale_owner, current_owner) = (Address::from([0x41; 20]), Address::from([0x42; 20]));
+        for safe in [safe_one, safe_two] {
+            db.create_safe_contract(None, safe, Address::default(), safe, 1, 0, 0)
+                .await?;
+        }
+        // State left over from a previous run: the owner was replaced while the indexer was down.
+        db.apply_safe_owner_snapshot(None, safe_one, vec![stale_owner], "1".into(), 100)
+            .await?;
+
+        let mut rpc = MockHoprIndexerOps::new();
+        rpc.expect_get_safe_owners_and_thresholds()
+            .withf(|safes, block| safes.len() == 2 && *block == 200)
+            .times(1)
+            .returning(move |safes, _| Ok(safes.iter().map(|_| Ok(snapshot_of(current_owner, 2))).collect()));
+        let mut refresh = start_refresh(rpc, 200, fast_timings());
+
+        // The indexing loop lists the pending Safes (only those below the block) and reports them.
+        for safe in db.get_safes_pending_owner_snapshot(None, 200).await? {
+            refresh.state.mark_safe_owner_snapshot_pending(safe);
+        }
+        refresh.store(&db, 2).await;
+
+        for safe in [safe_one, safe_two] {
+            assert_eq!(db.get_safe_owners(None, safe).await?, vec![current_owner]);
+            assert_eq!(db.get_safe_threshold(None, safe).await?.as_deref(), Some("2"));
+            assert_eq!(db.get_safe_owners_synced_block(None, safe).await?, Some(200));
+        }
+        // Resumable: nothing is pending at that block any more, so a restart reads nothing.
+        assert!(db.get_safes_pending_owner_snapshot(None, 200).await?.is_empty());
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn safe_owner_refresh_splits_safes_into_bounded_batches() -> anyhow::Result<()> {
+        let db = BlokliDb::new_in_memory().await?;
+        let total = SAFE_SNAPSHOT_BATCH_SIZE * 2 + 5;
+        for i in 0..total {
+            let mut bytes = [0x50_u8; 20];
+            bytes[..8].copy_from_slice(&(i as u64).to_be_bytes());
+            db.create_safe_contract(
+                None,
+                Address::from(bytes),
+                Address::default(),
+                Address::from(bytes),
+                1,
+                0,
+                0,
+            )
+            .await?;
+        }
+
+        let sizes = Arc::new(StdMutex::new(Vec::new()));
+        let recorded = sizes.clone();
+        let mut rpc = MockHoprIndexerOps::new();
+        rpc.expect_get_safe_owners_and_thresholds().returning(move |safes, _| {
+            recorded.lock().expect("lock").push(safes.len());
+            Ok(safes
+                .iter()
+                .map(|_| Ok(snapshot_of(Address::from([0x42; 20]), 1)))
+                .collect())
+        });
+        let mut refresh = start_refresh(rpc, 200, fast_timings());
+
+        for safe in db.get_safes_pending_owner_snapshot(None, 200).await? {
+            refresh.state.mark_safe_owner_snapshot_pending(safe);
+        }
+        refresh.store(&db, total).await;
+
+        let mut sizes = sizes.lock().expect("lock").clone();
+        sizes.sort_unstable();
+        assert_eq!(sizes, vec![5, SAFE_SNAPSHOT_BATCH_SIZE, SAFE_SNAPSHOT_BATCH_SIZE]);
+        assert!(db.get_safes_pending_owner_snapshot(None, 200).await?.is_empty());
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn safe_owner_refresh_retries_only_the_failed_safes() -> anyhow::Result<()> {
+        let db = BlokliDb::new_in_memory().await?;
+        let (flaky, healthy) = (Address::from([0x33; 20]), Address::from([0x34; 20]));
+        let owner = Address::from([0x43; 20]);
+        for safe in [flaky, healthy] {
+            db.create_safe_contract(None, safe, Address::default(), safe, 1, 0, 0)
+                .await?;
+        }
+
+        let healthy_reads = Arc::new(StdAtomicUsize::new(0));
+        let flaky_reads = Arc::new(StdAtomicUsize::new(0));
+        let (healthy_counter, flaky_counter) = (healthy_reads.clone(), flaky_reads.clone());
+        let mut rpc = MockHoprIndexerOps::new();
+        rpc.expect_get_safe_owners_and_thresholds().returning(move |safes, _| {
+            Ok(safes
+                .iter()
+                .map(|safe| {
+                    if *safe == flaky && flaky_counter.fetch_add(1, StdOrdering::SeqCst) < 2 {
+                        Err(RpcError::MulticallFailure(0, "reverted".into()))
+                    } else {
+                        if *safe != flaky {
+                            healthy_counter.fetch_add(1, StdOrdering::SeqCst);
+                        }
+                        Ok(snapshot_of(owner, 1))
+                    }
+                })
+                .collect())
+        });
+        let mut refresh = start_refresh(rpc, 200, fast_timings());
+
+        refresh.state.mark_safe_owner_snapshot_pending(flaky);
+        refresh.state.mark_safe_owner_snapshot_pending(healthy);
+        refresh.store(&db, 2).await;
+
+        assert_eq!(flaky_reads.load(StdOrdering::SeqCst), 3, "two failures, then success");
+        assert_eq!(
+            healthy_reads.load(StdOrdering::SeqCst),
+            1,
+            "a stored Safe is not read again"
+        );
+        for safe in [flaky, healthy] {
+            assert_eq!(db.get_safe_owners(None, safe).await?, vec![owner]);
+        }
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn safe_owner_refresh_isolates_safes_that_failed_in_a_batch() -> anyhow::Result<()> {
+        let db = BlokliDb::new_in_memory().await?;
+        let safes = [
+            Address::from([0x61; 20]),
+            Address::from([0x62; 20]),
+            Address::from([0x63; 20]),
+        ];
+        for safe in safes {
+            db.create_safe_contract(None, safe, Address::default(), safe, 1, 0, 0)
+                .await?;
+        }
+        let poisoned = safes[0];
+        let owner = Address::from([0x64; 20]);
+
+        let batch_sizes = Arc::new(StdMutex::new(Vec::new()));
+        let recorded = batch_sizes.clone();
+        let mut rpc = MockHoprIndexerOps::new();
+        rpc.expect_get_safe_owners_and_thresholds().returning(move |batch, _| {
+            recorded.lock().expect("lock").push(batch.len());
+            // A contract that burns the gas of the shared call makes its batch-mates fail; alone it only
+            // fails itself.
+            let shared = batch.len() > 1 && batch.contains(&poisoned);
+            Ok(batch
+                .iter()
+                .map(|safe| {
+                    if shared || *safe == poisoned {
+                        Err(RpcError::MulticallFailure(0, "out of gas".into()))
+                    } else {
+                        Ok(snapshot_of(owner, 1))
+                    }
+                })
+                .collect())
+        });
+        let mut refresh = start_refresh(rpc, 200, fast_timings());
+
+        for safe in safes {
+            refresh.state.mark_safe_owner_snapshot_pending(safe);
+        }
+        // The two healthy Safes are stored once they are retried on their own.
+        refresh.store(&db, 2).await;
+
+        for safe in &safes[1..] {
+            assert_eq!(db.get_safe_owners(None, *safe).await?, vec![owner]);
+        }
+        assert_eq!(db.get_safe_owners_synced_block(None, poisoned).await?, None);
+        let sizes = batch_sizes.lock().expect("lock").clone();
+        assert_eq!(sizes[0], 3, "the first read is one batch");
+        assert!(
+            sizes[1..].iter().all(|size| *size == 1),
+            "retries are batches of one: {sizes:?}"
+        );
+        assert_eq!(
+            refresh.state.unsynced_safe_owner_snapshots(),
+            1,
+            "only the failing Safe is unsynced"
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn safe_owner_refresh_closes_its_channel_when_the_task_keeps_failing() {
+        let mut rpc = MockHoprIndexerOps::new();
+        rpc.expect_get_safe_owners_and_thresholds()
+            .returning(|_, _| panic!("simulated task failure"));
+        let mut refresh = start_refresh(rpc, 200, fast_timings());
+
+        refresh
+            .state
+            .mark_safe_owner_snapshot_pending(Address::from([0x67; 20]));
+
+        // Every attempt of the task panics (the mock stays poisoned after its first panic). The supervisor
+        // restarts it a bounded number of times and then gives up; the closed channel is how the indexing
+        // loop learns that the refresh is gone.
+        let closed = tokio::time::timeout(Duration::from_secs(10), refresh.results.next())
+            .await
+            .expect("the channel closes");
+        assert!(closed.is_none());
+    }
+
+    #[tokio::test]
+    async fn safe_owner_refresh_worker_stops_when_the_supervisor_is_aborted() {
+        let calls = Arc::new(StdAtomicUsize::new(0));
+        let mut rpc = MockHoprIndexerOps::new();
+        let counter = calls.clone();
+        rpc.expect_get_safe_owners_and_thresholds().returning(move |_, _| {
+            counter.fetch_add(1, StdOrdering::SeqCst);
+            Err(RpcError::Other("node unavailable".into()))
+        });
+
+        let state = IndexerState::default();
+        let (tx, results) = channel::<SafeSnapshotRead>(SAFE_SNAPSHOT_CONCURRENCY * 2);
+        let supervisor = tokio::spawn(supervise_safe_owner_refresh(
+            Arc::new(rpc),
+            state.clone(),
+            Arc::new(AtomicU64::new(200)),
+            tx,
+            fast_timings(),
+        ));
+        state.mark_safe_owner_snapshot_pending(Address::from([0x68; 20]));
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while calls.load(StdOrdering::SeqCst) < 2 {
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the worker keeps retrying the failing reads");
+
+        supervisor.abort();
+        assert!(supervisor.await.is_err_and(|error| error.is_cancelled()));
+        drop(results);
+
+        // Let an in-flight call finish, then the count must stay put although every read keeps failing.
+        sleep(Duration::from_millis(100)).await;
+        let after_abort = calls.load(StdOrdering::SeqCst);
+        sleep(Duration::from_millis(300)).await;
+        assert_eq!(
+            calls.load(StdOrdering::SeqCst),
+            after_abort,
+            "the worker was left running"
+        );
+    }
+
+    /// The refresh storing a snapshot end to end on a real PostgreSQL.
+    #[tokio::test]
+    #[ignore = "needs PostgreSQL, run with `just test-postgres-schema`"]
+    async fn postgres_safe_owner_refresh_stores_the_snapshot() -> anyhow::Result<()> {
+        let scratch = crate::test_postgres::ScratchPostgres::create().await?;
+        let db = scratch.db.clone();
+        let (safe_one, safe_two) = (Address::from([0x71; 20]), Address::from([0x72; 20]));
+        let (stale_owner, current_owner) = (Address::from([0x73; 20]), Address::from([0x74; 20]));
+        for safe in [safe_one, safe_two] {
+            db.create_safe_contract(None, safe, Address::default(), safe, 1, 0, 0)
+                .await?;
+        }
+        db.apply_safe_owner_snapshot(None, safe_one, vec![stale_owner], "1".into(), 100)
+            .await?;
+
+        let mut rpc = MockHoprIndexerOps::new();
+        rpc.expect_get_safe_owners_and_thresholds()
+            .returning(move |safes, _| Ok(safes.iter().map(|_| Ok(snapshot_of(current_owner, 2))).collect()));
+        let mut refresh = start_refresh(rpc, 200, fast_timings());
+
+        // A fresh database may hold preseeded Safes; only the two created here are refreshed.
+        for safe in [safe_one, safe_two] {
+            refresh.state.mark_safe_owner_snapshot_pending(safe);
+        }
+        refresh.store(&db, 2).await;
+
+        for safe in [safe_one, safe_two] {
+            assert_eq!(db.get_safe_owners(None, safe).await?, vec![current_owner]);
+            assert_eq!(db.get_safe_threshold(None, safe).await?.as_deref(), Some("2"));
+            assert_eq!(db.get_safe_owners_synced_block(None, safe).await?, Some(200));
+        }
+        assert!(
+            !db.get_safes_pending_owner_snapshot(None, 200)
+                .await?
+                .contains(&safe_one)
+        );
+        assert!(
+            !db.get_safes_pending_owner_snapshot(None, 200)
+                .await?
+                .contains(&safe_two)
+        );
+        assert_eq!(refresh.state.unsynced_safe_owner_snapshots(), 0);
+
+        drop(refresh);
+        scratch.drop_database().await
+    }
+
+    #[tokio::test]
+    async fn safe_owner_refresh_wakes_for_a_safe_reported_after_it_went_idle() -> anyhow::Result<()> {
+        let db = BlokliDb::new_in_memory().await?;
+        let safe = Address::from([0x39; 20]);
+        let owner = Address::from([0x47; 20]);
+        db.create_safe_contract(None, safe, Address::default(), safe, 1, 0, 0)
+            .await?;
+
+        let reads = Arc::new(StdAtomicUsize::new(0));
+        let counter = reads.clone();
+        let mut rpc = MockHoprIndexerOps::new();
+        rpc.expect_get_safe_owners_and_thresholds().returning(move |safes, _| {
+            let first = counter.fetch_add(1, StdOrdering::SeqCst) == 0;
+            Ok(safes
+                .iter()
+                .map(|_| {
+                    if first {
+                        Err(RpcError::Other("rpc down".into()))
+                    } else {
+                        Ok(snapshot_of(owner, 1))
+                    }
+                })
+                .collect())
+        });
+        let mut refresh = start_refresh(rpc, 200, fast_timings());
+
+        // Nothing is pending at start: the task idles. A Safe discovered live whose read failed is
+        // reported later and still gets its owners.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        refresh.state.mark_safe_owner_snapshot_pending(safe);
+        refresh.store(&db, 1).await;
+
+        assert_eq!(db.get_safe_owners(None, safe).await?, vec![owner]);
+        assert_eq!(reads.load(StdOrdering::SeqCst), 2);
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn safe_owner_refresh_repins_a_batch_after_a_pruned_state_error() -> anyhow::Result<()> {
+        let db = BlokliDb::new_in_memory().await?;
+        let safe = Address::from([0x38; 20]);
+        db.create_safe_contract(None, safe, Address::default(), safe, 1, 0, 0)
+            .await?;
+
+        let pinned_blocks = Arc::new(StdMutex::new(Vec::new()));
+        let latest_cell = Arc::new(StdMutex::new(None::<Arc<AtomicU64>>));
+        let (recorded, latest_for_mock) = (pinned_blocks.clone(), latest_cell.clone());
+        let mut rpc = MockHoprIndexerOps::new();
+        rpc.expect_get_safe_owners_and_thresholds()
+            .returning(move |safes, block| {
+                recorded.lock().expect("lock").push(block);
+                if block == 200 {
+                    // The chain moved on while the read was in flight and the node dropped the old state.
+                    if let Some(latest) = latest_for_mock.lock().expect("lock").as_ref() {
+                        latest.store(230, StdOrdering::SeqCst);
+                    }
+                    Err(RpcError::Other("missing trie node 0xabc (path )".into()))
+                } else {
+                    Ok(safes
+                        .iter()
+                        .map(|_| Ok(snapshot_of(Address::from([0x44; 20]), 1)))
+                        .collect())
+                }
+            });
+        let mut refresh = start_refresh(rpc, 200, fast_timings());
+        *latest_cell.lock().expect("lock") = Some(refresh.latest.clone());
+
+        refresh.state.mark_safe_owner_snapshot_pending(safe);
+        refresh.store(&db, 1).await;
+
+        assert_eq!(*pinned_blocks.lock().expect("lock"), vec![200, 230]);
+        assert_eq!(db.get_safe_owners_synced_block(None, safe).await?, Some(230));
+
+        Ok(())
+    }
+
+    #[test]
+    fn safe_owner_refresh_backs_off_and_settles_on_a_long_tail_interval() {
+        let timings = RefreshTimings {
+            retry_min: Duration::from_secs(1),
+            retry_max: Duration::from_secs(60),
+            long_tail_after: 10,
+            long_tail: Duration::from_secs(900),
+        };
+        let delays = [1, 2, 3, 6, 9, 10].map(|failures| timings.delay_after(failures));
+        assert_eq!(
+            delays,
+            [
+                Duration::from_secs(1),
+                Duration::from_secs(2),
+                Duration::from_secs(4),
+                Duration::from_secs(32),
+                Duration::from_secs(60),
+                Duration::from_secs(900),
+            ]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn block_writes_succeed_on_a_file_database_while_a_refresh_read_is_in_flight() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let url = |name: &str| format!("sqlite://{}?mode=rwc", dir.path().join(name).display());
+        let db = BlokliDb::new(&url("index.db"), Some(&url("logs.db")), Default::default()).await?;
+        db.ensure_singletons().await?;
+
+        let safe = Address::from([0x3a; 20]);
+        db.create_safe_contract(None, safe, Address::default(), safe, 1, 0, 0)
+            .await?;
+
+        let read_started = Arc::new(StdAtomicBool::new(false));
+        let read_finished = Arc::new(StdAtomicBool::new(false));
+        let (started, finished) = (read_started.clone(), read_finished.clone());
+        let mut rpc = MockHoprIndexerOps::new();
+        rpc.expect_get_safe_owners_and_thresholds().returning(move |safes, _| {
+            started.store(true, StdOrdering::SeqCst);
+            // A slow RPC read; the multi-thread runtime keeps the test body running meanwhile.
+            std::thread::sleep(Duration::from_millis(1000));
+            finished.store(true, StdOrdering::SeqCst);
+            Ok(safes
+                .iter()
+                .map(|_| Ok(snapshot_of(Address::from([0x48; 20]), 1)))
+                .collect())
+        });
+        let mut refresh = start_refresh(rpc, 200, fast_timings());
+        refresh.state.mark_safe_owner_snapshot_pending(safe);
+
+        while !read_started.load(StdOrdering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // Block processing writes (and commits) while the refresh read is in flight.
+        db.upsert_safe_owner_state(None, safe, Address::from([0x49; 20]), true, 201, 0, 0)
+            .await?;
+        assert!(
+            !read_finished.load(StdOrdering::SeqCst),
+            "the write must complete while the refresh read is still in flight"
+        );
+
+        refresh.store(&db, 1).await;
+        // The event above the read block (201 > 200) is kept on top of the snapshot.
+        assert!(
+            db.get_safe_owners(None, safe)
+                .await?
+                .contains(&Address::from([0x49; 20]))
         );
 
         Ok(())
@@ -1711,6 +2886,187 @@ mod tests {
         }
     }
 
+    #[derive(Clone, Default)]
+    struct BatchTrackingLogHandler {
+        batch_size: Arc<StdAtomicUsize>,
+        single_log_calls: Arc<StdAtomicUsize>,
+    }
+
+    #[async_trait]
+    impl ChainLogHandler for BatchTrackingLogHandler {
+        fn contract_addresses(&self) -> Vec<Address> {
+            Vec::new()
+        }
+
+        fn contract_addresses_map(&self) -> Arc<ContractAddresses> {
+            Arc::new(ContractAddresses::default())
+        }
+
+        fn contract_address_topics(&self, _contract: Address) -> Vec<B256> {
+            Vec::new()
+        }
+
+        async fn collect_log_event(&self, _log: SerializableLog, _is_synced: bool) -> crate::errors::Result<()> {
+            self.single_log_calls.fetch_add(1, StdOrdering::SeqCst);
+            Ok(())
+        }
+
+        fn supports_atomic_batches(&self) -> bool {
+            true
+        }
+
+        async fn collect_log_events(
+            &self,
+            logs: Vec<SerializableLog>,
+            _is_synced: bool,
+            _prefetched: PrefetchedLogData,
+        ) -> crate::errors::Result<()> {
+            self.batch_size.store(logs.len(), StdOrdering::SeqCst);
+            Ok(())
+        }
+    }
+
+    /// Handler whose multi-log atomic batch always fails, to exercise the fallback in
+    /// `process_block`; the single-log batches of the fallback succeed and are counted.
+    #[derive(Clone)]
+    struct FailingBatchLogHandler {
+        single_log_calls: Arc<StdAtomicUsize>,
+        /// Produces the error the batch fails with.
+        error: fn() -> CoreEthereumIndexerError,
+    }
+
+    #[async_trait]
+    impl ChainLogHandler for FailingBatchLogHandler {
+        fn contract_addresses(&self) -> Vec<Address> {
+            Vec::new()
+        }
+
+        fn contract_addresses_map(&self) -> Arc<ContractAddresses> {
+            Arc::new(ContractAddresses::default())
+        }
+
+        fn contract_address_topics(&self, _contract: Address) -> Vec<B256> {
+            Vec::new()
+        }
+
+        async fn collect_log_event(&self, _log: SerializableLog, _is_synced: bool) -> crate::errors::Result<()> {
+            self.single_log_calls.fetch_add(1, StdOrdering::SeqCst);
+            Ok(())
+        }
+
+        fn supports_atomic_batches(&self) -> bool {
+            true
+        }
+
+        async fn collect_log_events(
+            &self,
+            logs: Vec<SerializableLog>,
+            _is_synced: bool,
+            _prefetched: PrefetchedLogData,
+        ) -> crate::errors::Result<()> {
+            if logs.len() > 1 {
+                return Err((self.error)());
+            }
+
+            self.single_log_calls.fetch_add(1, StdOrdering::SeqCst);
+            Ok(())
+        }
+    }
+
+    /// Handler recording, per block, when its pre-fetch started and finished.
+    #[derive(Clone, Default)]
+    struct PrefetchTrackingLogHandler {
+        /// Block ids in the order their pre-fetch was started.
+        prefetch_order: Arc<StdMutex<Vec<u64>>>,
+        /// Number of pre-fetches currently in flight and the maximum ever observed.
+        in_flight: Arc<StdAtomicUsize>,
+        max_in_flight: Arc<StdAtomicUsize>,
+    }
+
+    #[async_trait]
+    impl ChainLogHandler for PrefetchTrackingLogHandler {
+        fn contract_addresses(&self) -> Vec<Address> {
+            Vec::new()
+        }
+
+        fn contract_addresses_map(&self) -> Arc<ContractAddresses> {
+            Arc::new(ContractAddresses::default())
+        }
+
+        fn contract_address_topics(&self, _contract: Address) -> Vec<B256> {
+            Vec::new()
+        }
+
+        async fn collect_log_event(&self, _log: SerializableLog, _is_synced: bool) -> crate::errors::Result<()> {
+            Ok(())
+        }
+
+        async fn prefetch_log_data(&self, logs: &[SerializableLog], _is_synced: bool) -> PrefetchedLogData {
+            let block_number = logs.first().map(|log| log.block_number).unwrap_or_default();
+            self.prefetch_order
+                .lock()
+                .expect("prefetch order mutex should not be poisoned")
+                .push(block_number);
+
+            let in_flight = self.in_flight.fetch_add(1, StdOrdering::SeqCst) + 1;
+            self.max_in_flight.fetch_max(in_flight, StdOrdering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            self.in_flight.fetch_sub(1, StdOrdering::SeqCst);
+
+            PrefetchedTransactions::from([(
+                Hash::from(logs.first().map(|log| log.tx_hash).unwrap_or_default()),
+                vec![block_number as u8],
+            )])
+            .into()
+        }
+    }
+
+    #[tokio::test]
+    async fn test_prefetch_block_data_overlaps_blocks_but_preserves_order() -> anyhow::Result<()> {
+        let handler = PrefetchTrackingLogHandler::default();
+
+        let blocks = (1_u64..=8)
+            .map(|block_number| BlockWithLogs {
+                block_id: block_number,
+                logs: BTreeSet::from([SerializableLog {
+                    address: Address::new(b"my address 123456789"),
+                    tx_hash: Hash::create(&[format!("tx {block_number}").as_bytes()]).into(),
+                    block_number,
+                    ..Default::default()
+                }]),
+            })
+            .collect::<Vec<_>>();
+
+        let stream = Indexer::<MockHoprIndexerOps, PrefetchTrackingLogHandler, BlokliDb>::prefetch_block_data(
+            &handler,
+            futures::stream::iter(blocks),
+            true,
+        );
+        let results = stream.collect::<Vec<_>>().await;
+
+        // Blocks are handed to the consumer strictly in canonical order, each with its own data.
+        let consumed = results.iter().map(|(block, _)| block.block_id).collect::<Vec<_>>();
+        assert_eq!(consumed, (1_u64..=8).collect::<Vec<_>>());
+        for (block, prefetched) in &results {
+            assert_eq!(
+                prefetched.transactions.values().next(),
+                Some(&vec![block.block_id as u8])
+            );
+        }
+
+        // ... while several blocks were fetched at the same time, which is the point of the pipeline.
+        assert!(
+            handler.max_in_flight.load(StdOrdering::SeqCst) > 1,
+            "pre-fetches should overlap"
+        );
+        assert!(
+            handler.max_in_flight.load(StdOrdering::SeqCst) <= BLOCK_PREFETCH_DEPTH,
+            "pre-fetch depth should stay bounded"
+        );
+
+        Ok(())
+    }
+
     #[tokio::test]
     async fn test_process_block_marks_rejected_log_processed_without_dispatching() -> anyhow::Result<()> {
         let db = BlokliDb::new_in_memory().await?;
@@ -1739,6 +3095,7 @@ mod tests {
             false,
             &IndexerState::default(),
             false,
+            PrefetchedLogData::default(),
         )
         .await;
 
@@ -1785,6 +3142,7 @@ mod tests {
             false,
             &IndexerState::default(),
             false,
+            PrefetchedLogData::default(),
         )
         .await;
 
@@ -1833,6 +3191,7 @@ mod tests {
             false,
             &IndexerState::default(),
             false,
+            PrefetchedLogData::default(),
         )
         .await;
 
@@ -1851,6 +3210,7 @@ mod tests {
             false,
             &IndexerState::default(),
             false,
+            PrefetchedLogData::default(),
         )
         .await;
 
@@ -1889,12 +3249,134 @@ mod tests {
             false,
             &IndexerState::default(),
             false,
+            PrefetchedLogData::default(),
         )
         .await;
 
         assert!(result.is_some());
         assert!(handler.collect_called.load(StdOrdering::SeqCst));
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_process_block_retries_a_failed_processed_log_read() -> anyhow::Result<()> {
+        let db = BlokliDb::new_in_memory().await?;
+        let handler = DispatchTrackingLogHandler::default();
+        let log = SerializableLog {
+            address: Address::new(b"my address 123456789"),
+            topics: vec![Hash::create(&[b"my topic"]).into()],
+            data: vec![1, 2, 3],
+            tx_hash: Hash::create(&[b"my tx hash"]).into(),
+            block_hash: Hash::create(&[b"my block hash"]).into(),
+            tx_index: 1,
+            block_number: 700_001,
+            log_index: 2,
+            ..Default::default()
+        };
+        db.store_log(log.clone()).await?;
+        inject_pre_write_read_failures(log.block_number, 1);
+
+        let result = Indexer::<MockHoprIndexerOps, DispatchTrackingLogHandler, BlokliDb>::process_block(
+            &db,
+            &handler,
+            BlockWithLogs {
+                block_id: log.block_number,
+                logs: BTreeSet::from([log.clone()]),
+            },
+            false,
+            false,
+            &IndexerState::default(),
+            false,
+            PrefetchedLogData::default(),
+        )
+        .await;
+
+        assert!(result.is_some());
+        assert!(handler.collect_called.load(StdOrdering::SeqCst));
+        assert_eq!(pre_write_read_attempts(log.block_number), 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_process_block_stops_when_the_processed_log_read_keeps_failing() -> anyhow::Result<()> {
+        let db = BlokliDb::new_in_memory().await?;
+        let handler = DispatchTrackingLogHandler::default();
+        let log = SerializableLog {
+            address: Address::new(b"my address 123456789"),
+            topics: vec![Hash::create(&[b"my topic"]).into()],
+            data: vec![1, 2, 3],
+            tx_hash: Hash::create(&[b"my tx hash"]).into(),
+            block_hash: Hash::create(&[b"my block hash"]).into(),
+            tx_index: 1,
+            block_number: 700_002,
+            log_index: 2,
+            ..Default::default()
+        };
+        db.store_log(log.clone()).await?;
+        inject_pre_write_read_failures(log.block_number, PRE_WRITE_READ_ATTEMPTS);
+
+        let result = std::panic::AssertUnwindSafe(
+            Indexer::<MockHoprIndexerOps, DispatchTrackingLogHandler, BlokliDb>::process_block(
+                &db,
+                &handler,
+                BlockWithLogs {
+                    block_id: log.block_number,
+                    logs: BTreeSet::from([log.clone()]),
+                },
+                false,
+                false,
+                &IndexerState::default(),
+                false,
+                PrefetchedLogData::default(),
+            ),
+        )
+        .catch_unwind()
+        .await;
+
+        assert!(result.is_err(), "an unrecoverable processed-log read must panic");
+        assert!(!handler.collect_called.load(StdOrdering::SeqCst));
+        assert_eq!(pre_write_read_attempts(log.block_number), PRE_WRITE_READ_ATTEMPTS);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_process_block_counts_a_failed_indexed_block_update() -> anyhow::Result<()> {
+        let db = BlokliDb::new_in_memory().await?;
+        let handler = DispatchTrackingLogHandler::default();
+        let log = SerializableLog {
+            address: Address::new(b"my address 123456789"),
+            topics: vec![Hash::create(&[b"my topic"]).into()],
+            data: vec![1, 2, 3],
+            tx_hash: Hash::create(&[b"my tx hash"]).into(),
+            block_hash: Hash::create(&[b"my block hash"]).into(),
+            tx_index: 1,
+            block_number: 700_003,
+            log_index: 2,
+            ..Default::default()
+        };
+        db.store_log(log.clone()).await?;
+        // Without the marker row the indexed-block update fails on every attempt.
+        chain_info::Entity::delete_many().exec(db.conn(TargetDb::Index)).await?;
+        let indexer_state = IndexerState::default();
+
+        let result = Indexer::<MockHoprIndexerOps, DispatchTrackingLogHandler, BlokliDb>::process_block(
+            &db,
+            &handler,
+            BlockWithLogs {
+                block_id: log.block_number,
+                logs: BTreeSet::from([log.clone()]),
+            },
+            false,
+            false,
+            &indexer_state,
+            true,
+            PrefetchedLogData::default(),
+        )
+        .await;
+
+        assert!(result.is_some());
+        assert_eq!(indexer_state.failed_indexed_block_updates(), 1);
         Ok(())
     }
 
@@ -1927,6 +3409,7 @@ mod tests {
             false,
             &IndexerState::default(),
             false,
+            PrefetchedLogData::default(),
         )
         .await;
 
@@ -1942,15 +3425,137 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
-    async fn test_indexer_refreshes_safe_filters_after_safe_discovery() -> anyhow::Result<()> {
-        let mut rpc = MockHoprIndexerOps::new();
-        let db = BlokliDb::new_in_memory().await?;
-        let indexer_state = IndexerState::default();
-        let cfg = IndexerConfig {
-            enable_safe_indexing: true,
+    /// Stores two logs of one block and runs `process_block` against the given handler.
+    async fn process_block_with(db: &BlokliDb, handler: &FailingBatchLogHandler) -> anyhow::Result<Option<()>> {
+        let first_log = SerializableLog {
+            address: Address::new(b"my address 123456789"),
+            topics: vec![Hash::create(&[b"my topic"]).into()],
+            data: vec![1, 2, 3],
+            tx_hash: Hash::create(&[b"my first tx hash"]).into(),
+            block_hash: Hash::create(&[b"my block hash"]).into(),
+            tx_index: 1,
+            block_number: 100,
+            log_index: 2,
             ..Default::default()
         };
+        let second_log = SerializableLog {
+            tx_hash: Hash::create(&[b"my second tx hash"]).into(),
+            tx_index: 2,
+            log_index: 3,
+            ..first_log.clone()
+        };
+        db.store_logs(vec![first_log.clone(), second_log.clone()]).await?;
+
+        Ok(
+            Indexer::<MockHoprIndexerOps, FailingBatchLogHandler, BlokliDb>::process_block(
+                db,
+                handler,
+                BlockWithLogs {
+                    block_id: first_log.block_number,
+                    logs: BTreeSet::from([first_log, second_log]),
+                },
+                false,
+                false,
+                &IndexerState::default(),
+                false,
+                PrefetchedLogData::default(),
+            )
+            .await,
+        )
+    }
+
+    #[tokio::test]
+    async fn test_process_block_retries_individually_when_the_batch_itself_failed() -> anyhow::Result<()> {
+        let db = BlokliDb::new_in_memory().await?;
+        let handler = FailingBatchLogHandler {
+            single_log_calls: Arc::new(StdAtomicUsize::new(0)),
+            // A failure raised by the batch rolled it back, so replaying its logs is safe.
+            error: || CoreEthereumIndexerError::ProcessError("log cannot be decoded".into()),
+        };
+
+        assert!(process_block_with(&db, &handler).await?.is_some());
+        assert_eq!(handler.single_log_calls.load(StdOrdering::SeqCst), 2);
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[should_panic(expected = "unknown transaction outcome")]
+    async fn test_process_block_does_not_replay_a_batch_whose_outcome_is_unknown() {
+        let db = BlokliDb::new_in_memory().await.expect("in-memory db");
+        let handler = FailingBatchLogHandler {
+            single_log_calls: Arc::new(StdAtomicUsize::new(0)),
+            // A commit that fails leaves the batch possibly durable and already published, so its
+            // logs must not be replayed.
+            error: || CoreEthereumIndexerError::DbApiError(DbSqlError::Construction("commit failed".into())),
+        };
+
+        let _ = process_block_with(&db, &handler).await;
+    }
+
+    #[tokio::test]
+    async fn test_process_block_batches_dispatchable_logs_and_marks_them_processed() -> anyhow::Result<()> {
+        let db = BlokliDb::new_in_memory().await?;
+        let handler = BatchTrackingLogHandler::default();
+        let first_log = SerializableLog {
+            address: Address::new(b"my address 123456789"),
+            topics: vec![Hash::create(&[b"my topic"]).into()],
+            data: vec![1, 2, 3],
+            tx_hash: Hash::create(&[b"my first tx hash"]).into(),
+            block_hash: Hash::create(&[b"my block hash"]).into(),
+            tx_index: 1,
+            block_number: 100,
+            log_index: 2,
+            ..Default::default()
+        };
+        let second_log = SerializableLog {
+            tx_hash: Hash::create(&[b"my second tx hash"]).into(),
+            tx_index: 2,
+            log_index: 3,
+            ..first_log.clone()
+        };
+        db.store_logs(vec![first_log.clone(), second_log.clone()]).await?;
+
+        let result = Indexer::<MockHoprIndexerOps, BatchTrackingLogHandler, BlokliDb>::process_block(
+            &db,
+            &handler,
+            BlockWithLogs {
+                block_id: first_log.block_number,
+                logs: BTreeSet::from([first_log.clone(), second_log.clone()]),
+            },
+            false,
+            false,
+            &IndexerState::default(),
+            false,
+            PrefetchedLogData::default(),
+        )
+        .await;
+
+        assert!(result.is_some());
+        assert_eq!(handler.batch_size.load(StdOrdering::SeqCst), 2);
+        assert_eq!(handler.single_log_calls.load(StdOrdering::SeqCst), 0);
+        assert_eq!(
+            db.get_log(first_log.block_number, first_log.tx_index, first_log.log_index)
+                .await?
+                .processed,
+            Some(true)
+        );
+        assert_eq!(
+            db.get_log(second_log.block_number, second_log.tx_index, second_log.log_index)
+                .await?
+                .processed,
+            Some(true)
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_indexer_refreshes_safe_filters_after_safe_discovery() -> anyhow::Result<()> {
+        let mut rpc = mock_rpc();
+        let db = BlokliDb::new_in_memory().await?;
+        let indexer_state = IndexerState::default();
+        let cfg = IndexerConfig::default();
 
         let primary_address = Address::new(b"my address 123456789");
         let primary_topic = B256::from_slice(Hash::create(&[b"my topic"]).as_ref());
@@ -2034,11 +3639,367 @@ mod tests {
         Ok(())
     }
 
+    /// Returns an indexer configuration with fast sync that starts at `start_block`.
+    fn test_indexer_config(start_block: u64) -> IndexerConfig {
+        IndexerConfig::new(
+            start_block,
+            true,
+            false,
+            false,
+            None,
+            None,
+            "/tmp/test_data".to_string(),
+            1000,
+            10,
+        )
+    }
+
+    async fn setup_single_contract_env(
+        addr: Address,
+        contracts: ContractAddresses,
+    ) -> anyhow::Result<(BlokliDb, MockChainLogHandler)> {
+        let db = BlokliDb::new_in_memory().await?;
+        let topic = Hash::create(&[b"my topic"]);
+        db.ensure_logs_origin(vec![(addr, topic)]).await?;
+
+        let mut handlers = MockChainLogHandler::new();
+        handlers.expect_contract_addresses().return_const(vec![addr]);
+        handlers
+            .expect_contract_address_topics()
+            .return_const(vec![B256::from_slice(topic.as_ref())]);
+        handlers.expect_contract_addresses_map().return_const(contracts);
+        Ok((db, handlers))
+    }
+
+    // The indexer must take the head lag sample after it commits the block.
+    #[tokio::test]
+    async fn test_indexer_head_lag_sampling_near_tip_and_backlog() -> anyhow::Result<()> {
+        let addr = Address::new(b"my address 123456789");
+        let head_block = 10;
+        let block_id = head_block + 1;
+
+        // Near the tip: the indexer commits the block, then samples the cached header timestamp.
+        let (db, handlers) = setup_single_contract_env(addr, ContractAddresses::default()).await?;
+        let samples = Arc::new(StdAtomicUsize::new(0));
+        let sampled = samples.clone();
+        let mut rpc = MockHoprIndexerOps::new();
+        rpc.expect_subscribe_tip().returning(|| None);
+        rpc.expect_cached_confirmed_block()
+            .times(usize::from(cfg!(feature = "telemetry")))
+            .return_const(Some(head_block));
+        rpc.expect_block_number().times(2).returning(move || Ok(head_block));
+        rpc.expect_get_channel_closure_notice_period()
+            .returning(|| Ok(Duration::from_secs(1)));
+        rpc.expect_try_stream_logs()
+            .times(1)
+            .withf(move |start: &u64, _, is_synced: &bool| *start == block_id && *is_synced)
+            .return_once(move |_, _, _| {
+                Ok(Box::pin(futures::stream::iter(vec![BlockWithLogs {
+                    block_id,
+                    logs: BTreeSet::new(),
+                }])))
+            });
+        rpc.expect_cached_header_timestamp()
+            .times(usize::from(cfg!(feature = "telemetry")))
+            .returning(move |block| {
+                assert_eq!(block, block_id);
+                sampled.fetch_add(1, StdOrdering::SeqCst);
+                Some(1_700_000_000)
+            });
+
+        let indexer = Indexer::new(
+            rpc,
+            handlers,
+            db,
+            test_indexer_config(block_id),
+            IndexerState::default(),
+        )
+        .without_panic_on_completion();
+        let abort_handle = indexer.start().await?;
+        for _ in 0..100 {
+            if samples.load(StdOrdering::SeqCst) > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        abort_handle.abort();
+        assert_eq!(
+            samples.load(StdOrdering::SeqCst),
+            usize::from(cfg!(feature = "telemetry"))
+        );
+
+        // A backlog block far behind the confirmed tip: the indexer skips the header lookup.
+        let (db, handlers) = setup_single_contract_env(addr, ContractAddresses::default()).await?;
+        let mut rpc = MockHoprIndexerOps::new();
+        rpc.expect_subscribe_tip().returning(|| None);
+        rpc.expect_block_number().times(2).returning(move || Ok(head_block));
+        rpc.expect_cached_confirmed_block()
+            .times(usize::from(cfg!(feature = "telemetry")))
+            .return_const(Some(block_id + HEAD_LAG_SAMPLE_WINDOW + 1));
+        rpc.expect_get_channel_closure_notice_period()
+            .returning(|| Ok(Duration::from_secs(1)));
+        rpc.expect_try_stream_logs()
+            .times(1)
+            .withf(move |start: &u64, _, is_synced: &bool| *start == block_id && *is_synced)
+            .return_once(move |_, _, _| {
+                Ok(Box::pin(futures::stream::iter(vec![BlockWithLogs {
+                    block_id,
+                    logs: BTreeSet::new(),
+                }])))
+            });
+        rpc.expect_cached_header_timestamp().never();
+
+        let indexer = Indexer::new(
+            rpc,
+            handlers,
+            db,
+            test_indexer_config(block_id),
+            IndexerState::default(),
+        )
+        .without_panic_on_completion();
+        let abort_handle = indexer.start().await?;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        abort_handle.abort();
+
+        // Without a confirmed height, the sample is skipped and no RPC call occurs. Then check the
+        // boundaries of the window.
+        let mut rpc = MockHoprIndexerOps::new();
+        rpc.expect_cached_confirmed_block()
+            .times(usize::from(cfg!(feature = "telemetry")))
+            .return_const(None);
+        rpc.expect_cached_header_timestamp().never();
+        rpc.expect_block_number().never();
+        maybe_record_head_lag(&rpc, 1);
+
+        assert!(is_near_confirmed_tip(100, 100));
+        assert!(is_near_confirmed_tip(100, 100 - HEAD_LAG_SAMPLE_WINDOW));
+        assert!(!is_near_confirmed_tip(100, 100 - HEAD_LAG_SAMPLE_WINDOW - 1));
+        assert!(is_near_confirmed_tip(10, 11));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_indexer_halts_without_processing_blocks_when_verification_failed() -> anyhow::Result<()> {
+        let addr = Address::new(b"my address 123456789");
+        let (db, mut handlers) = setup_single_contract_env(addr, ContractAddresses::default()).await?;
+
+        let head_block = 10;
+        let block = BlockWithLogs {
+            block_id: head_block + 1,
+            logs: build_announcement_logs(addr, 1, head_block + 1, 1)?
+                .into_iter()
+                .collect(),
+        };
+
+        let processed = Arc::new(Notify::new());
+        let processed_for_handler = processed.clone();
+        handlers.expect_collect_log_event().returning(move |_, _| {
+            processed_for_handler.notify_one();
+            Ok(())
+        });
+
+        let stream_requested = Arc::new(Notify::new());
+        let requested_for_rpc = stream_requested.clone();
+        let mut rpc = mock_rpc();
+        rpc.expect_block_number().times(2).returning(move || Ok(head_block));
+        rpc.expect_get_channel_closure_notice_period()
+            .returning(|| Ok(Duration::from_secs(1)));
+        rpc.expect_try_stream_logs()
+            .times(1)
+            .withf(move |start: &u64, _, is_synced: &bool| *start == head_block + 1 && *is_synced)
+            .return_once(move |_, _, _| {
+                requested_for_rpc.notify_one();
+                Ok(Box::pin(futures::stream::iter(vec![block])))
+            });
+
+        let indexer_state = IndexerState::default();
+        indexer_state.mark_verification_failed();
+        let indexer = Indexer::new(
+            rpc,
+            handlers,
+            db.clone(),
+            test_indexer_config(head_block + 1),
+            indexer_state,
+        )
+        .without_panic_on_completion();
+
+        let abort_handle = indexer.start().await?;
+        wait_for_setup(&stream_requested, "stream_requested").await;
+        assert_halts_without_progress(processed.notified(), "indexer must not process a block after halt").await;
+        abort_handle.abort();
+        assert_eq!(db.get_logs_count(None, None).await?, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_historical_phase_halts_before_storing_the_next_block_when_verification_failed() -> anyhow::Result<()>
+    {
+        let addr = Address::new(b"my address 123456789");
+        let (db, mut handlers) = setup_single_contract_env(addr, ContractAddresses::default()).await?;
+
+        let indexer_state = IndexerState::default();
+        let state_for_handler = indexer_state.clone();
+        let first_processed = Arc::new(Notify::new());
+        let second_processed = Arc::new(Notify::new());
+        let first_for_handler = first_processed.clone();
+        let second_for_handler = second_processed.clone();
+        handlers.expect_collect_log_event().returning(move |log, _| {
+            match log.block_number {
+                1 => {
+                    state_for_handler.mark_verification_failed();
+                    first_for_handler.notify_one();
+                }
+                2 => second_for_handler.notify_one(),
+                _ => {}
+            }
+            Ok(())
+        });
+
+        let first_block = BlockWithLogs {
+            block_id: 1,
+            logs: build_announcement_logs(addr, 1, 1, 0)?.into_iter().collect(),
+        };
+        let second_block = BlockWithLogs {
+            block_id: 2,
+            logs: build_announcement_logs(addr, 1, 2, 0)?.into_iter().collect(),
+        };
+        let mut rpc = mock_rpc();
+        rpc.expect_block_number().times(2).returning(|| Ok(2));
+        rpc.expect_get_channel_closure_notice_period()
+            .returning(|| Ok(Duration::from_secs(1)));
+        rpc.expect_try_stream_logs()
+            .times(1)
+            .withf(|start: &u64, _, is_synced: &bool| *start == 1 && !*is_synced)
+            .return_once(move |_, _, _| Ok(Box::pin(futures::stream::iter(vec![first_block, second_block]))));
+
+        let indexer = Indexer::new(rpc, handlers, db.clone(), test_indexer_config(1), indexer_state.clone())
+            .without_panic_on_completion();
+        let task = tokio::spawn(async move { indexer.start().await });
+
+        wait_for_setup(&first_processed, "first_processed").await;
+        assert_halts_without_progress(
+            second_processed.notified(),
+            "historical loop must not process block after failure",
+        )
+        .await;
+        assert!(indexer_state.verification_failed());
+        assert_eq!(db.get_logs_count(None, None).await?, 1);
+        tokio::time::timeout(HALT_SETUP_TIMEOUT, task).await???.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_persisted_verification_halt_skips_startup_without_rpc_calls() -> anyhow::Result<()> {
+        let addr = Address::new(b"my address 123456789");
+        let db = BlokliDb::new_in_memory().await?;
+        db.set_verification_failed_at(Some(11)).await?;
+
+        for verify_finalized in [true, false] {
+            let fresh = IndexerState::default();
+            let mut handlers = MockChainLogHandler::new();
+            handlers.expect_contract_addresses().return_const(vec![addr]);
+            handlers
+                .expect_contract_addresses_map()
+                .return_const(ContractAddresses::default());
+            handlers.expect_contract_address_topics().return_const(Vec::new());
+
+            let indexer = Indexer::new(
+                MockHoprIndexerOps::new(),
+                handlers,
+                db.clone(),
+                IndexerConfig {
+                    verify_finalized,
+                    ..Default::default()
+                },
+                fresh.clone(),
+            );
+            let handle = tokio::time::timeout(Duration::from_secs(1), indexer.start()).await??;
+            assert!(fresh.verification_failed());
+            handle.abort();
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_stored_block_logs_match_the_canonical_no_token_set() -> anyhow::Result<()> {
+        let db = BlokliDb::new_in_memory().await?;
+        let announcement_address = Address::from([0x11; 20]);
+        let token_address = Address::from([0x22; 20]);
+
+        let mut handlers = MockChainLogHandler::new();
+        handlers
+            .expect_contract_addresses()
+            .return_const(vec![announcement_address, token_address]);
+        handlers
+            .expect_contract_addresses_map()
+            .return_const(ContractAddresses {
+                token: token_address,
+                ..ContractAddresses::default()
+            });
+        handlers.expect_contract_address_topics().return_const(Vec::new());
+
+        let base_log = build_announcement_logs(announcement_address, 1, 11, 0)?.remove(0);
+        let token_log = SerializableLog {
+            address: token_address,
+            topics: vec![Approval::SIGNATURE_HASH.0],
+            data: vec![1, 2, 3],
+            tx_index: 1,
+            block_number: 11,
+            block_hash: Hash::create(&[b"block 11"]).into(),
+            tx_hash: Hash::create(&[b"token tx"]).into(),
+            log_index: 1,
+            removed: false,
+            ..Default::default()
+        };
+        let block = BlockWithLogs {
+            block_id: 11,
+            logs: BTreeSet::from([base_log.clone(), token_log]),
+        };
+
+        Indexer::<MockHoprIndexerOps, MockChainLogHandler, BlokliDb>::store_block_logs(&db, &handlers, &block).await?;
+        let stored = db.get_logs(Some(11), Some(0)).await?;
+        assert_eq!(stored.len(), 1);
+        let static_addresses = BTreeSet::from([announcement_address, token_address]);
+        assert!(compare_logs(&stored, &[base_log], &static_addresses).is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_post_finality_verification_subscribes_only_when_enabled() -> anyhow::Result<()> {
+        let addr = Address::new(b"my address 123456789");
+        for (verify_finalized, expected_calls) in [(true, 1usize), (false, 0usize)] {
+            let (db, handlers) = setup_single_contract_env(addr, ContractAddresses::default()).await?;
+            let head_block = 10;
+            let subscribe_calls = Arc::new(StdAtomicUsize::new(0));
+            let calls = subscribe_calls.clone();
+            let mut rpc = MockHoprIndexerOps::new();
+            rpc.expect_subscribe_tip().returning(move || {
+                calls.fetch_add(1, StdOrdering::SeqCst);
+                None
+            });
+            rpc.expect_block_number().times(2).returning(move || Ok(head_block));
+            rpc.expect_get_channel_closure_notice_period()
+                .returning(|| Ok(Duration::from_secs(1)));
+            rpc.expect_try_stream_logs()
+                .times(1)
+                .withf(move |start: &u64, _, is_synced: &bool| *start == head_block + 1 && *is_synced)
+                .return_once(|_, _, _| Ok(Box::pin(futures::stream::empty())));
+
+            let mut cfg = test_indexer_config(head_block + 1);
+            cfg.verify_finalized = verify_finalized;
+            let indexer = Indexer::new(rpc, handlers, db, cfg, IndexerState::default()).without_panic_on_completion();
+            let abort_handle = indexer.start().await?;
+            assert_eq!(subscribe_calls.load(StdOrdering::SeqCst), expected_calls);
+            abort_handle.abort();
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn test_indexer_should_check_the_db_for_last_processed_block_and_supply_none_if_none_is_found()
     -> anyhow::Result<()> {
         let mut handlers = MockChainLogHandler::new();
-        let mut rpc = MockHoprIndexerOps::new();
+        let mut rpc = mock_rpc();
         let db = BlokliDb::new_in_memory().await?;
 
         let addr = Address::new(b"my address 123456789");
@@ -2091,7 +4052,7 @@ mod tests {
     async fn test_indexer_should_check_the_db_for_last_processed_block_and_supply_it_when_found() -> anyhow::Result<()>
     {
         let mut handlers = MockChainLogHandler::new();
-        let mut rpc = MockHoprIndexerOps::new();
+        let mut rpc = mock_rpc();
         let db = BlokliDb::new_in_memory().await?;
         let head_block = 1000;
         let latest_block = 15u64;
@@ -2168,7 +4129,7 @@ mod tests {
     #[tokio::test]
     async fn test_indexer_should_pass_blocks_that_are_finalized() -> anyhow::Result<()> {
         let mut handlers = MockChainLogHandler::new();
-        let mut rpc = MockHoprIndexerOps::new();
+        let mut rpc = mock_rpc();
         let db = BlokliDb::new_in_memory().await?;
 
         let cfg = IndexerConfig::default();
@@ -2262,7 +4223,7 @@ mod tests {
             let (tx, rx) = unbounded::<BlockWithLogs>();
 
             let head_block = 5;
-            let mut rpc = MockHoprIndexerOps::new();
+            let mut rpc = mock_rpc();
             rpc.expect_block_number().returning(move || Ok(head_block));
             rpc.expect_try_stream_logs()
                 .times(1)
@@ -2297,7 +4258,7 @@ mod tests {
                 true,
                 false,
                 false,
-                false,
+                None,
                 None,
                 "/tmp/test_data".to_string(),
                 1000,
@@ -2362,7 +4323,7 @@ mod tests {
             let (tx, rx) = unbounded::<BlockWithLogs>();
 
             let head_block = 5;
-            let mut rpc = MockHoprIndexerOps::new();
+            let mut rpc = mock_rpc();
             rpc.expect_block_number().returning(move || Ok(head_block));
             rpc.expect_try_stream_logs()
                 .times(1)
@@ -2398,7 +4359,7 @@ mod tests {
                 true,
                 false,
                 false,
-                false,
+                None,
                 None,
                 "/tmp/test_data".to_string(),
                 1000,
@@ -2422,7 +4383,7 @@ mod tests {
     #[tokio::test]
     async fn test_pre_start_fails_when_configured_snapshot_restore_fails() -> anyhow::Result<()> {
         let db = BlokliDb::new_in_memory().await?;
-        let rpc = MockHoprIndexerOps::new();
+        let rpc = mock_rpc();
         let handlers = MockChainLogHandler::new();
         let temp_dir = tempfile::tempdir()?;
 
@@ -2435,8 +4396,8 @@ mod tests {
                 true,
                 true,
                 false,
-                false,
                 Some("file:///definitely/missing/snapshot.tar.xz".to_string()),
+                Some("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".to_string()),
                 temp_dir.path().display().to_string(),
                 1000,
                 10,
@@ -2468,7 +4429,7 @@ mod tests {
     #[test_log::test(tokio::test)]
     async fn test_indexer_should_yield_back_once_the_past_events_are_indexed() -> anyhow::Result<()> {
         let mut handlers = MockChainLogHandler::new();
-        let mut rpc = MockHoprIndexerOps::new();
+        let mut rpc = mock_rpc();
         let db = BlokliDb::new_in_memory().await?;
 
         let cfg = IndexerConfig::default();
@@ -2565,7 +4526,7 @@ mod tests {
 
         let (mut tx, rx) = unbounded::<BlockWithLogs>();
 
-        let mut rpc = MockHoprIndexerOps::new();
+        let mut rpc = mock_rpc();
         rpc.expect_try_stream_logs()
             .once()
             .withf(move |x: &u64, _y: &FilterSet, is_synced: &bool| *x == last_processed_block + 1 && !*is_synced)
@@ -2610,7 +4571,7 @@ mod tests {
             false,
             false,
             false,
-            false,
+            None,
             None,
             "/tmp/test_data".to_string(),
             1000,
@@ -3752,5 +5713,104 @@ mod tests {
         assert_eq!(found_state.published_log_index, 0, "Should use synthetic log_index 0");
 
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_retry_with_backoff_does_not_repeat_a_successful_operation() {
+        let calls = StdAtomicUsize::new(0);
+
+        let result: StdResult<u32, String> = retry_with_backoff(4, Duration::from_millis(1), || {
+            calls.fetch_add(1, StdOrdering::SeqCst);
+            async { Ok(1) }
+        })
+        .await;
+
+        assert_eq!(result, Ok(1));
+        assert_eq!(calls.load(StdOrdering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn test_pending_safes_lookup_that_recovers_queues_the_safes() {
+        let state = IndexerState::default();
+        let calls = StdAtomicUsize::new(0);
+        let safes = vec![Address::from([0x51; 20]), Address::from([0x52; 20])];
+
+        let queued = queue_pending_safe_owner_snapshots(
+            || {
+                let call = calls.fetch_add(1, StdOrdering::SeqCst) + 1;
+                let safes = safes.clone();
+                async move {
+                    if call < 2 {
+                        Err("db stall".to_string())
+                    } else {
+                        Ok(safes)
+                    }
+                }
+            },
+            &state,
+            3,
+            Duration::from_millis(1),
+        )
+        .await;
+
+        assert_eq!(queued, Ok(2));
+        assert_eq!(calls.load(StdOrdering::SeqCst), 2);
+        let mut pending = state.take_pending_safe_owner_snapshots();
+        pending.sort();
+        assert_eq!(pending, safes);
+    }
+
+    #[tokio::test]
+    async fn test_pending_safes_lookup_that_keeps_failing_returns_the_error() {
+        let state = IndexerState::default();
+        let calls = StdAtomicUsize::new(0);
+
+        let queued = queue_pending_safe_owner_snapshots(
+            || {
+                let call = calls.fetch_add(1, StdOrdering::SeqCst) + 1;
+                async move { Err::<Vec<Address>, _>(format!("db stall {call}")) }
+            },
+            &state,
+            3,
+            Duration::from_millis(1),
+        )
+        .await;
+
+        assert_eq!(queued, Err("db stall 3".to_string()));
+        assert!(state.take_pending_safe_owner_snapshots().is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_retry_with_backoff_succeeds_once_the_operation_recovers() {
+        let calls = StdAtomicUsize::new(0);
+
+        let result: StdResult<usize, String> = retry_with_backoff(5, Duration::from_millis(1), || {
+            let call = calls.fetch_add(1, StdOrdering::SeqCst) + 1;
+            async move {
+                if call < 3 {
+                    Err(format!("stall {call}"))
+                } else {
+                    Ok(call)
+                }
+            }
+        })
+        .await;
+
+        assert_eq!(result, Ok(3));
+        assert_eq!(calls.load(StdOrdering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn test_retry_with_backoff_returns_the_last_error_after_the_last_attempt() {
+        let calls = StdAtomicUsize::new(0);
+
+        let result: StdResult<(), String> = retry_with_backoff(4, Duration::from_millis(1), || {
+            let call = calls.fetch_add(1, StdOrdering::SeqCst) + 1;
+            async move { Err(format!("stall {call}")) }
+        })
+        .await;
+
+        assert_eq!(result, Err("stall 4".to_string()));
+        assert_eq!(calls.load(StdOrdering::SeqCst), 4);
     }
 }

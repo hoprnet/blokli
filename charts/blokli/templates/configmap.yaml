@@ -30,19 +30,52 @@ data:
     curvy_aggregator = "{{ required "config.curvyAggregator is required" .Values.config.curvyAggregator }}"
     {{- end }}
     max_block_range = {{ .Values.config.maxBlockRange }}
+    block_range_reprobe_interval = {{ .Values.config.blockRangeReprobeInterval | int }}
 
     # Indexer settings
     [indexer]
     fast_sync = {{ .Values.config.indexer.fastSync }}
     enable_logs_snapshot = {{ .Values.config.indexer.enableLogsSnapshot }}
-    {{- if .Values.config.indexer.enableSafeIndexing }}
-    enable_safe_indexing = {{ .Values.config.indexer.enableSafeIndexing }}
-    {{- end }}
     {{- if .Values.config.indexer.enableCurvyIndexing }}
     enable_curvy_indexing = {{ .Values.config.indexer.enableCurvyIndexing }}
     {{- end }}
     {{- if .Values.config.indexer.enableLogsSnapshot }}
     logs_snapshot_url = "{{ required "config.indexer.logsSnapshotUrl is required" .Values.config.indexer.logsSnapshotUrl }}"
+    logs_snapshot_sha256 = "{{ required "config.indexer.logsSnapshotSha256 is required" .Values.config.indexer.logsSnapshotSha256 }}"
+    {{- end }}
+
+    {{- $headSubscription := .Values.config.indexer.headTracking.headSubscription | toString }}
+    {{- $headPollInterval := .Values.config.indexer.headTracking.headPollInterval | toString }}
+    {{- if or (ne $headSubscription "") (ne $headPollInterval "") }}
+    # Chain head tracking
+    [indexer.head_tracking]
+    {{- if ne $headSubscription "" }}
+    head_subscription = {{ $headSubscription }}
+    {{- end }}
+    {{- if ne $headPollInterval "" }}
+    head_poll_interval = {{ $headPollInterval | quote }}
+    {{- end }}
+    {{- end }}
+
+    {{- $confirmationMode := .Values.config.indexer.confirmation.mode | toString }}
+    {{- $confirmationDepth := .Values.config.indexer.confirmation.depth | toString }}
+    {{- $maxSafeGap := .Values.config.indexer.confirmation.maxSafeGap | toString }}
+    {{- $verifyFinalized := .Values.config.indexer.confirmation.verifyFinalized | toString }}
+    {{- if or (ne $confirmationMode "") (ne $confirmationDepth "") (ne $maxSafeGap "") (ne $verifyFinalized "") }}
+    # Confirmation rule
+    [indexer.confirmation]
+    {{- if ne $confirmationMode "" }}
+    mode = {{ $confirmationMode | quote }}
+    {{- end }}
+    {{- if ne $confirmationDepth "" }}
+    depth = {{ $confirmationDepth | int }}
+    {{- end }}
+    {{- if ne $maxSafeGap "" }}
+    max_safe_gap = {{ .Values.config.indexer.confirmation.maxSafeGap | int64 }}
+    {{- end }}
+    {{- if ne $verifyFinalized "" }}
+    verify_finalized = {{ $verifyFinalized }}
+    {{- end }}
     {{- end }}
 
     # Indexer subscription configuration
@@ -57,6 +90,43 @@ data:
     playground_enabled = {{ .Values.config.api.playgroundEnabled }}
     {{- $gm := .Values.config.api.gasMultiplier | toString }}
     gas_multiplier = {{ if contains "." $gm }}{{ $gm }}{{ else }}{{ $gm }}.0{{ end }}
+    min_max_fee_per_gas = {{ .Values.config.api.minMaxFeePerGas | int }}
+    {{- if hasKey .Values.config.api "maxMaxFeePerGas" }}
+    max_max_fee_per_gas = {{ .Values.config.api.maxMaxFeePerGas | int }}
+    {{- end }}
+    min_priority_fee_per_gas = {{ .Values.config.api.minPriorityFeePerGas | int }}
+    {{- if hasKey .Values.config.api "maxPriorityFeePerGas" }}
+    max_priority_fee_per_gas = {{ .Values.config.api.maxPriorityFeePerGas | int }}
+    {{- end }}
+    {{- if hasKey .Values.config.api "baseFeeHeadroomFactor" }}
+    {{- $bf := .Values.config.api.baseFeeHeadroomFactor | toString }}
+    base_fee_headroom_factor = {{ if regexMatch "^[0-9]+$" $bf }}{{ $bf }}.0{{ else }}{{ $bf }}{{ end }}
+    {{- end }}
+    max_query_depth = {{ .Values.config.api.maxQueryDepth | int }}
+    max_query_complexity = {{ .Values.config.api.maxQueryComplexity | int }}
+    database_max_connections = {{ .Values.config.api.databaseMaxConnections | int }}
+    max_concurrent_snapshots = {{ .Values.config.api.maxConcurrentSnapshots | int }}
+    snapshot_queue_timeout = "{{ .Values.config.api.snapshotQueueTimeout }}"
+
+    # Transaction submission and revert-reason tracing
+    [api.transactions]
+    max_submitted_transactions = {{ .Values.config.api.transactions.maxSubmittedTransactions | int }}
+    max_submitted_transactions_per_identity = {{ .Values.config.api.transactions.maxSubmittedTransactionsPerIdentity | int }}
+    max_terminal_transactions = {{ .Values.config.api.transactions.maxTerminalTransactions | int }}
+    terminal_transaction_ttl = {{ .Values.config.api.transactions.terminalTransactionTtl | quote }}
+    unmined_timeout = {{ .Values.config.api.transactions.unminedTimeout | quote }}
+    max_concurrent_trace_jobs = {{ .Values.config.api.transactions.maxConcurrentTraceJobs | int }}
+    max_queued_trace_jobs = {{ .Values.config.api.transactions.maxQueuedTraceJobs | int }}
+    enable_revert_reason_tracing = {{ .Values.config.api.transactions.enableRevertReasonTracing }}
+    enable_hopr_action_validation = {{ .Values.config.api.transactions.enableHoprActionValidation }}
+    hopr_action_ttl = {{ .Values.config.api.transactions.hoprActionTtl | quote }}
+    hopr_invalid_action_threshold = {{ .Values.config.api.transactions.hoprInvalidActionThreshold | int }}
+    hopr_invalid_action_cooldown = {{ .Values.config.api.transactions.hoprInvalidActionCooldown | quote }}
+
+    # SSE keepalive
+    [api.sse_keepalive]
+    enabled = {{ .Values.config.api.sseKeepalive.enabled }}
+    interval = {{ .Values.config.api.sseKeepalive.interval | quote }}
 
     # Health check configuration
     [api.health]

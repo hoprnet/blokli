@@ -25,15 +25,19 @@ pub mod custom_abis;
 pub mod errors;
 pub mod handlers;
 pub(crate) mod numeric;
+pub(crate) mod safe_owner_refresh;
 pub mod snapshot;
 pub mod startup;
 pub mod state;
+#[cfg(test)]
+pub(crate) mod test_postgres;
 pub mod traits;
 pub mod utils;
+pub mod verification;
 
 /// Configuration for the chain indexer functionality.
 ///
 /// Includes settings for fast synchronization and snapshot downloads.
-pub use config::IndexerConfig;
+pub use config::{IndexerConfig, SafeTxPrefetchConfig};
 /// Shared state for coordinating indexer operations with subscriptions
 pub use state::IndexerState;

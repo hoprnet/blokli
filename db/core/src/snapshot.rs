@@ -23,9 +23,9 @@ use crate::{
 pub const SNAPSHOT_SQL_FILE: &str = "hopr_logs.sql";
 const SNAPSHOT_PAGE_SIZE: u64 = 10_000;
 const DEFAULT_IMPORT_BATCH_SIZE: usize = 1_000;
-const SQLITE_MAX_VARIABLE_NUMBER: usize = 999;
-const LOG_INSERT_COLUMNS: usize = 10;
-const LOG_STATUS_INSERT_COLUMNS: usize = 8;
+pub(crate) const SQLITE_MAX_VARIABLE_NUMBER: usize = 999;
+pub(crate) const LOG_INSERT_COLUMNS: usize = 10;
+pub(crate) const LOG_STATUS_INSERT_COLUMNS: usize = 8;
 const LOG_TOPIC_INFO_INSERT_COLUMNS: usize = 3;
 const TIMESTAMP_FORMAT: &str = "%Y-%m-%d %H:%M:%S%.f";
 
@@ -414,7 +414,7 @@ pub fn validate_logs_snapshot_sql(sql_path: &Path) -> Result<LogsSnapshotInfo> {
     })
 }
 
-fn import_batch_size(backend: DatabaseBackend, nr_of_columns: usize) -> usize {
+pub(crate) fn import_batch_size(backend: DatabaseBackend, nr_of_columns: usize) -> usize {
     if backend == DatabaseBackend::Sqlite {
         (SQLITE_MAX_VARIABLE_NUMBER / nr_of_columns).max(1)
     } else {
@@ -896,11 +896,11 @@ mod tests {
             block_number,
             tx_index,
             log_index,
-            block_hash: [block_number as u8; 32].into(),
-            tx_hash: [tx_index as u8; 32].into(),
-            address: [log_index as u8; 20].into(),
+            block_hash: [block_number.to_le_bytes()[0]; 32],
+            tx_hash: [tx_index.to_le_bytes()[0]; 32],
+            address: [log_index.to_le_bytes()[0]; 20].into(),
             topics: vec![Hash::create(&[b"topic"]).into()],
-            data: vec![9, 8, 7].into(),
+            data: vec![9, 8, 7],
             removed: false,
             processed: Some(true),
             processed_at: Some(DateTime::from_timestamp_millis(1_700_000_000_000).expect("valid timestamp")),

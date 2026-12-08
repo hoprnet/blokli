@@ -35,6 +35,7 @@ use crate::{
     errors::{CoreEthereumIndexerError, Result},
     numeric::{u64_to_u32, u256_to_u32, u256_to_u64},
     state::IndexerEvent,
+    traits::PrefetchedLogData,
 };
 
 mod announcements;
@@ -85,7 +86,6 @@ pub struct ContractEventHandlers<T, Db> {
     _rpc_operations: T,
     /// indexer state for publishing events to subscribers
     pub(super) indexer_state: IndexerState,
-    pub(super) enable_safe_indexing: bool,
     pub(super) enable_curvy_indexing: bool,
 }
 
@@ -99,7 +99,7 @@ impl<T, Db> Debug for ContractEventHandlers<T, Db> {
 
 impl<T, Db> ContractEventHandlers<T, Db>
 where
-    T: HoprIndexerRpcOperations + Clone + Send + 'static,
+    T: HoprIndexerRpcOperations + Clone + Send + Sync + 'static,
     Db: BlokliDbAllOperations + Clone,
 {
     /// Creates a new instance of contract event handlers with RPC operations support.
@@ -123,7 +123,6 @@ where
         db: Db,
         rpc_operations: T,
         indexer_state: IndexerState,
-        enable_safe_indexing: bool,
         enable_curvy_indexing: bool,
     ) -> Self {
         Self {
@@ -131,7 +130,6 @@ where
             db,
             _rpc_operations: rpc_operations,
             indexer_state,
-            enable_safe_indexing,
             enable_curvy_indexing,
         }
     }
@@ -255,10 +253,6 @@ where
             .await?
             .is_some()
         {
-            if !self.enable_safe_indexing {
-                debug!(address = %log.address, "Ignoring Safe contract event because Safe indexing is disabled");
-                return Ok(vec![]);
-            }
             let event = SafeContractEvents::decode_log(&primitive_log)?;
             self.on_safe_contract_event(tx, log.address, &log, event.data, is_synced)
                 .await
@@ -385,28 +379,47 @@ where
     }
 
     async fn collect_log_event(&self, slog: SerializableLog, is_synced: bool) -> Result<()> {
+        self.collect_log_events(vec![slog], is_synced, PrefetchedLogData::default())
+            .await
+    }
+
+    fn supports_atomic_batches(&self) -> bool {
+        true
+    }
+
+    async fn collect_log_events(
+        &self,
+        slogs: Vec<SerializableLog>,
+        is_synced: bool,
+        _prefetched: PrefetchedLogData,
+    ) -> Result<()> {
         let myself = self.clone();
         let events = self
             .db
             .begin_transaction()
             .await?
             .perform(move |tx| {
-                let log = slog.clone();
-                let tx_hash = Hash::from(log.tx_hash);
-                let log_id = log.log_index;
-                let block_id = log.block_number;
-
                 Box::pin(async move {
-                    match myself.process_log_event(tx, log, is_synced).await {
-                        Ok(events) => {
-                            debug!(block_id, %tx_hash, log_id, "processed log successfully");
-                            Ok(events)
-                        }
-                        Err(error) => {
-                            error!(block_id, %tx_hash, log_id, %error, "error processing log in tx");
-                            Err(error)
+                    let mut events = Vec::new();
+
+                    for log in slogs {
+                        let tx_hash = Hash::from(log.tx_hash);
+                        let log_id = log.log_index;
+                        let block_id = log.block_number;
+
+                        match myself.process_log_event(tx, log, is_synced).await {
+                            Ok(log_events) => {
+                                debug!(block_id, %tx_hash, log_id, "processed log successfully");
+                                events.extend(log_events);
+                            }
+                            Err(error) => {
+                                error!(block_id, %tx_hash, log_id, %error, "error processing log in tx");
+                                return Err(error);
+                            }
                         }
                     }
+
+                    Ok(events)
                 })
             })
             .await?;
@@ -465,9 +478,6 @@ mod tests {
         rpc_operations
             .expect_get_hopr_module_from_safe()
             .returning(move |_| Ok(Some(module_addr)));
-        rpc_operations
-            .expect_get_logs_for_address()
-            .returning(|_, _, _, _| Ok(vec![]));
 
         let clonable_rpc = ClonableMockOperations {
             inner: Arc::new(rpc_operations),

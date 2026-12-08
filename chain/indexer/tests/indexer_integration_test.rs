@@ -145,6 +145,10 @@ mod integration_tests {
             Ok(1000)
         }
 
+        async fn block_hash(&self, _block: u64) -> blokli_chain_rpc::errors::Result<Option<Hash>> {
+            Ok(None)
+        }
+
         async fn get_hopr_allowance(
             &self,
             _owner: Address,
@@ -155,6 +159,14 @@ mod integration_tests {
 
         async fn get_transaction_bytes(&self, tx_hash: Hash) -> blokli_chain_rpc::errors::Result<Vec<u8>> {
             Err(RpcError::TransactionNotFound(tx_hash))
+        }
+
+        async fn get_safe_owners_and_threshold(
+            &self,
+            _safe_address: Address,
+            _block: u64,
+        ) -> blokli_chain_rpc::errors::Result<blokli_chain_rpc::SafeOwnersSnapshot> {
+            Err(RpcError::Other("unused".into()))
         }
 
         async fn get_xdai_balance(&self, _address: Address) -> blokli_chain_rpc::errors::Result<XDaiBalance> {
