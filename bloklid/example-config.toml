@@ -14,7 +14,14 @@ network = "jura-dev"
 # If not specified, uses the network's default RPC endpoint (default: http://localhost:8545)
 rpc_url = "http://localhost:8545"
 
-# Maximum number of RPC requests per second (0 for unlimited)
+# WebSocket URL for newHeads notifications. This value is optional.
+# If it is not set, bloklid uses rpc_url and replaces http(s) with ws(s).
+# If the provider serves WebSocket on a different path or port, set this value.
+# rpc_ws_url = "wss://rpc.gnosischain.com/wss"
+
+# Hard cap on RPC requests per second, enforced by a token bucket on the shared RPC client
+# (indexer, transaction executor, transaction monitor and API all share this budget).
+# Retried requests count towards the cap. A burst of up to a tenth of the rate (at least 1 request) is allowed.
 # If omitted, defaults to 100 req/sec. Set to 0 for unlimited, or a positive value to override the default.
 max_rpc_requests_per_sec = 0
 
@@ -23,6 +30,13 @@ max_rpc_requests_per_sec = 0
 # until the RPC endpoint rejects it. Set to 0 to auto-discover with the
 # default 10000-block ceiling.
 max_block_range = 10000
+
+# Number of consecutive successful eth_getLogs requests spanning the full block
+# range, when it is below max_block_range, after which a larger range is probed
+# again (default: 100). Shorter requests near the chain head do not count.
+# Lets the range recover after a region with many logs or a transient RPC
+# failure forced it down. Set to 0 to never probe upward.
+block_range_reprobe_interval = 100
 
 # Optional Curvy Aggregator proxy. When Curvy indexing is enabled, Blokli
 # resolves the Vault and optional PortalFactory from this contract during startup.
@@ -53,6 +67,11 @@ max_block_range = 10000
 #   - BLOKLI_DATABASE_TYPE=postgresql
 #   - BLOKLI_DATABASE_URL=postgresql://user:password@host:port/database
 #   - BLOKLI_DATABASE_MAX_CONNECTIONS=10 (optional, defaults to 10)
+#
+# max_connections sizes the connection pool the indexer writes through. On PostgreSQL the API
+# server reads through a second pool, sized by api.database_max_connections, so one bloklid
+# process holds up to max_connections + api.database_max_connections connections. Keep that sum
+# below the connection limit of the PostgreSQL server.
 
 [database]
 # PostgreSQL configuration (recommended for production)
@@ -114,17 +133,57 @@ fast_sync = true
 # Enable downloading a `hopr_logs.sql` snapshot archive for faster initial sync
 enable_logs_snapshot = false
 
-# URL to download logs snapshot from (optional)
-logs_snapshot_url = "https://example.com/logs-snapshot.tar.xz"
+# URL to download logs snapshot from (required when enable_logs_snapshot = true)
+# logs_snapshot_url = "https://example.com/logs-snapshot.tar.xz"
 
-# Enable indexing of Safe contract events after a Safe has been discovered
-# Safe discovery via registry/stake-factory events remains enabled regardless
-enable_safe_indexing = false
+# Expected SHA-256 digest of the snapshot archive, 64 hex characters
+# (required when enable_logs_snapshot = true or logs_snapshot_url is set)
+# The archive is rejected before extraction if its digest differs.
+# logs_snapshot_sha256 = "<64 hex characters>"
 
 # Enable note/nullifier indexing from the configured Curvy Aggregator.
 # Requires curvy_aggregator and its resolved Vault to be non-zero. A zero
 # PortalFactory is allowed, but Portal-specific GraphQL queries are unavailable.
 enable_curvy_indexing = false
+
+# Configuration for how the indexer follows the chain head.
+[indexer.head_tracking]
+# If true (default), the indexer uses WebSocket newHeads notifications.
+# If the RPC endpoint cannot serve subscriptions, the indexer uses polling.
+# Set this value to false to always use polling.
+head_subscription = true
+# Time between two polls of the chain tip (default: 1s). The value must be greater than 0.
+# Each poll is one batched JSON-RPC request with three eth_getBlockByNumber calls
+# (latest, safe, finalized).
+head_poll_interval = "1s"
+
+# Configuration for the rule that gives the confirmed block from the observed chain tip.
+[indexer.confirmation]
+# Confirmation rule: depth | safe_or_depth | safe | finalized
+# If you omit it, all networks use depth. Set safe_or_depth to use the Fast Confirmation Rule.
+# mode = "depth"
+# Number of blocks behind the latest block for `depth` and for the fallback of `safe_or_depth`.
+# If it is not set, the network value applies (1 on all networks).
+# The value must be from 1 to 100.
+# depth = 1
+# If the gap from the latest block to the safe block is this value or more, FCR is degraded
+# (default: 32). The value must be at least 1.
+max_safe_gap = 32
+# If true (default), post-finality verification compares indexed blocks with the canonical
+# chain after the blocks become final.
+# verify_finalized = true
+
+# Deprecated: the indexer no longer pre-fetches transactions, so the keys in this
+# section are accepted and ignored. They are kept so existing configs still start.
+[indexer.safe_tx_prefetch]
+# Transaction hashes packed into a single batched JSON-RPC request (default: 16)
+# Lower it if the RPC provider rejects or truncates large batch requests.
+batch_size = 16
+
+# Batched requests in flight at once (default: 8)
+# The limit is global: the indexer pre-fetches several blocks concurrently and
+# they all draw from this budget.
+concurrency = 8
 
 # GraphQL subscription behavior configuration
 [indexer.subscription]
@@ -135,10 +194,6 @@ event_bus_capacity = 1000
 # Capacity of the shutdown signal buffer
 # Typically a small value is sufficient (default: 10)
 shutdown_signal_capacity = 10
-
-# Batch size for Phase 1 historical channel queries
-# Higher values fetch more data per query but may increase latency (default: 100)
-batch_size = 100
 
 # API server configuration
 [api]
@@ -151,22 +206,44 @@ bind_address = "127.0.0.1:8080"
 # Enable the GraphQL Playground for local development only (default: false)
 playground_enabled = false
 
-# Multiplier applied to EIP-1559 gas estimates exposed by chainInfo
-# A value of 1.0 keeps RPC values unchanged; 1.5 increases maxFeePerGas and
-# maxPriorityFeePerGas by 50% (rounded up to the nearest wei).
+# Multiplier applied to the base fee and tip estimates behind the EIP-1559 fees
+# exposed by chainInfo. A value of 1.0 keeps RPC values unchanged; 1.5 increases
+# them by 50% (rounded up to the nearest wei). It is applied before
+# base_fee_headroom_factor, so the effective base fee headroom is
+# gas_multiplier x base_fee_headroom_factor. The tip cap and the max fee ceiling
+# below are applied after the multiplier and always win.
 # Must be greater than or equal to 1.
 gas_multiplier = 1.0
 
-# Lower bounds, in wei, for the EIP-1559 fees exposed by chainInfo, applied after
-# gas_multiplier. On Gnosis the RPC estimate is often a 1 wei priority fee with a
-# max fee of only twice the (tiny) base fee, which leaves transactions stuck when
-# blocks fill up. Raising the priority fee keeps the estimate's base fee headroom.
-# Nodes must hold gas_limit x maxFeePerGas upfront (10M gas when signed by hoprd),
-# so keep min_max_fee_per_gas low: 0.005 gwei needs 0.00005 xDAI. The max fee
-# floor only caps the price: transactions pay base fee + priority fee.
-# min_max_fee_per_gas must be greater than or equal to min_priority_fee_per_gas.
-min_max_fee_per_gas      = 5000000 # 0.005 gwei
-min_priority_fee_per_gas = 100     # 100 wei
+# EIP-1559 fees exposed by chainInfo, in wei. maxFeePerGas is computed from the
+# next-block base fee (eth_feeHistory) and the priority fee from the recent median
+# tip, both scaled by gas_multiplier:
+#   maxPriorityFeePerGas = clamp(median tip, min_priority_fee_per_gas, max_priority_fee_per_gas)
+#   maxFeePerGas = clamp(maxPriorityFeePerGas + base_fee_headroom_factor x base fee,
+#                        min_max_fee_per_gas, max_max_fee_per_gas)
+# If fee history is unavailable, the latest block's base fee and the node's tip
+# estimate (eth_maxPriorityFeePerGas, or eth_gasPrice minus the base fee) replace
+# those inputs, with the same headroom factor and bounds.
+# If max_max_fee_per_gas is below the scaled next-block base fee, the capped max fee
+# could not be included in the next block, so chainInfo returns no EIP-1559 fees.
+# The Gnosis base fee idles at 9-20 wei but can grow about 14x within two minutes
+# (peak seen: 0.23 gwei in 24 hours), so the max fee needs a high floor and
+# headroom. Transactions pay base fee + priority fee, not the max fee. Nodes must
+# hold gas_limit x maxFeePerGas upfront (10M gas when signed by hoprd); this
+# reserved balance is bounded by max_max_fee_per_gas (1 gwei reserves 0.01 xDAI).
+# The priority fee is paid in full on every transaction, so min_priority_fee_per_gas
+# must stay near the real minimum; the max fee floor and ceiling are caps that cost
+# nothing unless the base fee reaches them. Capping the priority fee bounds what a
+# transaction pays.
+# Constraints: min_priority_fee_per_gas <= max_priority_fee_per_gas,
+# min_priority_fee_per_gas <= min_max_fee_per_gas <= max_max_fee_per_gas,
+# max_priority_fee_per_gas <= max_max_fee_per_gas, and base_fee_headroom_factor must
+# be a finite number greater than or equal to 1.
+base_fee_headroom_factor = 8.0
+max_max_fee_per_gas      = 1000000000 # 1 gwei
+max_priority_fee_per_gas = 1000000000 # 1 gwei
+min_max_fee_per_gas      = 500000000  # 0.5 gwei
+min_priority_fee_per_gas = 100        # 100 wei
 
 # Maximum GraphQL query nesting depth. Queries exceeding this are rejected.
 # Real queries reach depth ~4; the default of 8 gives ample headroom.
@@ -178,6 +255,26 @@ max_query_depth = 8
 # (e.g. aliased nativeBalance calls) to ~10 per request.
 max_query_complexity = 500
 
+# Size of the API server's own PostgreSQL connection pool (default: 10). Queries and
+# subscriptions cannot take connections from the indexer, whose pool is sized by
+# database.max_connections. Transaction submission and monitoring still look up Safes and
+# channels through the indexer's pool. 0 is rejected.
+# SQLite and in-memory databases share the indexer's connections and ignore this setting.
+database_max_connections = 10
+
+# Maximum number of subscription snapshots loaded from the database at the same time
+# (default: 8). A subscription starts with a snapshot of the current state; when many clients
+# subscribe together, for example after a restart, the loads beyond this limit wait their turn.
+# 0 is rejected. Keep it below database_max_connections so that snapshot loads leave a
+# connection free for queries.
+max_concurrent_snapshots = 8
+
+# How long a subscription waits for its turn to load a snapshot (default: "10s"). A
+# subscription that waited this long ends: one that loads its snapshot before its stream starts
+# returns a TIMEOUT error, while subscriptions that load it inside their stream end it without an
+# error. The timeout is logged and counted, and the client reconnects.
+snapshot_queue_timeout = "10s"
+
 # Transaction submission and optional Safe revert-reason tracing controls.
 [api.transactions]
 # Global and per-signer limits for transactions awaiting receipt monitoring.
@@ -185,10 +282,32 @@ max_query_complexity = 500
 max_submitted_transactions              = 1024
 max_submitted_transactions_per_identity = 64
 
+# Retain completed transaction results for 24 hours, while capping retained terminal
+# records at 10,000. Set the TTL to "0s" or the cap to 0 to disable that eviction limit.
+max_terminal_transactions = 10000
+terminal_transaction_ttl  = "24h"
+
 # Bounds optional debug_traceTransaction enrichment for failed Safe executions.
 # Set either to 0 for unbounded. Defaults: queue 128 jobs and run 2 concurrently.
 max_concurrent_trace_jobs = 2
 max_queued_trace_jobs     = 128
+
+# Limits for the background receipt monitor. Durations accept humantime strings ("30s", "1m").
+# unmined_timeout:         how long a submitted transaction may stay unmined before it is marked as
+#                          timed out and diagnosed (default: "45s")
+# request_timeout:         maximum time for one transaction receipt RPC request (default: "30s")
+# safe_inspection_timeout: maximum time to determine the inner outcome of a confirmed Safe
+#                          transaction; on timeout the transaction stays submitted and is retried
+#                          (default: "30s")
+# revert_reason_timeout:   maximum time for one optional Safe revert-reason trace (default: "30s")
+# max_concurrent_checks:   maximum number of receipt checks running at the same time (default: 16)
+# The four durations and max_concurrent_checks must be greater than zero; bloklid refuses to
+# start otherwise.
+max_concurrent_checks   = 16
+request_timeout         = "30s"
+revert_reason_timeout   = "30s"
+safe_inspection_timeout = "30s"
+unmined_timeout         = "45s"
 
 # Set false for RPC providers that do not expose debug_traceTransaction.
 # Safe success/failure status remains available from the transaction receipt.
@@ -220,19 +339,19 @@ hopr_invalid_action_cooldown = "60s"
 enabled = true
 # Interval between keepalive comments (default: 15s)
 interval = "15s"
-# Comment text sent for keepalive messages (default: "keep-alive")
-text = "keep-alive"
 
 # Health check configuration for Kubernetes probes
 [api.health]
 # Maximum allowed indexer lag before the server reports "not ready"
 #
-# This limit is compared against finality-adjusted blocks from the RPC:
-#   lag = (rpc_block - finality) - indexed_block
+# bloklid compares this limit with the lag from the confirmed block of the chain tip tracker:
+#   lag = confirmed_block - indexed_block
 #
-# For jura-dev (Gnosis), finality=3 blocks. So with max_indexer_lag=10:
-# - The indexer can be up to 13 blocks behind the RPC chain head
-# - But must be within 10 blocks of confirmed blocks (with 3 confirmations)
+# The confirmed block follows the configured confirmation rule (depth, safe_or_depth,
+# safe, or finalized). Example for jura-dev (Gnosis) with depth=1 and max_indexer_lag=10:
+# - When the depth rule is active (mode depth, or safe_or_depth in its fallback),
+#   the indexer can be up to 11 blocks behind the RPC chain head
+# - The indexer must stay within 10 blocks of the confirmed block
 #
 # This ensures the server doesn't report "ready" when caught up to
 # unconfirmed blocks that might be reorganized.

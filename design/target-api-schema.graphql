@@ -113,9 +113,19 @@ type ChainInfo {
 	"""
 	expectedBlockTime: UInt64!
 	"""
-	Number of block confirmations required for finality
+	Configured block depth for depth-based confirmation
+	
+	The value is not the distance to a safe or finalized tip.
 	"""
 	finality: UInt64!
+	"""
+	Confirmation rule applied to the chain tip
+	"""
+	confirmationMode: ConfirmationMode!
+	"""
+	Live health of the Fast Confirmation Rule
+	"""
+	fcrStatus: FcrStatus!
 }
 
 """
@@ -258,7 +268,8 @@ Response for the legacy `compatibility` query.
 """
 type Compatibility {
 	"""
-	Server version (semver).
+	Version of the blokli-api crate, i.e. the API/schema version (semver). Not the bloklid version; see the
+	`version` query for that.
 	"""
 	apiVersion: String!
 	"""
@@ -269,6 +280,28 @@ type Compatibility {
 	Feature flags advertised by this server. Always empty since versioning is now header-based.
 	"""
 	features: [String!]!
+}
+
+"""
+Rule that gives the confirmed block from the observed chain tip
+"""
+enum ConfirmationMode {
+	"""
+	Fixed number of blocks behind the chain head
+	"""
+	DEPTH
+	"""
+	Safe tip while the Fast Confirmation Rule is healthy, else the fixed depth
+	"""
+	SAFE_OR_DEPTH
+	"""
+	Safe tip only
+	"""
+	SAFE
+	"""
+	Finalized tip only
+	"""
+	FINALIZED
 }
 
 scalar ContractAddressMap
@@ -870,9 +903,28 @@ type DeduplicatedTransaction {
 	"""
 	transaction: Transaction!
 	"""
-	The decoded HOPR operation that was deduplicated
+	The decoded HOPR operation that was deduplicated, or `raw_transaction` when the identical raw
+	transaction was resubmitted
 	"""
 	operation: String!
+}
+
+"""
+Health of the Fast Confirmation Rule, as the safe block tag shows it
+"""
+enum FcrStatus {
+	"""
+	No safe block observation exists yet
+	"""
+	UNAVAILABLE
+	"""
+	The safe block is too far behind the latest block
+	"""
+	DEGRADED
+	"""
+	The safe block is close enough to the latest block to be useful
+	"""
+	HEALTHY
 }
 
 """
@@ -1055,7 +1107,7 @@ type MutationRoot {
 	Submit a transaction synchronously
 	
 	Validates the pre-signed raw transaction data, submits it to the chain, and waits for
-	the specified number of confirmations (default: 3 blocks) before returning.
+	the specified number of confirmations (default: 3 blocks, max: 64) before returning.
 	Transaction is persisted to store and can be queried later.
 	"""
 	sendTransactionSync(input: TransactionInput!, confirmations: Int): SendTransactionSyncResult!
@@ -1399,7 +1451,10 @@ type QueryRoot {
 		chainKey: String
 	): CountResult!
 	"""
-	Retrieve a stable, paginated view of service registry entries.
+	Retrieve a stable, paginated view of service registry entries. With liveOnly enabled, each entry is checked
+	against the on-chain
+	NodeSafeRegistry (at most 16 RPC calls in flight). Its complexity grows
+	with first, so a large page can exceed the query complexity budget.
 	"""
 	services(
 		"""
@@ -1811,11 +1866,19 @@ type QueryRoot {
 	The returned `ChainInfo` contains the last indexed block number, the configured chain ID
 	and network name, human-readable token values for ticket price and key binding fee,
 	live gas fee estimates from RPC (`gasPrice`, `maxFeePerGas`, `maxPriorityFeePerGas`) in wei,
-	where `maxFeePerGas` and `maxPriorityFeePerGas` are scaled by `api.gas_multiplier` and then
-	raised to `api.min_max_fee_per_gas` and `api.min_priority_fee_per_gas`,
-	minimum incoming ticket winning probability, optional 32-byte domain separator hashes
-	for channels/ledger/safe registry as `Hex32`, a map of contract addresses, and an optional
-	channel closure grace period in seconds.
+	where `maxPriorityFeePerGas` is the scaled recent median tip from `eth_feeHistory` clamped to
+	`api.min_priority_fee_per_gas` and `api.max_priority_fee_per_gas`, and `maxFeePerGas` is that tip plus
+	the scaled next-block base fee times `api.base_fee_headroom_factor`, raised to `api.min_max_fee_per_gas`
+	and capped at `api.max_max_fee_per_gas`.
+	When `eth_feeHistory` is unavailable, the latest block's base fee and the node's tip estimate
+	(`eth_maxPriorityFeePerGas`, or `eth_gasPrice` minus the base fee) take its place, with the same formulas
+	and bounds.
+	When `api.max_max_fee_per_gas` is below the scaled next-block base fee, the capped max fee could not be
+	included in the next block, so `maxFeePerGas` and `maxPriorityFeePerGas` are null instead.
+	The `ChainInfo` also contains the minimum incoming ticket winning probability, optional
+	32-byte domain separator hashes for channels/ledger/safe registry as `Hex32`, and a map of
+	contract addresses. It also contains a channel closure grace period in seconds, the
+	configured confirmation rule, and the live health of the Fast Confirmation Rule.
 	
 	# Examples
 	
@@ -1866,7 +1929,9 @@ type QueryRoot {
 	Sum the wxHOPR token balances across indexed safe contracts.
 	
 	When `owner_address` is provided, restricts to safes whose indexed owner
-	set currently contains that address.
+	set currently contains that address. This field has a fixed complexity cost of 500, which equals the default
+	budget. It therefore cannot be combined with other top-level fields or
+	aliases under the default configuration.
 	"""
 	safesBalance(
 		"""
@@ -1875,9 +1940,10 @@ type QueryRoot {
 		ownerAddress: String
 	): SafesBalanceResult!
 	"""
-	API version information
+	Service version
 	
-	Returns the current version of the blokli-api package
+	Returns the version of the running bloklid service. This is not the API/schema version, which is
+	reported by `compatibility.apiVersion`.
 	"""
 	version: String!
 	"""
@@ -1948,11 +2014,15 @@ type RedeemedStats {
 	"""
 	redemptionCount: UInt64!
 	"""
-	Total amount from matching failed ticket redemption attempts
+	Total amount from matching failed ticket redemption attempts.
+	
+	Deprecated: failed redemptions are no longer indexed, so this is 0 for newly built indexes.
 	"""
 	rejectedAmount: TokenValueString!
 	"""
-	Total number of matching failed ticket redemption attempts
+	Total number of matching failed ticket redemption attempts.
+	
+	Deprecated: failed redemptions are no longer indexed, so this is 0 for newly built indexes.
 	"""
 	rejectionCount: UInt64!
 }
@@ -2029,11 +2099,11 @@ type Safe {
 	"""
 	chainKey: String! @deprecated(reason: "Use owners instead. chainKey is legacy Safe metadata and may not reflect the current owner set.")
 	"""
-	Current signer threshold reconstructed from indexed Safe events
+	Current signer threshold, read from the Safe contract and kept current by live Safe events
 	"""
-	threshold: String
+	threshold: String @deprecated(reason: "Read the threshold from the Safe contract. The field is kept for backward compatibility.")
 	"""
-	Current Safe owner addresses reconstructed from indexed Safe events
+	Current Safe owner addresses, read from the Safe contract and kept current by live Safe events
 	"""
 	owners: [String!]!
 	"""
@@ -2782,6 +2852,10 @@ type Transaction {
 	Internal Safe execution result (null for non-Safe transactions or before confirmation)
 	"""
 	safeExecution: SafeExecution
+	"""
+	Why the transaction was not mined (null unless the transaction timed out)
+	"""
+	diagnosis: TransactionDiagnosis
 }
 
 """
@@ -2806,6 +2880,46 @@ type TransactionCount {
 Result type for transaction count queries
 """
 union TransactionCountResult = TransactionCount | InvalidAddressError | QueryFailedError
+
+"""
+Explanation of a transaction that timed out unmined
+"""
+type TransactionDiagnosis {
+	"""
+	Why the transaction was not mined
+	"""
+	reason: UnminedReason!
+	"""
+	Fees the transaction was signed with
+	"""
+	signedFees: TransactionFees
+	"""
+	Fees a transaction should currently be signed with, when the fee estimate was available
+	"""
+	recommendedFees: TransactionFees
+	"""
+	Lowest fees at which a replacement would be accepted, when the fee estimate was available
+	"""
+	minReplacementFees: TransactionFees
+	"""
+	Seconds to wait before checking or retrying
+	"""
+	retryAfterSeconds: Int!
+}
+
+"""
+EIP-1559 fees in wei
+"""
+type TransactionFees {
+	"""
+	`maxFeePerGas` in wei
+	"""
+	maxFeePerGas: String!
+	"""
+	`maxPriorityFeePerGas` in wei
+	"""
+	maxPriorityFeePerGas: String!
+}
 
 """
 Input for transaction submission
@@ -2859,6 +2973,36 @@ enum TransactionStatus {
 scalar UInt256
 
 scalar UInt64
+
+"""
+Why a submitted transaction was not mined before it timed out
+"""
+enum UnminedReason {
+	"""
+	The node holds the transaction, but it was signed below the current recommended fee
+	"""
+	UNDERPRICED
+	"""
+	The node holds the transaction and it waits behind earlier pending transactions of the signer
+	"""
+	QUEUED
+	"""
+	An earlier nonce of the signer is neither mined nor pending
+	"""
+	NONCE_GAP
+	"""
+	The node no longer knows the transaction and its nonce is still unused
+	"""
+	DROPPED
+	"""
+	The node no longer knows the transaction and its nonce was consumed by another one
+	"""
+	REPLACED
+	"""
+	The reason could not be established
+	"""
+	UNKNOWN
+}
 
 """
 Marks an element of a GraphQL schema as no longer supported.

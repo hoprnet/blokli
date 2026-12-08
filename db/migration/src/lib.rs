@@ -11,6 +11,11 @@ mod m007_curvy_note_tree;
 mod m008_align_postgres_column_types;
 mod m009_unchecksummed_log_index;
 mod m010_safe_chain_key_index;
+mod m011_account_state_safe_address_index;
+mod m012_safe_module_address_index;
+mod m013_account_unique_chain_key;
+mod m014_safe_owner_snapshot;
+mod m015_post_finality_verification;
 
 /// This is a special block ID that even pre-dates the v3 contract deployment on Gnosis chain,
 /// and therefore could be safely used to mark data added via the migration.
@@ -43,6 +48,11 @@ impl MigratorTrait for Migrator {
             Box::new(m008_align_postgres_column_types::Migration),
             Box::new(m009_unchecksummed_log_index::Migration),
             Box::new(m010_safe_chain_key_index::Migration),
+            Box::new(m011_account_state_safe_address_index::Migration),
+            Box::new(m012_safe_module_address_index::Migration),
+            Box::new(m013_account_unique_chain_key::Migration),
+            Box::new(m014_safe_owner_snapshot::Migration),
+            Box::new(m015_post_finality_verification::Migration),
         ]
     }
 }
@@ -66,6 +76,11 @@ impl MigratorTrait for MigratorIndex {
             Box::new(m007_curvy_note_tree::Migration),
             Box::new(m008_align_postgres_column_types::Migration),
             Box::new(m010_safe_chain_key_index::Migration),
+            Box::new(m011_account_state_safe_address_index::Migration),
+            Box::new(m012_safe_module_address_index::Migration),
+            Box::new(m013_account_unique_chain_key::Migration),
+            Box::new(m014_safe_owner_snapshot::Migration),
+            Box::new(m015_post_finality_verification::Migration),
         ]
     }
 }
@@ -145,6 +160,102 @@ mod tests {
         let result = Migrator::up(&db, None).await;
 
         assert!(result.is_ok(), "Migrations should run without errors");
+    }
+
+    /// The verification halt marker column is nullable, and reverting m015 drops it.
+    ///
+    /// Thus a fresh or cleared index starts without a halt marker.
+    #[tokio::test]
+    async fn test_post_finality_verification_migration_up_and_down() {
+        for (db, use_index_only) in [(setup_test_db().await, false), (setup_test_db().await, true)] {
+            if use_index_only {
+                MigratorIndex::up(&db, None).await.unwrap();
+            } else {
+                Migrator::up(&db, None).await.unwrap();
+            }
+            let row = db
+                .query_one_raw(Statement::from_string(
+                    DbBackend::Sqlite,
+                    "SELECT type, \"notnull\" AS is_not_null FROM pragma_table_info('chain_info') WHERE name = \
+                     'verification_failed_at'",
+                ))
+                .await
+                .unwrap()
+                .expect("verification_failed_at column should exist");
+            assert_eq!(row.try_get::<String>("", "type").unwrap(), "INTEGER");
+            assert_eq!(row.try_get::<i64>("", "is_not_null").unwrap(), 0);
+        }
+
+        let db = setup_test_db().await;
+        Migrator::up(&db, None).await.unwrap();
+        Migrator::down(&db, Some(1)).await.unwrap();
+        let column = db
+            .query_one_raw(Statement::from_string(
+                DbBackend::Sqlite,
+                "SELECT name FROM pragma_table_info('chain_info') WHERE name = 'verification_failed_at'",
+            ))
+            .await
+            .unwrap();
+        assert!(column.is_none(), "reverting m015 drops verification_failed_at");
+    }
+
+    #[tokio::test]
+    async fn test_safe_owner_snapshot_migration_drops_history_and_keeps_latest_rows() {
+        let db = setup_test_db().await;
+        Migrator::up(&db, Some(13)).await.unwrap();
+
+        for statement in [
+            "INSERT INTO hopr_safe_contract (id, address) VALUES (1, x'0101010101010101010101010101010101010101')",
+            "INSERT INTO hopr_safe_owner_state (hopr_safe_contract_id, owner_address, is_current_owner, \
+             published_block, published_tx_index, published_log_index) VALUES (1, \
+             x'0202020202020202020202020202020202020202', 1, 10, 0, 0), (1, \
+             x'0202020202020202020202020202020202020202', 0, 20, 0, 0), (1, \
+             x'0303030303030303030303030303030303030303', 1, 15, 0, 0)",
+            "INSERT INTO hopr_safe_contract_state (hopr_safe_contract_id, module_address, chain_key, published_block, \
+             published_tx_index, published_log_index) VALUES (1, x'0505050505050505050505050505050505050505', \
+             x'0606060606060606060606060606060606060606', 5, 0, 0)",
+            "INSERT INTO hopr_safe_threshold_state (hopr_safe_contract_id, threshold, published_block, \
+             published_tx_index, published_log_index) VALUES (1, '1', 10, 0, 0), (1, '2', 30, 0, 0)",
+        ] {
+            db.execute_raw(Statement::from_string(DbBackend::Sqlite, statement.to_string()))
+                .await
+                .unwrap();
+        }
+
+        Migrator::up(&db, None).await.unwrap();
+
+        for table in [
+            "hopr_safe_event",
+            "hopr_safe_setup_event",
+            "hopr_safe_setup_owner",
+            "hopr_safe_owner_change_event",
+            "hopr_safe_threshold_change_event",
+            "hopr_safe_execution_event",
+        ] {
+            assert!(!table_exists(&db, table).await, "{table} should be dropped");
+        }
+
+        let count = |sql: &'static str| {
+            let db = &db;
+            async move {
+                db.query_one_raw(Statement::from_string(DbBackend::Sqlite, sql.to_string()))
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .try_get::<i64>("", "n")
+                    .unwrap()
+            }
+        };
+        assert_eq!(count("SELECT COUNT(*) AS n FROM hopr_safe_owner_state").await, 2);
+        assert_eq!(count("SELECT COUNT(*) AS n FROM safe_owner_current").await, 1);
+        assert_eq!(
+            count("SELECT CAST(threshold AS INTEGER) AS n FROM safe_threshold_current").await,
+            2
+        );
+        assert_eq!(
+            count("SELECT COUNT(*) AS n FROM hopr_safe_contract_state WHERE owners_synced_block IS NULL").await,
+            1
+        );
     }
 
     #[tokio::test]
@@ -276,6 +387,88 @@ mod tests {
         assert!(
             duplicate_result.is_err(),
             "Duplicate position should be rejected by unique constraint"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_account_state_safe_address_index_created_for_all_index_migrators() {
+        let db = setup_test_db().await;
+        Migrator::up(&db, None).await.unwrap();
+        assert!(
+            index_exists(&db, "idx_account_state_safe_address").await,
+            "full database migrator should create the Safe address index"
+        );
+
+        let index_db = setup_test_db().await;
+        MigratorIndex::up(&index_db, None).await.unwrap();
+        assert!(
+            index_exists(&index_db, "idx_account_state_safe_address").await,
+            "index database migrator should create the Safe address index"
+        );
+    }
+
+    /// Existing duplicate chain keys are reduced to their earliest binding, after which a second
+    /// account for the same chain key is rejected.
+    #[tokio::test]
+    async fn test_account_chain_key_made_unique() {
+        let db = setup_test_db().await;
+        Migrator::up(&db, Some(12)).await.unwrap();
+
+        db.execute_raw(Statement::from_string(
+            DbBackend::Sqlite,
+            "INSERT INTO account (id, chain_key, packet_key, published_block) VALUES (1, \
+             X'0101010101010101010101010101010101010101', 'later', 200), (2, \
+             X'0101010101010101010101010101010101010101', 'earliest', 100)"
+                .to_string(),
+        ))
+        .await
+        .unwrap();
+
+        Migrator::up(&db, None).await.unwrap();
+        assert!(
+            index_exists(&db, "idx_account_unique_chain_key").await,
+            "idx_account_unique_chain_key should exist"
+        );
+        assert!(
+            !index_exists(&db, "idx_account_chain_key").await,
+            "idx_account_chain_key should be dropped"
+        );
+
+        let kept = db
+            .query_all_raw(Statement::from_string(
+                DbBackend::Sqlite,
+                "SELECT packet_key FROM account".to_string(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(kept.len(), 1, "duplicates should be removed");
+        assert_eq!(kept[0].try_get::<String>("", "packet_key").unwrap(), "earliest");
+
+        let duplicate = db
+            .execute_raw(Statement::from_string(
+                DbBackend::Sqlite,
+                "INSERT INTO account (chain_key, packet_key) VALUES (X'0101010101010101010101010101010101010101', \
+                 'another')"
+                    .to_string(),
+            ))
+            .await;
+        assert!(duplicate.is_err(), "Duplicate chain key should be rejected");
+    }
+
+    #[tokio::test]
+    async fn test_safe_module_address_index_created_for_all_index_migrators() {
+        let db = setup_test_db().await;
+        Migrator::up(&db, None).await.unwrap();
+        assert!(
+            index_exists(&db, "idx_safe_contract_state_module_address").await,
+            "full database migrator should create the Safe module address index"
+        );
+
+        let index_db = setup_test_db().await;
+        MigratorIndex::up(&index_db, None).await.unwrap();
+        assert!(
+            index_exists(&index_db, "idx_safe_contract_state_module_address").await,
+            "index database migrator should create the Safe module address index"
         );
     }
 
@@ -609,5 +802,64 @@ mod tests {
             ))
             .await;
         assert!(duplicate.is_err(), "service_registry_config must hold a single row");
+    }
+    /// Opens a file-backed SQLite database with a multi-connection pool, like the indexer does.
+    async fn file_database_with_pool(dir: &tempfile::TempDir) -> DatabaseConnection {
+        let url = format!("sqlite://{}?mode=rwc", dir.path().join("index.db").display());
+        let mut options = sea_orm::ConnectOptions::new(url);
+        options.max_connections(4).min_connections(2);
+        Database::connect(options).await.expect("file database connects")
+    }
+
+    #[tokio::test]
+    async fn test_safe_owner_snapshot_migration_on_a_file_database_with_a_pool_is_repeatable() {
+        for _ in 0..50 {
+            let dir = tempfile::tempdir().unwrap();
+            let db = file_database_with_pool(&dir).await;
+            Migrator::up(&db, Some(13)).await.unwrap();
+            db.execute_raw(Statement::from_string(
+                DbBackend::Sqlite,
+                "INSERT INTO hopr_safe_contract (id, address) VALUES (1, x'0101010101010101010101010101010101010101')"
+                    .to_string(),
+            ))
+            .await
+            .unwrap();
+
+            Migrator::up(&db, None).await.unwrap();
+
+            assert!(index_exists(&db, "idx_safe_owner_state_unique_owner").await);
+            assert!(index_exists(&db, "idx_safe_owner_state_by_owner").await);
+            assert!(view_exists(&db, "safe_owner_current").await);
+            assert!(!table_exists(&db, "hopr_safe_event").await);
+        }
+    }
+
+    /// The first version of the migration was not transactional on SQLite. A run that failed halfway
+    /// left the column added, the views and the old indexes dropped and no `seaql_migrations` row.
+    #[tokio::test]
+    async fn test_safe_owner_snapshot_migration_recovers_a_half_migrated_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = file_database_with_pool(&dir).await;
+        Migrator::up(&db, Some(13)).await.unwrap();
+
+        for statement in [
+            "ALTER TABLE hopr_safe_contract_state ADD COLUMN owners_synced_block BIGINT",
+            "DROP VIEW safe_threshold_current",
+            "DROP VIEW safe_owner_current",
+            "DROP INDEX idx_safe_owner_state_unique_position",
+            "DROP INDEX idx_safe_owner_state_current_lookup",
+            "DROP INDEX idx_safe_threshold_state_unique_position",
+        ] {
+            db.execute_raw(Statement::from_string(DbBackend::Sqlite, statement.to_string()))
+                .await
+                .unwrap();
+        }
+
+        Migrator::up(&db, None).await.unwrap();
+
+        assert!(view_exists(&db, "safe_owner_current").await);
+        assert!(view_exists(&db, "safe_threshold_current").await);
+        assert!(index_exists(&db, "idx_safe_threshold_state_unique_safe").await);
+        assert!(!table_exists(&db, "hopr_safe_execution_event").await);
     }
 }

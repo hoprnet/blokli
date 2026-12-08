@@ -299,7 +299,9 @@ impl TransactionFilter {
                     selector: call_selector(&call.data[..])?,
                 }],
                 // The only delegate target that is transparent about what it executes is the
-                // canonical MultiSend singleton, whose batch entries are validated individually.
+                // canonical Safe `MultiSend` singleton (v1.4.1, the one `SafePayloadGenerator`
+                // delegate-calls): it merely replays the batched calls, so each batch entry is
+                // validated individually.
                 OPERATION_DELEGATE_CALL if call.to == SAFE_MULTISEND_ADDRESS => decode_multi_send(&call.data[..])?,
                 _ => return Err(FilterError::DelegateCallNotAllowed),
             };

@@ -3,24 +3,26 @@
 //! This crate provides a GraphQL API server built with Axum and async-graphql,
 //! supporting HTTP/2 and Server-Sent Events (SSE) for subscriptions.
 
+pub mod cache;
 pub mod config;
 pub mod conversions;
 pub mod curvy;
 pub mod errors;
+pub mod loader;
 pub mod logging;
 pub mod metrics;
 pub mod mutation;
 pub mod query;
-pub mod query_v2;
 pub mod readiness;
 pub mod schema;
 pub mod server;
+pub mod snapshot;
 mod sse_connection;
 pub mod subscription;
 pub mod tls;
 pub mod validation;
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use axum::serve;
 use blokli_chain_api::{
@@ -31,6 +33,7 @@ use blokli_chain_api::{
 };
 use blokli_chain_rpc::{
     client::{DefaultRetryPolicy, MetricsLayer},
+    rate_limit::{RateLimitLayer, resolve_max_requests_per_sec},
     rpc::{RpcOperations, RpcOperationsConfig},
     transport::ReqwestClient,
 };
@@ -49,6 +52,12 @@ use hopr_bindings::exports::alloy::{
 use sea_orm::Database;
 use tokio::net::TcpListener;
 use tracing::{info, warn};
+
+/// Longest a database read may hold the indexer's watermark lock.
+///
+/// The indexer cannot process a block while the lock is held, so a read that has to wait for a
+/// free connection must fail rather than keep indexing waiting.
+pub(crate) const SYNCHRONIZED_READ_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Redact credentials from a database URL for safe logging
 ///
@@ -95,6 +104,8 @@ fn standalone_transaction_policy(contracts: &ContractAddresses) -> TransactionPo
 
 /// Start the API server
 pub async fn start_server(network: String, finality: u16, config: ApiConfig) -> ApiResult<()> {
+    config.validate_fee_settings().map_err(ApiError::ConfigError)?;
+
     // Initialize tracing
     logging::setup_tracing_env_like("blokli_api=info,tower_http=debug")
         .map_err(|error| ApiError::ConfigError(format!("Failed to initialize tracing: {error}")))?;
@@ -102,8 +113,14 @@ pub async fn start_server(network: String, finality: u16, config: ApiConfig) -> 
     info!("Starting blokli API server on {}", config.bind_address);
     info!("Connecting to database: {}", redact_database_url(&config.database_url));
 
-    // Connect to database
-    let db = Database::connect(build_connect_options(&config.database_url, &BlokliDbConfig::default())).await?;
+    // Connect to database. Standalone deployments must use the same pool size as bloklid,
+    // otherwise every API process adds an implicitly-sized pool on top of the configured
+    // connection budget.
+    let db_config = BlokliDbConfig {
+        max_connections: config.max_connections,
+        ..BlokliDbConfig::default()
+    };
+    let db = Database::connect(build_connect_options(&config.database_url, &db_config)).await?;
     info!("Database connection established");
 
     // Create a default IndexerState for standalone API server
@@ -126,13 +143,16 @@ pub async fn start_server(network: String, finality: u16, config: ApiConfig) -> 
         ))
     })?;
     let transport_client = ReqwestTransport::new(rpc_url);
+    // Standalone mode has no rate setting: apply the default cap.
+    let max_requests_per_sec = resolve_max_requests_per_sec(None);
     let rpc_client = ClientBuilder::default()
         .layer(RetryBackoffLayer::new_with_policy(
             2,
             100,
-            100,
+            max_requests_per_sec.map_or(u64::MAX, |rate| u64::from(rate.get())),
             DefaultRetryPolicy::default(),
         ))
+        .layer(RateLimitLayer::new(max_requests_per_sec))
         .layer(MetricsLayer)
         .transport(transport_client.clone(), transport_client.guess_local());
 

@@ -6,7 +6,7 @@ homepage    = "https://hoprnet.org/"
 license     = "GPL-3.0-only"
 name        = "blokli-api"
 repository  = "https://github.com/hoprnet/hoprnet"
-version     = "0.24.0"
+version     = "0.24.1"
 
 [lints]
 workspace = true
@@ -54,6 +54,9 @@ thiserror = { workspace = true }
 # Database
 sea-orm = { workspace = true }
 
+# Caching
+moka = { workspace = true }
+
 # Encoding
 chrono          = { workspace = true }
 hex             = { workspace = true }
@@ -93,6 +96,7 @@ clap = { workspace = true }
 lazy_static = { workspace = true, optional = true }
 
 [dev-dependencies]
+async-trait         = { workspace = true }
 base64ct            = { workspace = true, features = ["alloc"] }
 blokli-db-migration = { path = "../db/migration" }
 criterion           = { workspace = true }
@@ -100,6 +104,7 @@ curvy-bindings      = { workspace = true }
 env_logger          = { workspace = true }
 hopr-types          = { workspace = true, features = ["internal"] }
 insta               = { workspace = true, features = ["redactions", "yaml"] }
+mockito             = { workspace = true }
 multiaddr           = { workspace = true }
 rand                = { workspace = true }
 regex               = { workspace = true }

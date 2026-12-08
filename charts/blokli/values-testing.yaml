@@ -1,11 +1,8 @@
 ---
 image:
   tag: latest
-ingress:
+httpRoute:
   enabled: true
-  className: nginx
-  annotations:
-    cert-manager.io/cluster-issuer: letsencrypt-issuer
   hostname: blokli.example.com
 resources:
   limits:
@@ -28,16 +25,24 @@ database:
 config:
   network: "jura-prod"
   rpcUrl: "https://rpc.gnosischain.com"
+  rpcWsUrl: "wss://rpc.gnosischain.com/wss"
   maxRpcRequestsPerSec: 0
+  maxBlockRange: 2500
   # Indexer settings
   indexer:
     fastSync: true
     enableLogsSnapshot: false
-    enableSafeIndexing: true
+    headTracking:
+      headSubscription: true
+      headPollInterval: "1s"
+    confirmation:
+      mode: "safe_or_depth"
+      depth: 3
+      maxSafeGap: 32
+      verifyFinalized: true
     subscription:
       eventBusCapacity: 1000
       shutdownSignalCapacity: 10
-      batchSize: 100
   api:
     playgroundEnabled: true
     gasMultiplier: 1.2

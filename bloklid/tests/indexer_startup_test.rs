@@ -1,15 +1,43 @@
 use std::{sync::Arc, time::Duration};
 
 use async_trait::async_trait;
+use blokli_chain_api::BlokliChain;
 use blokli_chain_indexer::{IndexerConfig, block::Indexer, handlers::ContractEventHandlers, traits::ChainLogHandler};
 use blokli_chain_rpc::{BlockWithLogs, FilterSet, HoprIndexerRpcOperations};
-use blokli_chain_types::ContractAddresses;
+use blokli_chain_types::{ChainConfig, ContractAddresses};
 use blokli_db::{api::logs::BlokliDbLogOperations, db::BlokliDb, info::BlokliDbInfoOperations};
 use futures::stream::{self, StreamExt};
 use hopr_bindings::exports::alloy::primitives::B256;
 use hopr_types::{crypto::types::Hash, primitive::prelude::*};
 use tempfile::TempDir;
 use tokio::sync::Mutex;
+
+#[tokio::test]
+async fn persisted_halt_is_visible_before_indexer_start() -> anyhow::Result<()> {
+    let db = BlokliDb::new_in_memory().await?;
+    db.set_verification_failed_at(Some(11)).await?;
+    let chain = BlokliChain::new(
+        db,
+        ChainConfig {
+            chain_id: 100,
+            tx_polling_interval: 1000,
+            confirmations: 3,
+            max_block_range: 100,
+            block_range_reprobe_interval: 0,
+            channel_contract_deploy_block: 0,
+            max_requests_per_sec: None,
+            expected_block_time: 5,
+        },
+        ContractAddresses::default(),
+        IndexerConfig::default(),
+        "http://127.0.0.1:8545".into(),
+        Default::default(),
+        Default::default(),
+    )
+    .await?;
+    assert!(chain.indexer_state().verification_failed());
+    Ok(())
+}
 
 /// Mock RPC operations for testing
 #[derive(Clone)]
@@ -39,12 +67,20 @@ impl HoprIndexerRpcOperations for MockRpcOperations {
         Ok(self.block_number)
     }
 
+    async fn block_hash(&self, _block: u64) -> blokli_chain_rpc::errors::Result<Option<Hash>> {
+        Ok(None)
+    }
+
     async fn get_transaction_sender(&self, _tx_hash: Hash) -> blokli_chain_rpc::errors::Result<Address> {
         Ok(Address::from([0u8; 20]))
     }
 
     async fn get_transaction_bytes(&self, _tx_hash: Hash) -> blokli_chain_rpc::errors::Result<Vec<u8>> {
         Ok(vec![])
+    }
+
+    async fn get_transaction_bytes_batch(&self, tx_hashes: &[Hash]) -> Vec<blokli_chain_rpc::errors::Result<Vec<u8>>> {
+        tx_hashes.iter().map(|_| Ok(vec![])).collect()
     }
 
     fn try_stream_logs<'a>(
@@ -90,6 +126,17 @@ impl HoprIndexerRpcOperations for MockRpcOperations {
         Ok(vec![])
     }
 
+    async fn get_safe_owners_and_threshold(
+        &self,
+        _safe_address: Address,
+        _block: u64,
+    ) -> blokli_chain_rpc::errors::Result<blokli_chain_rpc::SafeOwnersSnapshot> {
+        Ok(blokli_chain_rpc::SafeOwnersSnapshot {
+            owners: vec![],
+            threshold: 1,
+        })
+    }
+
     async fn get_xdai_balance(&self, _address: Address) -> blokli_chain_rpc::errors::Result<XDaiBalance> {
         Ok(self.xdai_balance)
     }
@@ -99,7 +146,7 @@ impl HoprIndexerRpcOperations for MockRpcOperations {
     }
 
     async fn get_xhopr_balance(&self, _address: Address) -> blokli_chain_rpc::errors::Result<XHoprBalance> {
-        Ok(self.xhopr_balance.clone())
+        Ok(self.xhopr_balance)
     }
 
     async fn get_hopr_allowance(
@@ -167,7 +214,6 @@ async fn test_indexer_startup() -> anyhow::Result<()> {
         mock_rpc.clone(),
         indexer_state.clone(),
         false,
-        false,
     );
 
     // Initialize logs origin data using the proper contract addresses and topics
@@ -187,12 +233,14 @@ async fn test_indexer_startup() -> anyhow::Result<()> {
         start_block_number: 0,
         fast_sync: false, // Disable fast sync for testing
         enable_logs_snapshot: false,
-        enable_safe_indexing: false,
         enable_curvy_indexing: false,
         logs_snapshot_url: None,
+        logs_snapshot_sha256: None,
         data_directory: db_path.to_string_lossy().to_string(),
         event_bus_capacity: 1000,
         shutdown_signal_capacity: 10,
+        safe_tx_prefetch: Default::default(),
+        ..Default::default()
     };
 
     // Create indexer
@@ -257,7 +305,6 @@ async fn test_indexer_with_fast_sync() -> anyhow::Result<()> {
         mock_rpc.clone(),
         indexer_state.clone(),
         false,
-        false,
     );
 
     // Initialize logs origin data using the proper contract addresses and topics
@@ -277,12 +324,14 @@ async fn test_indexer_with_fast_sync() -> anyhow::Result<()> {
         start_block_number: 100, // Start from a later block
         fast_sync: true,
         enable_logs_snapshot: false, // Don't try to download snapshots
-        enable_safe_indexing: false,
         enable_curvy_indexing: false,
         logs_snapshot_url: None,
+        logs_snapshot_sha256: None,
         data_directory: db_path.to_string_lossy().to_string(),
         event_bus_capacity: 1000,
         shutdown_signal_capacity: 10,
+        safe_tx_prefetch: Default::default(),
+        ..Default::default()
     };
 
     // Create indexer
@@ -322,12 +371,23 @@ async fn test_indexer_handles_start_block_configuration() -> anyhow::Result<()> 
             self.inner.block_number().await
         }
 
+        async fn block_hash(&self, block: u64) -> blokli_chain_rpc::errors::Result<Option<Hash>> {
+            self.inner.block_hash(block).await
+        }
+
         async fn get_transaction_sender(&self, tx_hash: Hash) -> blokli_chain_rpc::errors::Result<Address> {
             self.inner.get_transaction_sender(tx_hash).await
         }
 
         async fn get_transaction_bytes(&self, tx_hash: Hash) -> blokli_chain_rpc::errors::Result<Vec<u8>> {
             self.inner.get_transaction_bytes(tx_hash).await
+        }
+
+        async fn get_transaction_bytes_batch(
+            &self,
+            tx_hashes: &[Hash],
+        ) -> Vec<blokli_chain_rpc::errors::Result<Vec<u8>>> {
+            self.inner.get_transaction_bytes_batch(tx_hashes).await
         }
 
         fn try_stream_logs<'a>(
@@ -378,6 +438,14 @@ async fn test_indexer_handles_start_block_configuration() -> anyhow::Result<()> 
             self.inner
                 .get_logs_for_address(address, topics, from_block, to_block)
                 .await
+        }
+
+        async fn get_safe_owners_and_threshold(
+            &self,
+            safe_address: Address,
+            block: u64,
+        ) -> blokli_chain_rpc::errors::Result<blokli_chain_rpc::SafeOwnersSnapshot> {
+            self.inner.get_safe_owners_and_threshold(safe_address, block).await
         }
 
         async fn get_xdai_balance(&self, address: Address) -> blokli_chain_rpc::errors::Result<XDaiBalance> {
@@ -451,7 +519,6 @@ async fn test_indexer_handles_start_block_configuration() -> anyhow::Result<()> 
         tracking_rpc.clone(),
         indexer_state.clone(),
         false,
-        false,
     );
 
     // Initialize logs origin data using the proper contract addresses and topics
@@ -472,12 +539,14 @@ async fn test_indexer_handles_start_block_configuration() -> anyhow::Result<()> 
         start_block_number: expected_start_block,
         fast_sync: false,
         enable_logs_snapshot: false,
-        enable_safe_indexing: false,
         enable_curvy_indexing: false,
         logs_snapshot_url: None,
+        logs_snapshot_sha256: None,
         data_directory: db_path.to_string_lossy().to_string(),
         event_bus_capacity: 1000,
         shutdown_signal_capacity: 10,
+        safe_tx_prefetch: Default::default(),
+        ..Default::default()
     };
 
     // Create and start indexer
@@ -564,7 +633,6 @@ async fn test_channel_closure_grace_period_initialized_on_startup() -> anyhow::R
         mock_rpc.clone(),
         indexer_state.clone(),
         false,
-        false,
     );
 
     // Initialize logs origin data
@@ -584,12 +652,14 @@ async fn test_channel_closure_grace_period_initialized_on_startup() -> anyhow::R
         start_block_number: 0,
         fast_sync: false,
         enable_logs_snapshot: false,
-        enable_safe_indexing: false,
         enable_curvy_indexing: false,
         logs_snapshot_url: None,
+        logs_snapshot_sha256: None,
         data_directory: db_path.to_string_lossy().to_string(),
         event_bus_capacity: 1000,
         shutdown_signal_capacity: 10,
+        safe_tx_prefetch: Default::default(),
+        ..Default::default()
     };
 
     // Create indexer
@@ -638,7 +708,6 @@ async fn test_service_registry_is_in_the_handler_filter_set() -> anyhow::Result<
         MockRpcOperations::new(),
         blokli_chain_indexer::IndexerState::new(1000, 10),
         false,
-        false,
     );
 
     let addresses = handlers.contract_addresses();
@@ -676,7 +745,6 @@ async fn test_zero_service_registry_is_not_monitored() -> anyhow::Result<()> {
         db,
         MockRpcOperations::new(),
         blokli_chain_indexer::IndexerState::new(1000, 10),
-        false,
         false,
     );
 

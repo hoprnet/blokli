@@ -2,6 +2,7 @@
 
 pub mod broadcast_error;
 pub mod errors;
+pub mod fee_recommendation;
 pub mod hopr_action;
 pub mod hopr_policy;
 pub mod metrics;
@@ -18,7 +19,9 @@ use std::{collections::HashMap, sync::Arc, time::Duration};
 use blokli_chain_indexer::{IndexerConfig, IndexerState, block::Indexer, handlers::ContractEventHandlers};
 use blokli_chain_rpc::{
     HoprIndexerRpcOperations, HoprRpcOperations,
-    client::{DefaultRetryPolicy, MetricsLayer},
+    client::{DefaultRetryPolicy, InstrumentedRetryBackoffLayer, MetricsLayer},
+    head::resolve_head_ws_url,
+    rate_limit::{RateLimitLayer, resolve_max_requests_per_sec},
     rpc::{RpcOperations, RpcOperationsConfig},
     transport::ReqwestClient,
 };
@@ -28,10 +31,7 @@ use futures::future::{AbortHandle, abortable};
 use hopr_bindings::exports::alloy::{
     providers::Provider,
     rpc::client::ClientBuilder,
-    transports::{
-        http::{Http, ReqwestTransport},
-        layers::RetryBackoffLayer,
-    },
+    transports::http::{Http, ReqwestTransport},
 };
 pub use hopr_types::internal::channels::ChannelEntry;
 use hopr_types::internal::{
@@ -43,7 +43,8 @@ use hopr_types::primitive::{
     prelude::{Address, Balance, Currency, HoprBalance, U256, WxHOPR, XDai, XHOPR},
     traits::IntoEndian,
 };
-use tracing::info;
+use tracing::{info, warn};
+use url::Url;
 
 use crate::{
     errors::{BlokliChainError, Result},
@@ -59,11 +60,12 @@ use crate::{
 
 pub type DefaultHttpRequestor = blokli_chain_rpc::transport::ReqwestClient;
 
-const DEFAULT_MAX_RPC_REQUESTS_PER_SEC: u64 = 100;
+fn parse_rpc_url(url: &str) -> Result<Url> {
+    Url::parse(url).map_err(|e| BlokliChainError::Configuration(format!("failed to parse RPC URL: {e}")))
+}
 
 fn build_transport_client(url: &str) -> Result<Http<ReqwestClient>> {
-    let parsed_url =
-        url::Url::parse(url).map_err(|e| BlokliChainError::Configuration(format!("failed to parse RPC URL: {e}")))?;
+    let parsed_url = parse_rpc_url(url)?;
     Ok(ReqwestTransport::new(parsed_url))
 }
 
@@ -106,16 +108,31 @@ impl<T: BlokliDbAllOperations + Send + Sync + Clone + std::fmt::Debug + 'static>
                 "Curvy indexing is enabled but the Curvy Aggregator address is not configured".to_string(),
             ));
         }
+        transaction_monitor_config
+            .validate()
+            .map_err(BlokliChainError::Configuration)?;
         // TODO(#7140): replace this DefaultRetryPolicy with a custom one that computes backoff with the number of
         // retries
         let rpc_http_retry_policy = DefaultRetryPolicy::default();
 
-        // Some(0) means "unlimited" and must not be forwarded as-is: RetryBackoffLayer divides by
-        // this value. Use u64::MAX as a safe stand-in. None falls back to the default rate.
-        let max_requests_per_sec: u64 = match chain_config.max_requests_per_sec {
-            None => DEFAULT_MAX_RPC_REQUESTS_PER_SEC,
-            Some(0) => u64::MAX,
-            Some(v) => u64::from(v),
+        // None applies the default rate, Some(0) means unlimited and Some(n) is a hard cap of n requests per second.
+        // The same value feeds the rate limiter and, as a compute-unit budget, the retry backoff. The latter divides
+        // by it, so "unlimited" is passed on as u64::MAX.
+        let max_requests_per_sec = resolve_max_requests_per_sec(chain_config.max_requests_per_sec);
+        let retry_compute_units_per_sec: u64 = max_requests_per_sec.map_or(u64::MAX, |rate| u64::from(rate.get()));
+
+        let parsed_rpc_url = parse_rpc_url(&rpc_url)?;
+        let (head_ws_url, head_ws_url_derived) = match resolve_head_ws_url(
+            &parsed_rpc_url,
+            indexer_cfg.head_ws_url.as_ref(),
+            indexer_cfg.head_subscription,
+        ) {
+            Ok(Some((url, derived))) => (Some(url), derived),
+            Ok(None) => (None, false),
+            Err(error) => {
+                warn!(%error, "cannot derive a WebSocket head source URL, using polling");
+                (None, false)
+            }
         };
 
         let rpc_cfg = RpcOperationsConfig {
@@ -124,7 +141,14 @@ impl<T: BlokliDbAllOperations + Send + Sync + Clone + std::fmt::Debug + 'static>
             expected_block_time: Duration::from_secs(chain_config.expected_block_time),
             tx_polling_interval: Duration::from_millis(chain_config.tx_polling_interval),
             finality: chain_config.confirmations as u32,
+            confirmation_depth: indexer_cfg.confirmation_depth,
+            confirmation_mode: indexer_cfg.confirmation_mode,
+            max_safe_gap: indexer_cfg.max_safe_gap,
+            head_poll_interval: indexer_cfg.head_poll_interval,
+            head_ws_url,
+            head_ws_url_derived,
             max_block_range_fetch_size: chain_config.max_block_range as u64,
+            log_block_range_reprobe_interval: chain_config.block_range_reprobe_interval as u64,
             ..Default::default()
         };
 
@@ -133,12 +157,14 @@ impl<T: BlokliDbAllOperations + Send + Sync + Clone + std::fmt::Debug + 'static>
         let transport_client = build_transport_client(&rpc_url)?;
 
         let rpc_client = ClientBuilder::default()
-            .layer(RetryBackoffLayer::new_with_policy(
+            .layer(InstrumentedRetryBackoffLayer::new_with_policy(
                 2,
                 100,
-                max_requests_per_sec,
+                retry_compute_units_per_sec,
                 rpc_http_retry_policy,
             ))
+            // Inside the retry layer so that every attempt, including retries, consumes a token.
+            .layer(RateLimitLayer::new(max_requests_per_sec))
             .layer(MetricsLayer)
             .transport(transport_client.clone(), transport_client.guess_local());
 
@@ -152,6 +178,10 @@ impl<T: BlokliDbAllOperations + Send + Sync + Clone + std::fmt::Debug + 'static>
 
         // Create IndexerState for coordinating block processing with subscriptions
         let indexer_state = IndexerState::new(indexer_cfg.event_bus_capacity, indexer_cfg.shutdown_signal_capacity);
+        // The API serves readiness before the indexer starts, so load a persisted verification halt now.
+        if db.verification_failed_at().await?.is_some() {
+            indexer_state.mark_verification_failed();
+        }
 
         // Build transaction submission infrastructure
         let transaction_store = Arc::new(TransactionStore::new());
@@ -159,7 +189,10 @@ impl<T: BlokliDbAllOperations + Send + Sync + Clone + std::fmt::Debug + 'static>
         let transaction_policy = Arc::new(TransactionPolicy::Whitelist(network_transaction_filter(
             &contract_addresses,
         )));
-        let rpc_adapter = Arc::new(RpcAdapter::new(rpc_operations.clone()));
+        let rpc_adapter = Arc::new(RpcAdapter::new(rpc_operations.clone()).with_fee_policy(
+            transaction_monitor_config.gas_multiplier,
+            transaction_monitor_config.gas_fee_policy,
+        ));
 
         let safe_checker = Arc::new(DbSafeAddressChecker::new(db.clone()));
 
@@ -292,7 +325,6 @@ impl<T: BlokliDbAllOperations + Send + Sync + Clone + std::fmt::Debug + 'static>
                     self.db.clone(),
                     self.rpc_operations.clone(),
                     self.indexer_state.clone(),
-                    self.indexer_cfg.enable_safe_indexing,
                     self.indexer_cfg.enable_curvy_indexing,
                 ),
                 self.db.clone(),

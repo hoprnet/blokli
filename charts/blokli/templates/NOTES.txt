@@ -7,16 +7,11 @@ To learn more about the release, try:
   $ helm status {{ .Release.Name }} -n {{ .Release.Namespace }}
   $ helm get all {{ .Release.Name }} -n {{ .Release.Namespace }}
 
-{{- if .Values.ingress.enabled }}
-{{- range $host := .Values.ingress.hosts }}
-  {{- range .paths }}
+{{- if .Values.httpRoute.enabled }}
 
 The Blokli GraphQL API is available at:
 
-  http{{ if $.Values.ingress.tls }}s{{ end }}://{{ $host.host }}{{ .path }}
-
-  {{- end }}
-{{- end }}
+  https://{{ .Values.httpRoute.hostname }}/graphql
 {{- else if contains "NodePort" .Values.service.type }}
 
 Get the application URL by running these commands:

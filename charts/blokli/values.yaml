@@ -86,34 +86,33 @@ service:
   ## @param service.annotations Service annotations
   ##
   annotations: {}
-ingress:
-  ## @param ingress.enabled Enable ingress for GraphQL API
+httpRoute:
+  ## @param httpRoute.enabled Expose the GraphQL API through an Envoy Gateway HTTPRoute (Gateway API)
   ##
   enabled: false
-  ## @param ingress.className Ingress class name
-  ##
-  className: ""
-  ## @param ingress.annotations Ingress annotations
-  ##
-  annotations: {}
-  # cert-manager.io/cluster-issuer: letsencrypt-prod
-
-  ## @param ingress.hostname Hostnames for the GraphQL API
+  ## @param httpRoute.hostname Hostname for the GraphQL API
   ##
   hostname: ""
-  ## @param ingress.tls Enable TLS configuration for ingress. It will reference a secret named <hostname>-tls. Where hostname dots are replaced with dashes.
+  ## @param httpRoute.gateway.name Gateway to attach to (internal = VPC only, external = public)
+  ## @param httpRoute.gateway.namespace Namespace of the Gateway
   ##
-  tls: true
+  gateway:
+    name: internal
+    namespace: envoy
+  timeouts:
+    ## @param httpRoute.timeouts.requestTimeout HTTPRoute request timeout; 0s disables it (needed for SSE subscriptions on /graphql). Empty leaves the Gateway default
+    ##
+    requestTimeout: 0s
+    ## @param httpRoute.timeouts.connectionIdleTimeout Idle timeout of the upstream connection, set through a BackendTrafficPolicy (replaces the nginx proxy-read/send-timeout of 1 h). Empty skips the policy
+    ##
+    connectionIdleTimeout: 3600s
 networkPolicy:
-  ## @param networkPolicy.enabled Create a NetworkPolicy allowing ingress to the GraphQL API port from namespaces opted in via networkPolicy.allowedNamespaceLabel
+  ## @param networkPolicy.enabled Create a NetworkPolicy allowing ingress to the GraphQL API port from namespaces opted in via networkPolicy.allowedNamespaceLabel and from the Envoy proxy pods of httpRoute.gateway when httpRoute.enabled
   ##
   enabled: true
   ## @param networkPolicy.allowedNamespaceLabel Namespace label (set to "true") that grants a namespace ingress access to blokli. New consumer namespaces opt in by adding this label to their own namespace instead of this chart's NetworkPolicy being edited per consumer
   ##
   allowedNamespaceLabel: "network-access.hoprnet.org/blokli"
-  ## @param networkPolicy.ingressNginxNamespace Namespace the ingress controller runs in. Only used (as a namespaceSelector on the built-in, apiserver-managed kubernetes.io/metadata.name label) when ingress.enabled is true, so the controller's own pod-to-pod traffic into the GraphQL API isn't cut off by the default-deny baseline
-  ##
-  ingressNginxNamespace: "ingress-nginx"
   ingressPrometheus:
     ## @param networkPolicy.ingressPrometheus.enabled Label the Deployment with network-policy.hoprnet.org/prometheus-scrape-port (set to service.port, since metrics are served on the same port as the GraphQL API - see monitoring.serviceMonitor) so Kyverno's generate-allow-prometheus-scrape-networkpolicy ClusterPolicy generates the matching NetworkPolicy
     ##
@@ -271,6 +270,16 @@ monitoring:
         ## @param monitoring.prometheusRule.rules.stateCorrupted.for How long the corrupted status must persist before firing
         ##
         for: 1m
+      fcrFalseConfirmation:
+        ## @param monitoring.prometheusRule.rules.fcrFalseConfirmation.enabled Enable the blokli-fcr-false-confirmation alert
+        ##
+        enabled: true
+        ## @param monitoring.prometheusRule.rules.fcrFalseConfirmation.windowMinutes Look-back window (minutes) in which the alert counts the block ranges where post-finality verification found a false confirmation
+        ##
+        windowMinutes: 10
+        ## @param monitoring.prometheusRule.rules.fcrFalseConfirmation.for How long the condition must persist across evaluations before firing
+        ##
+        for: 1m
       transactionFailedShort:
         ## @param monitoring.prometheusRule.rules.transactionFailedShort.enabled Enable the blokli-transaction-failed-short alert
         ##
@@ -337,7 +346,7 @@ monitoring:
         ##
         for: 10m
       rpcRetriesHigh:
-        ## @param monitoring.prometheusRule.rules.rpcRetriesHigh.enabled Enable the blokli-rpc-retries-high alert. Defaults to disabled: blokli_retries_per_rpc_call has no code path that ever records it yet (blocked on TODO(#7140) in chain/rpc/src/client.rs), so this alert cannot fire regardless of the threshold until that lands. See runbooks/blokli-rpc-retries-high.md
+        ## @param monitoring.prometheusRule.rules.rpcRetriesHigh.enabled Enable the blokli-rpc-retries-high alert. Defaults to disabled. blokli_retries_per_rpc_call is recorded only for the client wired in chain/api/src/lib.rs (the standalone api client still uses alloy's layer), once per packet (a batch is one observation labelled batch). That client caps retries at 2 per request, so observed values are 0..2 and, as the alert uses a strict >, only thresholdRetries of 1 (or 0) can fire. See runbooks/blokli-rpc-retries-high.md
         ##
         enabled: false
         ## @param monitoring.prometheusRule.rules.rpcRetriesHigh.thresholdRetries p95 retries per RPC call before firing
@@ -445,7 +454,7 @@ database:
   ##
   ## Secret should contain key BLOKLI_DATABASE_URL with the full database URL in the format: postgresql://username:password@host:port/database
   existingSecret: ""
-  ## @param database.maxConnections Maximum number of database connections
+  ## @param database.maxConnections Maximum number of database connections of the indexer; the API server uses config.api.databaseMaxConnections more
   ##
   maxConnections: 10
 # Bloklid configuration
@@ -456,9 +465,18 @@ config:
   ## @param config.rpcUrl Blockchain RPC URL
   ##
   rpcUrl: ""
-  ## @param config.maxRpcRequestsPerSec Maximum RPC requests per second (0 = unlimited)
+  ## @param config.rpcWsUrl WebSocket RPC URL for newHeads. If empty, the daemon derives it from rpcUrl and replaces http(s) with ws(s). If the provider serves WebSocket on a different path or port, set it
+  ##
+  rpcWsUrl: ""
+  ## @param config.maxRpcRequestsPerSec Hard cap on RPC requests per second, retries included (0 = unlimited)
   ##
   maxRpcRequestsPerSec: 0
+  ## @param config.maxBlockRange Ceiling for adaptive eth_getLogs block ranges (0 = auto-discover up to 10000)
+  ##
+  maxBlockRange: 2500
+  ## @param config.blockRangeReprobeInterval Consecutive full-range eth_getLogs successes, below maxBlockRange, before a larger range is probed again (0 = never probe upward)
+  ##
+  blockRangeReprobeInterval: 100
   ## @param config.dataDirectory Data directory path (should match persistence mount path)
   ##
   dataDirectory: "/data"
@@ -473,15 +491,37 @@ config:
     ## @param config.indexer.enableLogsSnapshot Enable logs snapshot feature
     ##
     enableLogsSnapshot: false
-    ## @param config.indexer.enableSafeIndexing Enable Safe contract event indexing for discovered Safes
-    ##
-    enableSafeIndexing: false
     ## @param config.indexer.enableCurvyIndexing Enable Curvy event indexing using config.curvyAggregator
     ##
     enableCurvyIndexing: false
     ## @param config.indexer.logsSnapshotUrl URL for logs snapshot download (required when enableLogsSnapshot is true)
     ##
     logsSnapshotUrl: ""
+    ## @param config.indexer.logsSnapshotSha256 Expected SHA-256 hex digest of the logs snapshot archive (required when enableLogsSnapshot is true or logsSnapshotUrl is set)
+    ##
+    logsSnapshotSha256: ""
+    # Chain head tracking
+    headTracking:
+      ## @param config.indexer.headTracking.headSubscription If the RPC endpoint supports it, use newHeads over WebSocket. false forces polling. Leave empty to keep the daemon default (true)
+      ##
+      headSubscription: ""
+      ## @param config.indexer.headTracking.headPollInterval Polling interval if newHeads is unavailable or disabled (humantime format, for example "1s"). Leave empty to keep the daemon default (1s)
+      ##
+      headPollInterval: ""
+    # Confirmation rule
+    confirmation:
+      ## @param config.indexer.confirmation.mode Confirmation rule: depth, safe_or_depth, safe or finalized. Leave empty for depth on all networks
+      ##
+      mode: ""
+      ## @param config.indexer.confirmation.depth Number of blocks behind the latest block for depth mode and for the safe_or_depth fallback (1-100). Leave empty for the network default
+      ##
+      depth: ""
+      ## @param config.indexer.confirmation.maxSafeGap Gap in blocks from the latest block to the safe block. If the gap is at or above this value, the Fast Confirmation Rule (FCR) counts as degraded. Leave empty to keep the daemon default (32)
+      ##
+      maxSafeGap: ""
+      ## @param config.indexer.confirmation.verifyFinalized Re-check indexed blocks against the canonical chain after they become final (post-finality verification). Leave empty to keep the daemon default (true)
+      ##
+      verifyFinalized: ""
     # Subscription behavior configuration
     subscription:
       ## @param config.indexer.subscription.eventBusCapacity Capacity of the event bus buffer for channel events
@@ -492,10 +532,6 @@ config:
       ##
       # Typically a small value is sufficient
       shutdownSignalCapacity: 10
-      ## @param config.indexer.subscription.batchSize Batch size for Phase 1 historical channel queries
-      ##
-      # Higher values fetch more data per query but may increase latency
-      batchSize: 100
   # API server configuration
   api:
     ## @param config.api.enabled Enable or disable the GraphQL API server
@@ -507,9 +543,85 @@ config:
     ## @param config.api.playgroundEnabled Enable GraphQL Playground for development and testing. Recommended to set to false for production deployments
     ##
     playgroundEnabled: false
-    ## @param config.api.gasMultiplier Multiplier for gas estimation to provide a safety margin (e.g., 1.2 for 20% extra)
+    ## @param config.api.gasMultiplier Multiplier for the base fee and tip estimates to provide a safety margin (e.g., 1.2 for 20% extra). The base fee headroom factor is applied on top, so the effective headroom is gasMultiplier x baseFeeHeadroomFactor
     ##
     gasMultiplier: 1.2
+    ## @param config.api.minMaxFeePerGas Lower bound, in wei, for the maxFeePerGas exposed by chainInfo. It only caps the price paid; transactions pay base fee plus tip. Must be >= minPriorityFeePerGas
+    ##
+    minMaxFeePerGas: 500000000
+    ## @param config.api.maxMaxFeePerGas Upper bound, in wei, for the maxFeePerGas exposed by chainInfo, applied after gasMultiplier so it always wins. Bounds the balance reserved upfront (gas limit x maxFeePerGas). Must be >= minMaxFeePerGas and >= maxPriorityFeePerGas. Existing releases with floors above the defaults must lower the floors or set this and maxPriorityFeePerGas. When it is below the next-block base fee, chainInfo returns null EIP-1559 fees
+    ##
+    maxMaxFeePerGas: 1000000000
+    ## @param config.api.minPriorityFeePerGas Lower bound, in wei, for the maxPriorityFeePerGas exposed by chainInfo
+    ##
+    minPriorityFeePerGas: 100
+    ## @param config.api.maxPriorityFeePerGas Upper bound, in wei, for the maxPriorityFeePerGas exposed by chainInfo, applied after gasMultiplier so it always wins. Bounds the tip a transaction pays. Must be >= minPriorityFeePerGas
+    ##
+    maxPriorityFeePerGas: 1000000000
+    ## @param config.api.baseFeeHeadroomFactor Multiple of the (gasMultiplier-scaled) next-block base fee included in the maxFeePerGas exposed by chainInfo. It applies to the base fee from eth_feeHistory and, when that method is unavailable, to the latest block's base fee. Must be >= 1
+    ##
+    baseFeeHeadroomFactor: 8
+    ## @param config.api.maxQueryDepth Maximum allowed GraphQL query nesting depth; deeper queries are rejected
+    ##
+    maxQueryDepth: 8
+    ## @param config.api.maxQueryComplexity Maximum allowed GraphQL query complexity; queries above this are rejected
+    ##
+    maxQueryComplexity: 500
+    ## @param config.api.databaseMaxConnections Size of the API server's own PostgreSQL connection pool. Each pod holds up to database.maxConnections plus this many connections
+    ##
+    databaseMaxConnections: 10
+    ## @param config.api.maxConcurrentSnapshots Maximum number of subscription snapshots loaded from the database at the same time; keep it below databaseMaxConnections
+    ##
+    maxConcurrentSnapshots: 8
+    ## @param config.api.snapshotQueueTimeout How long a subscription waits for its turn to load a snapshot before it is ended
+    ##
+    snapshotQueueTimeout: 10s
+    # Transaction submission and optional Safe revert-reason tracing
+    transactions:
+      ## @param config.api.transactions.maxSubmittedTransactions Global limit of transactions awaiting receipt monitoring (0 = unbounded)
+      ##
+      maxSubmittedTransactions: 1024
+      ## @param config.api.transactions.maxSubmittedTransactionsPerIdentity Per-signer limit of transactions awaiting receipt monitoring (0 = unbounded)
+      ##
+      maxSubmittedTransactionsPerIdentity: 64
+      ## @param config.api.transactions.maxTerminalTransactions Maximum completed transaction records retained (0 = no cap)
+      ##
+      maxTerminalTransactions: 10000
+      ## @param config.api.transactions.terminalTransactionTtl How long completed transaction records stay queryable ("0s" = no TTL eviction)
+      ##
+      terminalTransactionTtl: "24h"
+      ## @param config.api.transactions.unminedTimeout How long a submitted transaction may stay unmined before it is marked as timed out and diagnosed
+      ##
+      unminedTimeout: "45s"
+      ## @param config.api.transactions.maxConcurrentTraceJobs Concurrent debug_traceTransaction jobs for failed Safe executions (0 = unbounded)
+      ##
+      maxConcurrentTraceJobs: 2
+      ## @param config.api.transactions.maxQueuedTraceJobs Trace jobs waiting for a worker (0 = unbounded)
+      ##
+      maxQueuedTraceJobs: 128
+      ## @param config.api.transactions.enableRevertReasonTracing Fetch revert reasons with debug_traceTransaction. Set to false for RPC providers without that method
+      ##
+      enableRevertReasonTracing: true
+      ## @param config.api.transactions.enableHoprActionValidation Validate supported HOPR node-management transactions and deduplicate retries
+      ##
+      enableHoprActionValidation: false
+      ## @param config.api.transactions.hoprActionTtl Upper bound on how long one HOPR action stays deduplicated while its transaction is tracked
+      ##
+      hoprActionTtl: "120s"
+      ## @param config.api.transactions.hoprInvalidActionThreshold Consecutive invalid submissions of one operation by one signer before suppression (0 = disabled)
+      ##
+      hoprInvalidActionThreshold: 3
+      ## @param config.api.transactions.hoprInvalidActionCooldown How long a signer stays suppressed once the threshold is reached
+      ##
+      hoprInvalidActionCooldown: "60s"
+    # SSE keepalive configuration
+    sseKeepalive:
+      ## @param config.api.sseKeepalive.enabled Send keepalive comments on subscription streams to prevent idle timeouts
+      ##
+      enabled: true
+      ## @param config.api.sseKeepalive.interval Interval between keepalive comments
+      ##
+      interval: "15s"
     # Health check configuration
     health:
       ## @param config.api.health.maxIndexerLag Maximum indexer lag (blocks) before readiness fails

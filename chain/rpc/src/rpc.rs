@@ -2,9 +2,12 @@
 //!
 //! The purpose of this module is to give implementation of the [HoprRpcOperations] trait:
 //! [RpcOperations] type, which is the main API exposed by this crate.
+#[cfg(test)]
+use std::mem::replace;
 use std::{
+    fmt::{self, Formatter},
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use async_trait::async_trait;
@@ -15,6 +18,7 @@ use curvy_bindings::{
 use hopr_bindings::{
     exports::alloy::{
         contract::Error as AlloyContractError,
+        eips::BlockNumberOrTag,
         primitives::{Address as AlloyAddress, FixedBytes, U256},
         providers::{
             Identity, PendingTransaction, Provider, ProviderBuilder, RootProvider,
@@ -24,27 +28,33 @@ use hopr_bindings::{
         },
         rpc::{
             client::RpcClient,
-            types::{Block, TransactionRequest},
+            types::{Block, FeeHistory, TransactionRequest},
         },
         sol,
     },
     hopr_node_safe_registry::HoprNodeSafeRegistry,
 };
+#[cfg(all(feature = "telemetry", not(test)))]
+use hopr_types::telemetry::SimpleGauge;
 use hopr_types::{
     crypto::prelude::Hash,
     internal::prelude::{EncodedWinProb, WinningProbability},
     primitive::prelude::*,
 };
 use serde::{Deserialize, Serialize};
-use tracing::{debug, warn};
+#[cfg(all(feature = "telemetry", not(test)))]
+use tracing::error;
+use tracing::{debug, info, warn};
 use url::Url;
 use validator::Validate;
 
 // use crate::middleware::GnosisScan;
 use crate::{
-    CurvyAggregatorFees, CurvyAggregatorState, CurvyGasFees, CurvyVaultToken, Eip1559FeeEstimation, HoprRpcOperations,
+    CurvyAggregatorFees, CurvyAggregatorState, CurvyGasFees, CurvyVaultToken, FeeHistorySnapshot, HoprRpcOperations,
     client::GasOracleFiller,
     errors::{Result, RpcError},
+    head::{HeadSourceConfig, HeadSubscriber, WsHeadSubscriber, redact_ws_url},
+    tip::{ChainTipTracker, ConfirmationConfig, ConfirmationMode, RpcTipSource},
     transport::HttpRequestor,
 };
 
@@ -67,7 +77,26 @@ sol!(
         function isModuleEnabled(address module) public view returns (bool);
         function nonce() public view returns (uint256);
         function getThreshold() public view returns (uint256);
+        function getOwners() public view returns (address[] memory);
         function getModulesPaginated(address start, uint256 pageSize) public view returns (address[] memory array, address next);
+    }
+);
+
+// Multicall3 (canonical deployment, see `MULTICALL3_ADDRESS`), only the call used to batch Safe reads
+sol!(
+    #![sol(abi)]
+    #![sol(rpc)]
+    contract Multicall3 {
+        struct Call3 {
+            address target;
+            bool allowFailure;
+            bytes callData;
+        }
+        struct Call3Result {
+            bool success;
+            bytes returnData;
+        }
+        function aggregate3(Call3[] calldata calls) external payable returns (Call3Result[] memory returnData);
     }
 );
 
@@ -80,14 +109,34 @@ sol!(
     }
 );
 
+#[cfg(all(feature = "telemetry", not(test)))]
+lazy_static::lazy_static! {
+    static ref METRIC_RPC_LOG_BLOCK_RANGE: Option<SimpleGauge> =
+        SimpleGauge::new(
+            "blokli_rpc_log_block_range",
+            "Number of blocks per eth_getLogs request currently used by the adaptive log block range",
+    ).inspect_err(|error| error!(%error, metric = "blokli_rpc_log_block_range", "failed to register telemetry metric")).ok();
+}
+
+fn set_log_block_range_metric(_block_range: u64) {
+    #[cfg(all(feature = "telemetry", not(test)))]
+    if let Some(metric) = METRIC_RPC_LOG_BLOCK_RANGE.as_ref() {
+        metric.set(_block_range as f64);
+    }
+}
+
 /// Default gas oracle URL for Gnosis chain.
 pub const DEFAULT_GAS_ORACLE_URL: &str = "https://ggnosis.blockscan.com/gasapi.ashx?apikey=key&method=gasoracle";
 
 /// Default upper bound for adaptive `eth_getLogs` block range discovery.
 pub const DEFAULT_AUTO_LOG_BLOCK_RANGE_CAP: u64 = 10_000;
 
+/// Default number of consecutive successful requests at a reduced `eth_getLogs` block range after which a larger
+/// range is probed again.
+pub const DEFAULT_LOG_BLOCK_RANGE_REPROBE_INTERVAL: u64 = 100;
+
 /// Configuration of the RPC related parameters.
-#[derive(Clone, Debug, PartialEq, Eq, smart_default::SmartDefault, Serialize, Deserialize, Validate)]
+#[derive(Clone, PartialEq, Eq, smart_default::SmartDefault, Serialize, Deserialize, Validate)]
 pub struct RpcOperationsConfig {
     /// Blockchain id
     ///
@@ -112,21 +161,60 @@ pub struct RpcOperationsConfig {
     #[validate(range(min = 0))]
     #[default = 2000]
     pub max_block_range_fetch_size: u64,
+    /// Number of consecutive successful `eth_getLogs` requests spanning the full stable block range below the ceiling
+    /// after which a larger range is probed again. Shorter requests, such as those near the chain head, do not count.
+    ///
+    /// Endpoint limits can depend on the number of logs in a range, so a range reduced in a dense region of the chain
+    /// must be able to grow again once that region has passed. A value of `0` disables upward probing.
+    ///
+    /// Defaults to [`DEFAULT_LOG_BLOCK_RANGE_REPROBE_INTERVAL`].
+    #[default(DEFAULT_LOG_BLOCK_RANGE_REPROBE_INTERVAL)]
+    pub log_block_range_reprobe_interval: u64,
     /// Interval for polling on TX submission
     ///
     /// Defaults to 7 seconds.
     #[default(Duration::from_secs(7))]
     pub tx_polling_interval: Duration,
-    /// Finalization chain length
+    /// Confirmation depth
     ///
-    /// The number of blocks including and decreasing from the chain HEAD
-    /// that the logs will be buffered for before being considered
-    /// successfully joined to the chain.
+    /// Number of network confirmations for transaction receipts. It is also the default indexing depth.
     ///
     /// Defaults to 3
     #[validate(range(min = 1, max = 100))]
     #[default = 3]
     pub finality: u32,
+    /// Override of the depth for the depth and safe-or-depth rules. Only the indexer uses it.
+    pub confirmation_depth: Option<u16>,
+    /// Rule that derives the confirmed block from the chain tip.
+    ///
+    /// Defaults to [`ConfirmationMode::Depth`].
+    #[default(_code = "ConfirmationMode::Depth")]
+    pub confirmation_mode: ConfirmationMode,
+    /// Smallest gap from the latest block to the safe block that makes FCR degraded.
+    ///
+    /// Must be at least 1.
+    ///
+    /// Defaults to 32.
+    #[validate(range(min = 1))]
+    #[default = 32]
+    pub max_safe_gap: u64,
+    /// Interval between two polls of the chain tip.
+    ///
+    /// Must be non-zero.
+    ///
+    /// Defaults to 1 second.
+    #[default(Duration::from_secs(1))]
+    pub head_poll_interval: Duration,
+    /// WebSocket URL for `newHeads` notifications.
+    ///
+    /// Defaults to `None`. With `None`, the head source polls over HTTP.
+    #[default(None)]
+    pub head_ws_url: Option<Url>,
+    /// `true` if the caller derived [`RpcOperationsConfig::head_ws_url`] from the HTTP RPC URL.
+    ///
+    /// It changes only the hint in the fallback log message.
+    #[default(false)]
+    pub head_ws_url_derived: bool,
     /// URL to the gas price oracle.
     ///
     /// Defaults to `None`, in which case [`RpcOperations::new`] falls back to
@@ -167,6 +255,37 @@ pub struct RpcOperationsConfig {
     pub max_indexer_past_blocks: usize,
 }
 
+impl fmt::Debug for RpcOperationsConfig {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RpcOperationsConfig")
+            .field("chain_id", &self.chain_id)
+            .field("contract_addrs", &self.contract_addrs)
+            .field("expected_block_time", &self.expected_block_time)
+            .field("max_block_range_fetch_size", &self.max_block_range_fetch_size)
+            .field(
+                "log_block_range_reprobe_interval",
+                &self.log_block_range_reprobe_interval,
+            )
+            .field("tx_polling_interval", &self.tx_polling_interval)
+            .field("finality", &self.finality)
+            .field("confirmation_depth", &self.confirmation_depth)
+            .field("confirmation_mode", &self.confirmation_mode)
+            .field("max_safe_gap", &self.max_safe_gap)
+            .field("head_poll_interval", &self.head_poll_interval)
+            .field("head_ws_url", &self.head_ws_url.as_ref().map(redact_ws_url))
+            .field("head_ws_url_derived", &self.head_ws_url_derived)
+            .field("gas_oracle_url", &self.gas_oracle_url)
+            .field("gas_oracle_fallback_max_fee", &self.gas_oracle_fallback_max_fee)
+            .field(
+                "gas_oracle_fallback_priority_fee",
+                &self.gas_oracle_fallback_priority_fee,
+            )
+            .field("max_indexer_loop_failures", &self.max_indexer_loop_failures)
+            .field("max_indexer_past_blocks", &self.max_indexer_past_blocks)
+            .finish()
+    }
+}
+
 pub(crate) type HoprProvider<R> = FillProvider<
     JoinFill<
         JoinFill<
@@ -185,11 +304,13 @@ pub(crate) struct LogBlockRangeLimit {
     last_working: u64,
     first_failing: Option<u64>,
     stable: Option<u64>,
+    stable_successes: u64,
+    reprobe_interval: u64,
     warned_single_block: bool,
 }
 
 impl LogBlockRangeLimit {
-    fn new(configured_cap: u64) -> Self {
+    fn new(configured_cap: u64, reprobe_interval: u64) -> Self {
         let cap = sanitize_log_block_range_cap(configured_cap);
 
         Self {
@@ -198,6 +319,8 @@ impl LogBlockRangeLimit {
             last_working: 0,
             first_failing: None,
             stable: None,
+            stable_successes: 0,
+            reprobe_interval,
             warned_single_block: false,
         }
     }
@@ -213,11 +336,31 @@ impl LogBlockRangeLimit {
             return None;
         }
 
+        match self.stable {
+            Some(stable) if stable < self.cap && requested_span == stable && attempted_limit == stable => {
+                self.stable_successes += 1;
+
+                if self.reprobe_interval > 0 && self.stable_successes >= self.reprobe_interval {
+                    // Keep the stable range as the known-good lower bound and search upward towards the ceiling.
+                    let above_cap = self.cap.saturating_add(1);
+                    self.stable = None;
+                    self.stable_successes = 0;
+                    self.last_working = stable;
+                    self.first_failing = Some(above_cap);
+                    self.candidate = next_probe(stable, above_cap);
+                    self.warned_single_block = false;
+                }
+
+                return None;
+            }
+            _ => {}
+        }
+
         match self.first_failing {
             Some(first_failing) if requested_span < first_failing => {
                 self.last_working = self.last_working.max(requested_span);
 
-                if self.last_working + 1 >= first_failing {
+                if self.last_working.saturating_add(1) >= first_failing {
                     let stable = self.last_working.max(1);
                     self.stable = Some(stable);
                     self.candidate = stable;
@@ -245,6 +388,7 @@ impl LogBlockRangeLimit {
 
     fn record_failure(&mut self, requested_span: u64) -> LogBlockRangeFailureUpdate {
         let failed_span = requested_span.max(1).min(self.cap);
+        self.stable_successes = 0;
 
         if failed_span <= 1 {
             self.first_failing = Some(1);
@@ -258,6 +402,7 @@ impl LogBlockRangeLimit {
             return LogBlockRangeFailureUpdate {
                 next_limit: 1,
                 retry: false,
+                confirm_failure: false,
                 warn_single_block,
             };
         }
@@ -279,8 +424,48 @@ impl LogBlockRangeLimit {
         LogBlockRangeFailureUpdate {
             next_limit: self.current(),
             retry: self.current() < failed_span,
+            confirm_failure: false,
             warn_single_block: false,
         }
+    }
+
+    /// Records a failed request whose error is not a known range limit error. Such an error may be transient (a
+    /// timeout, a rate limit, an outage) or a range rejection the endpoint reports in an unrecognized way.
+    ///
+    /// A multi-block request is treated as possibly too large when it used the full current limit, was larger than
+    /// any range known to work, or failed again when retried unchanged (`repeated`). A smaller request within the
+    /// proven range, such as one near the chain head, is first retried unchanged by the caller, so a transient error
+    /// neither shrinks the range nor reaches the indexer's failure handling. Returns `None` when the failure is not
+    /// a range signal.
+    fn record_unrecognized_failure(
+        &mut self,
+        requested_span: u64,
+        attempted_limit: u64,
+        repeated: bool,
+    ) -> Option<LogBlockRangeFailureUpdate> {
+        self.stable_successes = 0;
+
+        if requested_span <= 1 {
+            if attempted_limit <= 1 {
+                // Even a single block failed, so the endpoint is failing rather than rejecting the range. Restart the
+                // discovery from the ceiling so that an outage does not leave the range at a single block.
+                *self = Self::new(self.cap, self.reprobe_interval);
+            }
+
+            return None;
+        }
+
+        let beyond_proven_range = requested_span == attempted_limit || requested_span > self.last_working;
+        if beyond_proven_range || repeated {
+            return Some(self.record_failure(requested_span));
+        }
+
+        Some(LogBlockRangeFailureUpdate {
+            next_limit: self.current(),
+            retry: true,
+            confirm_failure: true,
+            warn_single_block: false,
+        })
     }
 }
 
@@ -288,6 +473,8 @@ impl LogBlockRangeLimit {
 pub(crate) struct LogBlockRangeFailureUpdate {
     pub next_limit: u64,
     pub retry: bool,
+    /// The failed range is retried unchanged once to tell a transient failure from a rejection.
+    pub confirm_failure: bool,
     pub warn_single_block: bool,
 }
 
@@ -300,7 +487,7 @@ fn sanitize_log_block_range_cap(configured_cap: u64) -> u64 {
 }
 
 fn next_probe(last_working: u64, first_failing: u64) -> u64 {
-    if last_working + 1 >= first_failing {
+    if last_working.saturating_add(1) >= first_failing {
         last_working.max(1)
     } else {
         (last_working + ((first_failing - last_working) / 2)).max(1)
@@ -341,6 +528,44 @@ pub(crate) fn is_log_block_range_limit_error(error: &RpcError) -> bool {
     message_indicates_known_log_range_limit(&error.to_string())
 }
 
+/// Number of recent blocks read from `eth_feeHistory`.
+const FEE_HISTORY_BLOCKS: u64 = 10;
+
+/// Reward percentile requested per block from `eth_feeHistory`.
+const FEE_HISTORY_REWARD_PERCENTILE: f64 = 50.0;
+
+/// Reduces an `eth_feeHistory` response to the next-block base fee and the median of the per-block median tips.
+///
+/// Blocks without a reward entry or with a zero median tip carry no information about what block builders accept
+/// and are ignored. The median of an even number of tips is the lower of the two middle values. When no non-zero
+/// tip remains, the median is 0 and the caller's priority fee floor applies.
+fn snapshot_from_fee_history(history: &FeeHistory) -> Result<FeeHistorySnapshot> {
+    let next_base_fee_per_gas = history
+        .base_fee_per_gas
+        .last()
+        .copied()
+        .ok_or_else(|| RpcError::Other("fee history has no base fee".to_string()))?;
+
+    let mut tips: Vec<u128> = history
+        .reward
+        .iter()
+        .flatten()
+        .filter_map(|block_rewards| block_rewards.first().copied())
+        .filter(|tip| *tip > 0)
+        .collect();
+    tips.sort_unstable();
+
+    let median_priority_fee_per_gas = match tips.len() {
+        0 => 0,
+        len => tips[(len - 1) / 2],
+    };
+
+    Ok(FeeHistorySnapshot {
+        next_base_fee_per_gas,
+        median_priority_fee_per_gas,
+    })
+}
+
 /// Implementation of `HoprRpcOperations` and `HoprIndexerRpcOperations` trait via `alloy`
 #[derive(Debug, Clone)]
 pub struct RpcOperations<R: HttpRequestor + 'static + Clone> {
@@ -348,6 +573,9 @@ pub struct RpcOperations<R: HttpRequestor + 'static + Clone> {
     pub(crate) cfg: RpcOperationsConfig,
     contract_instances: Arc<ContractInstances<HoprProvider<R>>>,
     log_block_range_limit: Arc<Mutex<LogBlockRangeLimit>>,
+    /// Result of the last Multicall3 detection and when it was made (see the indexer operations).
+    pub(crate) multicall_support: Arc<Mutex<Option<(bool, Instant)>>>,
+    tip_tracker: Arc<ChainTipTracker>,
 }
 
 #[cfg_attr(test, mockall::automock)]
@@ -378,9 +606,40 @@ impl<R: HttpRequestor + 'static + Clone> RpcOperations<R> {
         if cfg.tx_polling_interval.is_zero() {
             return Err(RpcError::Other("tx_polling_interval must be non-zero".to_string()));
         }
+        if cfg.head_poll_interval.is_zero() {
+            return Err(RpcError::Other("head_poll_interval must be non-zero".to_string()));
+        }
+        if cfg.max_safe_gap == 0 {
+            return Err(RpcError::Other("max_safe_gap must be at least 1".to_string()));
+        }
         provider.client().set_poll_interval(cfg.tx_polling_interval);
 
         debug!(contract_addresses = ?cfg.contract_addrs, "configured contract addresses");
+
+        let log_block_range_limit =
+            LogBlockRangeLimit::new(cfg.max_block_range_fetch_size, cfg.log_block_range_reprobe_interval);
+        set_log_block_range_metric(log_block_range_limit.current());
+
+        let subscriber = cfg
+            .head_ws_url
+            .clone()
+            .map(|url| Arc::new(WsHeadSubscriber::new(url)) as Arc<dyn HeadSubscriber>);
+        let tip_tracker = Arc::new(ChainTipTracker::with_head_source(
+            Arc::new(RpcTipSource::new(provider.clone())),
+            ConfirmationConfig {
+                mode: cfg.confirmation_mode,
+                depth: cfg.confirmation_depth.map_or(u64::from(cfg.finality), u64::from),
+                max_safe_gap: cfg.max_safe_gap,
+            },
+            HeadSourceConfig {
+                chain_id: cfg.chain_id,
+                poll_interval: cfg.head_poll_interval,
+                expected_block_time: cfg.expected_block_time,
+                ws_url: cfg.head_ws_url.clone(),
+                ws_url_derived: cfg.head_ws_url_derived,
+            },
+            subscriber,
+        ));
 
         Ok(Self {
             contract_instances: Arc::new(ContractInstances::new(
@@ -388,10 +647,22 @@ impl<R: HttpRequestor + 'static + Clone> RpcOperations<R> {
                 provider.clone(),
                 use_dummy_nr.unwrap_or(cfg!(test)),
             )),
-            log_block_range_limit: Arc::new(Mutex::new(LogBlockRangeLimit::new(cfg.max_block_range_fetch_size))),
+            log_block_range_limit: Arc::new(Mutex::new(log_block_range_limit)),
+            multicall_support: Arc::new(Mutex::new(None)),
+            tip_tracker,
             cfg,
             provider: Arc::new(provider),
         })
+    }
+
+    /// Returns the chain tip tracker that the indexer and the readiness check share.
+    pub fn tip_tracker(&self) -> Arc<ChainTipTracker> {
+        self.tip_tracker.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn replace_tip_tracker(&mut self, tracker: Arc<ChainTipTracker>) -> Arc<ChainTipTracker> {
+        replace(&mut self.tip_tracker, tracker)
     }
 
     /// Resolves the Curvy Vault and optional PortalFactory from the configured Aggregator proxy, and the shield
@@ -446,39 +717,29 @@ impl<R: HttpRequestor + 'static + Clone> RpcOperations<R> {
         Ok(self.cfg.contract_addrs)
     }
 
-    /// Get the current block number from the RPC endpoint, adjusted for finality
+    /// Get the current confirmed block number from the chain tip tracker.
     ///
-    /// This method returns the block number minus the configured finality window
-    /// to ensure operations only consider confirmed (non-reorgable) blocks.
+    /// The tracker applies the configured confirmation mode to the latest, safe and finalized
+    /// blocks. The tracker refreshes a stale cached tip before it returns the value. Thus an RPC
+    /// endpoint that is not reachable causes an error, not a stale block number.
     ///
-    /// # Finality Adjustment
+    /// # Errors
     ///
-    /// The returned block number is calculated as:
-    /// ```text
-    /// confirmed_block = provider.get_block_number() - finality
-    /// ```
-    ///
-    /// For example, with `finality=3`:
-    /// - If RPC reports block 1000, this returns 997
-    /// - Ensures all operations work with blocks that have 3 confirmations
+    /// Returns an [`RpcError`] if the tip refresh fails, or if the tag that the confirmation mode
+    /// needs is missing.
     ///
     /// # Impact on Readiness Checks
     ///
-    /// The API readiness check uses this method, meaning `max_indexer_lag`
-    /// is compared against confirmed blocks, not the latest RPC chain head.
+    /// The API readiness check uses this method. Thus the check compares `max_indexer_lag`
+    /// against the confirmed tip of the tracker, not the latest RPC chain head.
     /// This prevents premature "ready" state when the indexer is caught up
     /// to unconfirmed blocks that might be reorganized.
     pub async fn get_block_number(&self) -> Result<u64> {
-        Ok(self
-            .provider
-            .get_block_number()
-            .await?
-            .saturating_sub(self.cfg.finality as u64))
+        self.tip_tracker.confirmed_block().await
     }
 
     pub(crate) async fn get_block(&self, block_number: u64) -> Result<Option<Block>> {
-        let sanitized_block_number = block_number.saturating_sub(self.cfg.finality as u64);
-        let result = self.provider.get_block_by_number(sanitized_block_number.into()).await?;
+        let result = self.provider.get_block_by_number(block_number.into()).await?;
         Ok(result)
     }
 
@@ -650,8 +911,8 @@ impl<R: HttpRequestor + 'static + Clone> RpcOperations<R> {
     }
 
     pub(crate) fn record_log_block_range_success(&self, requested_span: u64, attempted_limit: u64) {
-        let stable =
-            self.with_log_block_range_limit(|range_limit| range_limit.record_success(requested_span, attempted_limit));
+        let stable = self
+            .update_log_block_range_limit(|range_limit| range_limit.record_success(requested_span, attempted_limit));
 
         if let Some(stable) = stable {
             debug!(
@@ -662,29 +923,87 @@ impl<R: HttpRequestor + 'static + Clone> RpcOperations<R> {
         }
     }
 
+    /// Records a failed `eth_getLogs` request and returns whether it should be retried with a smaller block range.
+    ///
+    /// Endpoints report an oversized range in many ways (dedicated error codes, HTTP 413, gateway timeouts, plain
+    /// server errors), so a failure of a multi-block request that used the full current limit is treated as a range
+    /// signal even when the error is not a known range limit error. Retrying the same range would only fail again
+    /// until the indexer gives up. Other failures are only range signals when the endpoint explicitly reports a range
+    /// limit. `repeated` tells whether the same block range failed on the previous attempt.
     pub(crate) fn record_log_block_range_failure(
         &self,
         requested_span: u64,
+        attempted_limit: u64,
+        repeated: bool,
         error: &RpcError,
-    ) -> LogBlockRangeFailureUpdate {
-        let update = self.with_log_block_range_limit(|range_limit| range_limit.record_failure(requested_span));
+    ) -> bool {
+        let is_range_limit_error = is_log_block_range_limit_error(error);
+        let update = self.update_log_block_range_limit(|range_limit| {
+            if is_range_limit_error {
+                Some(range_limit.record_failure(requested_span))
+            } else {
+                range_limit.record_unrecognized_failure(requested_span, attempted_limit, repeated)
+            }
+        });
 
-        if update.warn_single_block {
+        let Some(update) = update else {
+            return false;
+        };
+
+        if update.confirm_failure {
+            warn!(
+                failed_block_range = requested_span,
+                error = %error,
+                "eth_getLogs failed for block range; retrying it once before treating the range as the cause"
+            );
+        } else if update.warn_single_block {
             warn!(
                 error = %error,
                 "RPC rejected a single-block eth_getLogs request; continuing in single-block mode, but this mode of \
                  operation is very slow"
             );
-        } else {
+        } else if is_range_limit_error {
             warn!(
                 failed_block_range = requested_span,
                 next_block_range = update.next_limit,
                 error = %error,
                 "RPC rejected eth_getLogs block range; adapting block range limit"
             );
+        } else {
+            warn!(
+                failed_block_range = requested_span,
+                next_block_range = update.next_limit,
+                error = %error,
+                "eth_getLogs failed for block range; reducing block range limit in case the range is the cause"
+            );
         }
 
-        update
+        update.retry
+    }
+
+    /// Applies an observation to the adaptive log block range and reports a change of the usable block range.
+    fn update_log_block_range_limit<T, F>(&self, action: F) -> T
+    where
+        F: FnOnce(&mut LogBlockRangeLimit) -> T,
+    {
+        self.with_log_block_range_limit(|range_limit| {
+            let previous_block_range = range_limit.current();
+            let result = action(range_limit);
+            let block_range = range_limit.current();
+
+            // Reported while holding the lock, so concurrent updates are logged and exported in order.
+            if block_range != previous_block_range {
+                info!(
+                    previous_block_range,
+                    block_range,
+                    configured_cap = range_limit.cap,
+                    "usable eth_getLogs block range changed"
+                );
+                set_log_block_range_metric(block_range);
+            }
+
+            result
+        })
     }
 
     fn with_log_block_range_limit<T, F>(&self, action: F) -> T
@@ -766,12 +1085,42 @@ impl<R: HttpRequestor + 'static + Clone> HoprRpcOperations for RpcOperations<R> 
         Ok(self.provider.get_gas_price().await?)
     }
 
-    async fn estimate_eip1559_fees(&self) -> Result<Eip1559FeeEstimation> {
-        let estimate = self.provider.estimate_eip1559_fees().await?;
-        Ok(Eip1559FeeEstimation {
-            max_fee_per_gas: estimate.max_fee_per_gas,
-            max_priority_fee_per_gas: estimate.max_priority_fee_per_gas,
+    async fn get_node_fee_snapshot(&self) -> Result<FeeHistorySnapshot> {
+        let latest = self
+            .provider
+            .get_block_by_number(BlockNumberOrTag::Latest)
+            .await?
+            .ok_or_else(|| RpcError::Other("latest block not found".to_string()))?;
+        let base_fee_per_gas = latest
+            .header
+            .base_fee_per_gas
+            .map(u128::from)
+            .ok_or_else(|| RpcError::Other("latest block has no base fee".to_string()))?;
+
+        let median_priority_fee_per_gas = match self.provider.get_max_priority_fee_per_gas().await {
+            Ok(tip) => tip,
+            Err(error) => {
+                debug!(%error, "eth_maxPriorityFeePerGas unavailable, deriving the tip from the gas price");
+                self.provider.get_gas_price().await?.saturating_sub(base_fee_per_gas)
+            }
+        };
+
+        Ok(FeeHistorySnapshot {
+            next_base_fee_per_gas: base_fee_per_gas,
+            median_priority_fee_per_gas,
         })
+    }
+
+    async fn get_fee_history_snapshot(&self) -> Result<FeeHistorySnapshot> {
+        let history = self
+            .provider
+            .get_fee_history(
+                FEE_HISTORY_BLOCKS,
+                BlockNumberOrTag::Latest,
+                &[FEE_HISTORY_REWARD_PERCENTILE],
+            )
+            .await?;
+        snapshot_from_fee_history(&history)
     }
 
     async fn get_curvy_aggregator_state(&self) -> Result<CurvyAggregatorState> {
@@ -1015,16 +1364,93 @@ mod tests {
 
     use hopr_bindings::exports::alloy::{
         contract::Error as AlloyContractError,
-        rpc::json_rpc::ErrorPayload,
+        rpc::{json_rpc::ErrorPayload, types::FeeHistory},
         transports::{RpcError as AlloyRpcError, TransportErrorKind},
     };
     use serde_json::value::RawValue;
+    use url::Url;
 
     use super::{
-        DEFAULT_AUTO_LOG_BLOCK_RANGE_CAP, LogBlockRangeLimit, is_curvy_token_not_registered,
-        is_log_block_range_limit_error,
+        DEFAULT_AUTO_LOG_BLOCK_RANGE_CAP, DEFAULT_LOG_BLOCK_RANGE_REPROBE_INTERVAL as REPROBE_INTERVAL,
+        LogBlockRangeLimit, RpcOperationsConfig, is_curvy_token_not_registered, is_log_block_range_limit_error,
+        snapshot_from_fee_history,
     };
     use crate::errors::RpcError;
+
+    #[test]
+    fn rpc_operations_config_debug_redacts_the_websocket_url() {
+        let config = RpcOperationsConfig {
+            head_ws_url: Some(
+                Url::parse("wss://user:pass@rpc.example.com:8443/secret?token=xyz").expect("URL should parse"),
+            ),
+            ..RpcOperationsConfig::default()
+        };
+
+        let debug = format!("{config:?}");
+        assert!(debug.contains("wss://rpc.example.com:8443"), "{debug}");
+        for secret in ["user", "pass", "secret", "xyz"] {
+            assert!(!debug.contains(secret), "{debug}");
+        }
+    }
+
+    fn history(base_fees: Vec<u128>, tips: Option<Vec<Vec<u128>>>) -> FeeHistory {
+        FeeHistory {
+            base_fee_per_gas: base_fees,
+            reward: tips,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn fee_history_snapshot_uses_next_base_fee_and_median_tip() {
+        let snapshot = snapshot_from_fee_history(&history(
+            vec![10, 11, 229_083_357],
+            Some(vec![vec![5], vec![300], vec![7], vec![9]]),
+        ))
+        .expect("snapshot");
+        assert_eq!(snapshot.next_base_fee_per_gas, 229_083_357);
+        assert_eq!(snapshot.median_priority_fee_per_gas, 7);
+    }
+
+    #[test]
+    fn fee_history_snapshot_ignores_zero_tips() {
+        let snapshot = snapshot_from_fee_history(&history(
+            vec![10, 11],
+            Some(vec![vec![0], vec![0], vec![40], vec![0], vec![60], vec![50]]),
+        ))
+        .expect("snapshot");
+        assert_eq!(snapshot.median_priority_fee_per_gas, 50);
+    }
+
+    #[test]
+    fn fee_history_snapshot_takes_the_lower_middle_for_even_counts() {
+        let snapshot = snapshot_from_fee_history(&history(vec![1, 2], Some(vec![vec![4], vec![8], vec![2], vec![6]])))
+            .expect("snapshot");
+        assert_eq!(snapshot.median_priority_fee_per_gas, 4);
+    }
+
+    #[test]
+    fn fee_history_snapshot_with_only_zero_tips_has_a_zero_median() {
+        let snapshot =
+            snapshot_from_fee_history(&history(vec![1, 2], Some(vec![vec![0], vec![0], vec![]]))).expect("snapshot");
+        assert_eq!(snapshot.median_priority_fee_per_gas, 0);
+        assert_eq!(snapshot.next_base_fee_per_gas, 2);
+    }
+
+    #[test]
+    fn fee_history_snapshot_without_rewards_has_a_zero_median() {
+        assert_eq!(
+            snapshot_from_fee_history(&history(vec![1, 2], None))
+                .expect("snapshot")
+                .median_priority_fee_per_gas,
+            0
+        );
+    }
+
+    #[test]
+    fn fee_history_snapshot_rejects_missing_base_fee() {
+        assert!(snapshot_from_fee_history(&history(vec![], Some(vec![vec![1]]))).is_err());
+    }
 
     fn rpc_error_response(code: i64, message: &'static str) -> RpcError {
         RpcError::AlloyRpcError(AlloyRpcError::<TransportErrorKind>::ErrorResp(ErrorPayload {
@@ -1047,7 +1473,7 @@ mod tests {
     }
 
     fn converge_limit(cap: u64, allowed_limit: u64) -> LogBlockRangeLimit {
-        let mut range_limit = LogBlockRangeLimit::new(cap);
+        let mut range_limit = LogBlockRangeLimit::new(cap, REPROBE_INTERVAL);
 
         for _ in 0..64 {
             let candidate = range_limit.current();
@@ -1068,7 +1494,7 @@ mod tests {
 
     #[test]
     fn test_log_block_range_limit_uses_default_cap_for_zero_config() {
-        let range_limit = LogBlockRangeLimit::new(0);
+        let range_limit = LogBlockRangeLimit::new(0, REPROBE_INTERVAL);
 
         assert_eq!(range_limit.current(), DEFAULT_AUTO_LOG_BLOCK_RANGE_CAP);
     }
@@ -1085,7 +1511,7 @@ mod tests {
 
     #[test]
     fn test_log_block_range_limit_reports_stable_limit_once() {
-        let mut range_limit = LogBlockRangeLimit::new(10_000);
+        let mut range_limit = LogBlockRangeLimit::new(10_000, REPROBE_INTERVAL);
 
         assert_eq!(range_limit.record_success(10_000, 10_000), Some(10_000));
         assert_eq!(range_limit.record_success(10_000, 10_000), None);
@@ -1121,12 +1547,172 @@ mod tests {
 
     #[test]
     fn test_log_block_range_limit_single_block_failure_keeps_single_block_mode() {
-        let mut range_limit = LogBlockRangeLimit::new(10_000);
+        let mut range_limit = LogBlockRangeLimit::new(10_000, REPROBE_INTERVAL);
         let update = range_limit.record_failure(1);
 
         assert!(!update.retry);
         assert!(update.warn_single_block);
         assert_eq!(range_limit.current(), 1);
+    }
+
+    /// Sends `requests` full-span requests against an endpoint that accepts at most `allowed_limit` blocks and
+    /// returns the number of rejected requests. Every rejected multi-block request must be retryable with a smaller
+    /// range, otherwise the error would reach the indexer loop.
+    fn send_requests(range_limit: &mut LogBlockRangeLimit, allowed_limit: u64, requests: usize) -> usize {
+        let mut failures = 0;
+
+        for _ in 0..requests {
+            let candidate = range_limit.current();
+            assert!((1..=range_limit.cap).contains(&candidate));
+
+            if candidate <= allowed_limit {
+                range_limit.record_success(candidate, candidate);
+            } else {
+                failures += 1;
+                let update = range_limit.record_failure(candidate);
+                assert!(
+                    update.retry,
+                    "rejected range {candidate} must be retried with a smaller range"
+                );
+                assert!(update.next_limit < candidate);
+            }
+        }
+
+        failures
+    }
+
+    #[test]
+    fn test_log_block_range_limit_grows_back_after_temporary_reduction() {
+        let mut range_limit = LogBlockRangeLimit::new(5_000, REPROBE_INTERVAL);
+
+        // A dense region of the chain makes the endpoint reject everything above 1_200 blocks.
+        send_requests(&mut range_limit, 1_200, 100);
+        assert_eq!(range_limit.stable, Some(1_200));
+
+        // Once the region has passed, the full configured ceiling must be used again.
+        send_requests(&mut range_limit, 5_000, 2 * REPROBE_INTERVAL as usize);
+        assert_eq!(range_limit.stable, Some(5_000));
+        assert_eq!(range_limit.current(), 5_000);
+    }
+
+    #[test]
+    fn test_log_block_range_limit_reprobing_keeps_unchanged_limit_and_bounds_failures() {
+        for allowed_limit in [1, 2, 100, 2_500, 4_999] {
+            let mut range_limit = LogBlockRangeLimit::new(5_000, REPROBE_INTERVAL);
+            send_requests(&mut range_limit, allowed_limit, 100);
+            assert_eq!(range_limit.stable, Some(allowed_limit));
+
+            let requests = 10 * REPROBE_INTERVAL as usize;
+            let failures = send_requests(&mut range_limit, allowed_limit, requests);
+
+            // At most one binary search (log2(5_000) < 13 rejections) per reprobe interval.
+            assert!(
+                failures <= 11 * 13,
+                "{failures} failures for allowed limit {allowed_limit}"
+            );
+            send_requests(&mut range_limit, allowed_limit, 100);
+            assert_eq!(range_limit.stable, Some(allowed_limit));
+        }
+    }
+
+    #[test]
+    fn test_log_block_range_limit_leaves_single_block_mode_after_reprobe_interval() {
+        let mut range_limit = LogBlockRangeLimit::new(10_000, REPROBE_INTERVAL);
+        range_limit.record_failure(1);
+
+        send_requests(&mut range_limit, 10_000, REPROBE_INTERVAL as usize - 1);
+        assert_eq!(range_limit.current(), 1);
+
+        send_requests(&mut range_limit, 10_000, 64);
+        assert_eq!(range_limit.stable, Some(10_000));
+    }
+
+    #[test]
+    fn test_log_block_range_limit_partial_spans_do_not_trigger_reprobe() {
+        let mut range_limit = LogBlockRangeLimit::new(10_000, REPROBE_INTERVAL);
+        send_requests(&mut range_limit, 100, 100);
+        assert_eq!(range_limit.stable, Some(100));
+
+        // Short tail requests near the chain head say nothing about larger ranges.
+        for _ in 0..(2 * REPROBE_INTERVAL) {
+            range_limit.record_success(1, 100);
+        }
+
+        assert_eq!(range_limit.stable, Some(100));
+    }
+
+    #[test]
+    fn test_log_block_range_limit_ignores_unrecognized_failures_of_partial_spans() {
+        let mut range_limit = LogBlockRangeLimit::new(10_000, REPROBE_INTERVAL);
+        send_requests(&mut range_limit, 100, 100);
+        send_requests(&mut range_limit, 100, REPROBE_INTERVAL as usize - 1);
+
+        // A short request near the chain head fails transiently.
+        let update = range_limit.record_unrecognized_failure(2, 100, false);
+        assert!(update.is_some_and(|update| update.retry && update.confirm_failure && update.next_limit == 100));
+        assert_eq!(range_limit.current(), 100);
+
+        // The failure interrupts the consecutive successes, so the next success does not start an upward probe.
+        send_requests(&mut range_limit, 100, 1);
+        assert_eq!(range_limit.stable, Some(100));
+    }
+
+    #[test]
+    fn test_log_block_range_limit_shrinks_unrecognized_failures_beyond_proven_range() {
+        // After a restart near the chain head only 3_000 blocks remain below a 5_000-block ceiling, and the endpoint
+        // rejects the never-tested 3_000-block request with an unrecognized error.
+        let mut range_limit = LogBlockRangeLimit::new(5_000, REPROBE_INTERVAL);
+
+        let update = range_limit.record_unrecognized_failure(3_000, 5_000, false);
+
+        assert!(update.is_some_and(|update| update.retry && update.next_limit < 3_000));
+    }
+
+    #[test]
+    fn test_log_block_range_limit_shrinks_repeated_failures_within_proven_range() {
+        let mut range_limit = LogBlockRangeLimit::new(10_000, REPROBE_INTERVAL);
+        send_requests(&mut range_limit, 100, 100);
+
+        // The first failure is retried unchanged.
+        let update = range_limit.record_unrecognized_failure(50, 100, false);
+        assert!(update.is_some_and(|update| update.confirm_failure));
+        assert_eq!(range_limit.current(), 100);
+
+        // Failing again on the unchanged range is treated as a rejection of the range.
+        let update = range_limit.record_unrecognized_failure(50, 100, true);
+        assert!(update.is_some_and(|update| update.retry && update.next_limit < 50));
+    }
+
+    #[test]
+    fn test_log_block_range_limit_restarts_from_ceiling_after_outage() {
+        let mut range_limit = LogBlockRangeLimit::new(10_000, REPROBE_INTERVAL);
+        send_requests(&mut range_limit, 100, 100);
+        assert_eq!(range_limit.stable, Some(100));
+
+        // Every request fails while the endpoint is down, down to a single block.
+        loop {
+            let candidate = range_limit.current();
+            match range_limit.record_unrecognized_failure(candidate, candidate, false) {
+                Some(update) => assert!(update.retry && update.next_limit < candidate),
+                None => break,
+            }
+        }
+
+        assert_eq!(range_limit.current(), 10_000);
+        send_requests(&mut range_limit, 100, 100);
+        assert_eq!(range_limit.stable, Some(100));
+    }
+
+    #[test]
+    fn test_log_block_range_limit_zero_reprobe_interval_disables_reprobing() {
+        let mut range_limit = LogBlockRangeLimit::new(10_000, 0);
+        send_requests(&mut range_limit, 100, 100);
+        assert_eq!(range_limit.stable, Some(100));
+
+        let failures = send_requests(&mut range_limit, 100, 10 * REPROBE_INTERVAL as usize);
+
+        assert_eq!(failures, 0);
+        assert_eq!(range_limit.stable, Some(100));
     }
 
     #[test]

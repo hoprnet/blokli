@@ -15,65 +15,65 @@ CONFIG_PATH="${BLOKLI_CONFIG_PATH:-/config.toml}"
 # Cleanup function for graceful shutdown
 ANVIL_PID=""
 cleanup() {
-  if [ -n "${ANVIL_PID}" ]; then
-    kill "${ANVIL_PID}" 2>/dev/null || true
-    wait "${ANVIL_PID}" 2>/dev/null || true
-  fi
+	if [ -n "${ANVIL_PID}" ]; then
+		kill "${ANVIL_PID}" 2>/dev/null || true
+		wait "${ANVIL_PID}" 2>/dev/null || true
+	fi
 }
 trap cleanup EXIT INT TERM
 
 mkdir -p "${DATA_DIR}"
 
 anvil \
-  --host "${ANVIL_HOST}" \
-  --port "${ANVIL_PORT}" \
-  --block-time "${ANVIL_BLOCK_TIME}" \
-  --accounts "${ANVIL_ACCOUNTS}" \
-  --balance "${ANVIL_BALANCE}" &
+	--host "${ANVIL_HOST}" \
+	--port "${ANVIL_PORT}" \
+	--block-time "${ANVIL_BLOCK_TIME}" \
+	--accounts "${ANVIL_ACCOUNTS}" \
+	--balance "${ANVIL_BALANCE}" &
 
 ANVIL_PID=$!
 
 anvil_ready=false
 for _ in $(seq 1 60); do
-  if curl -sf -X POST "${ANVIL_RPC_URL}" \
-    -H "content-type: application/json" \
-    --data '{"jsonrpc":"2.0","method":"eth_blockNumber","params":[],"id":1}' \
-    >/dev/null; then
-    anvil_ready=true
-    break
-  fi
-  sleep 0.5
+	if curl -sf -X POST "${ANVIL_RPC_URL}" \
+		-H "content-type: application/json" \
+		--data '{"jsonrpc":"2.0","method":"eth_blockNumber","params":[],"id":1}' \
+		>/dev/null; then
+		anvil_ready=true
+		break
+	fi
+	sleep 0.5
 done
 
 if [ "${anvil_ready}" != "true" ]; then
-  kill "${ANVIL_PID}" >/dev/null 2>&1 || true
-  echo "Anvil did not become ready in time" >&2
-  exit 1
+	kill "${ANVIL_PID}" >/dev/null 2>&1 || true
+	echo "Anvil did not become ready in time" >&2
+	exit 1
 fi
 
 CONTRACTS_PATH="${DATA_DIR}/contracts-deploy.toml"
 DEPLOYER_ARGS=()
 if [ -n "${ANVIL_DEPLOYER_PRIVATE_KEY:-}" ]; then
-  DEPLOYER_ARGS+=(--private-key "${ANVIL_DEPLOYER_PRIVATE_KEY}")
+	DEPLOYER_ARGS+=(--private-key "${ANVIL_DEPLOYER_PRIVATE_KEY}")
 fi
 if [ -n "${ANVIL_COMMON_DEPLOYER_PRIVATE_KEY:-}" ]; then
-  DEPLOYER_ARGS+=(--common-private-key "${ANVIL_COMMON_DEPLOYER_PRIVATE_KEY}")
+	DEPLOYER_ARGS+=(--common-private-key "${ANVIL_COMMON_DEPLOYER_PRIVATE_KEY}")
 fi
 if [ "${BLOKLI_DEPLOY_CURVY}" = "true" ]; then
-  CURVY_JSON_PATH="${CURVY_JSON_PATH:-${DATA_DIR}/curvy_deployed_addresses.json}"
-  # The default lives under DATA_DIR (already created above), but an overridden
-  # CURVY_JSON_PATH may point somewhere that does not exist yet.
-  mkdir -p "$(dirname "${CURVY_JSON_PATH}")"
-  DEPLOYER_ARGS+=(--with-curvy --curvy-json-out "${CURVY_JSON_PATH}")
+	CURVY_JSON_PATH="${CURVY_JSON_PATH:-${DATA_DIR}/curvy_deployed_addresses.json}"
+	# The default lives under DATA_DIR (already created above), but an overridden
+	# CURVY_JSON_PATH may point somewhere that does not exist yet.
+	mkdir -p "$(dirname "${CURVY_JSON_PATH}")"
+	DEPLOYER_ARGS+=(--with-curvy --curvy-json-out "${CURVY_JSON_PATH}")
 fi
 
 # Deploy contracts with error handling
 if ! blokli-contract-deployer \
-  --rpc-url "${ANVIL_RPC_URL}" \
-  --output "${CONTRACTS_PATH}" \
-  ${DEPLOYER_ARGS[@]+"${DEPLOYER_ARGS[@]}"}; then
-  echo "Contract deployment failed" >&2
-  exit 1
+	--rpc-url "${ANVIL_RPC_URL}" \
+	--output "${CONTRACTS_PATH}" \
+	${DEPLOYER_ARGS[@]+"${DEPLOYER_ARGS[@]}"}; then
+	echo "Contract deployment failed" >&2
+	exit 1
 fi
 
 cat >"${CONFIG_PATH}" <<EOF
@@ -105,7 +105,6 @@ enable_curvy_indexing = ${BLOKLI_DEPLOY_CURVY}
 [indexer.subscription]
 event_bus_capacity = 100
 shutdown_signal_capacity = 10
-batch_size = 50
 
 [api]
 bind_address = "0.0.0.0:8080"
