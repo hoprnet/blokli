@@ -200,7 +200,7 @@ RPC Endpoint
 
 - **HoprAnnouncements**: Node multiaddress announcements for network discovery
 - **HoprChannels**: Payment channel lifecycle events (open, fund, close)
-- **HoprToken**: wxHOPR token transfers and approvals for balance tracking
+- **HoprToken**: wxHOPR approvals of tracked Safes to the Channels contract, published as allowance updates after their block commits
 - **HoprNodeSafeRegistry**: Safe contract address registration linking accounts to multisig wallets
 - **HoprNodeStakeFactory**: Safe contract deployment events with module and owner tracking
 - **HoprTicketPriceOracle**: Network-wide ticket price updates
@@ -353,6 +353,7 @@ The schema is organized into three root types following GraphQL best practices:
 - Account updates: Real-time changes to account balances and Safe linking
 - Channel updates: Real-time changes to payment channel states
 - Safe deployments: Real-time notifications when new Safe contracts are deployed
+- Safe allowance: current wxHOPR allowance of a Safe to Channels (read from the chain), then each approved change
 - Network topology: Opened channel graph updates for routing decisions, resumable from a cursor
 - Service registry updates: snapshot-first streams of entries, service types and registry-wide configuration followed by live changes
 - Transaction updates: Status changes for submitted transactions

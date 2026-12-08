@@ -2,7 +2,7 @@ use blokli_chain_rpc::HoprIndexerRpcOperations;
 use blokli_chain_types::AlloyAddressExt;
 use blokli_db::{BlokliDbAllOperations, OpenTransaction};
 use hopr_bindings::hopr_token::HoprToken::HoprTokenEvents;
-use hopr_types::primitive::prelude::Address;
+use hopr_types::primitive::prelude::{Address, HoprBalance, IntoEndian};
 use tracing::{debug, trace};
 
 use super::ContractEventHandlers;
@@ -41,8 +41,15 @@ where
                 trace!(
                     %owner, %spender, allowance = %approved.value,
                     "on_token_approval_event",
+                );
 
-                )
+                // The log filter already limits owners to tracked Safes and the spender to Channels.
+                if spender == self.addresses.channels {
+                    return Ok(vec![IndexerEvent::SafeHoprAllowanceUpdated {
+                        safe: owner,
+                        allowance: HoprBalance::from_be_bytes(approved.value.to_be_bytes::<32>()),
+                    }]);
+                }
             }
             HoprTokenEvents::AuthorizedOperator(authorized) => {
                 debug!(
@@ -110,5 +117,55 @@ where
         }
 
         Ok(vec![])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use blokli_chain_types::AlloyAddressExt;
+    use blokli_db::db::BlokliDb;
+    use hopr_bindings::{
+        exports::alloy::primitives::{Address as AlloyAddress, U256},
+        hopr_token::HoprToken::Approval,
+    };
+    use hopr_types::primitive::prelude::{Address, HoprBalance, IntoEndian};
+
+    use crate::{
+        handlers::test_utils::test_helpers::{
+            CHANNELS_ADDR, ClonableMockOperations, MockIndexerRpcOperations, SAFE_INSTANCE_ADDR, TOKEN_ADDR,
+            event_to_log, init_handlers_with_events,
+        },
+        state::IndexerEvent,
+        traits::ChainLogHandler,
+    };
+
+    #[tokio::test]
+    async fn only_channels_approvals_are_published_with_the_full_uint256() -> anyhow::Result<()> {
+        let rpc = ClonableMockOperations {
+            inner: Arc::new(MockIndexerRpcOperations::new()),
+        };
+        let (handlers, _, mut events) = init_handlers_with_events(rpc, BlokliDb::new_in_memory().await?);
+        let approval = |spender: Address| Approval {
+            owner: AlloyAddress::from_hopr_address(*SAFE_INSTANCE_ADDR),
+            spender: AlloyAddress::from_hopr_address(spender),
+            value: U256::MAX,
+        };
+
+        handlers
+            .collect_log_event(event_to_log(approval(Address::from([0x77; 20])), *TOKEN_ADDR), true)
+            .await?;
+        assert!(events.try_recv().is_err(), "other spenders are not published");
+
+        handlers
+            .collect_log_event(event_to_log(approval(*CHANNELS_ADDR), *TOKEN_ADDR), true)
+            .await?;
+        assert!(matches!(
+            *events.try_recv()?,
+            IndexerEvent::SafeHoprAllowanceUpdated { safe, allowance }
+                if safe == *SAFE_INSTANCE_ADDR && allowance == HoprBalance::from_be_bytes([0xff; 32])
+        ));
+        Ok(())
     }
 }

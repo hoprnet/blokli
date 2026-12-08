@@ -222,11 +222,11 @@ where
             )
             .event_signature(topics::safe_contract())
     });
+    // Only approvals that an indexed Safe (owner, topic 1) gives to the Channels contract (spender, topic 2).
     let filter_token_approval = (!safe_addresses.is_empty()).then(|| {
+        let contracts = logs_handler.contract_addresses_map();
         Filter::new()
-            .address(AlloyAddress::from_hopr_address(
-                logs_handler.contract_addresses_map().token,
-            ))
+            .address(AlloyAddress::from_hopr_address(contracts.token))
             .event_signature(Approval::SIGNATURE_HASH)
             .topic1(
                 safe_addresses
@@ -236,6 +236,7 @@ where
                     .map(|address| address.into_word())
                     .collect::<Vec<_>>(),
             )
+            .topic2(AlloyAddress::from_hopr_address(contracts.channels).into_word())
     });
 
     match phase {
@@ -2215,16 +2216,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn continuous_filters_only_request_approvals_for_tracked_safe_owners() -> anyhow::Result<()> {
+    async fn continuous_filters_only_request_channels_approvals_of_tracked_safes() -> anyhow::Result<()> {
         let db = BlokliDb::new_in_memory().await?;
         let announcement_address = Address::from([0x11; 20]);
         let token_address = Address::from([0x22; 20]);
         let safe_address = Address::from([0x33; 20]);
         let other_address = Address::from([0x44; 20]);
+        let channels_address = Address::from([0x66; 20]);
         let primary_topic = B256::repeat_byte(0x55);
         let contract_addresses = Arc::new(ContractAddresses {
             announcements: announcement_address,
             token: token_address,
+            channels: channels_address,
             ..ContractAddresses::default()
         });
         let handler = ApprovalFilterHandler {
@@ -2250,21 +2253,24 @@ mod tests {
                 .any(|filter| filter.matches_address(AlloyAddress::from_hopr_address(safe_address)))
         );
         let approval_filter = &filters.token[0];
+        let word = |address: Address| AlloyAddress::from_hopr_address(address).into_word();
         assert!(approval_filter.matches_address(AlloyAddress::from_hopr_address(token_address)));
         assert!(approval_filter.matches_topics(&[
             Approval::SIGNATURE_HASH,
-            AlloyAddress::from_hopr_address(safe_address).into_word(),
-            B256::ZERO,
+            word(safe_address),
+            word(channels_address),
         ]));
+        // Another owner, another spender or another event is not requested.
         assert!(!approval_filter.matches_topics(&[
             Approval::SIGNATURE_HASH,
-            AlloyAddress::from_hopr_address(other_address).into_word(),
-            B256::ZERO,
+            word(other_address),
+            word(channels_address),
         ]));
+        assert!(!approval_filter.matches_topics(&[Approval::SIGNATURE_HASH, word(safe_address), word(other_address),]));
         assert!(!approval_filter.matches_topics(&[
             Transfer::SIGNATURE_HASH,
-            AlloyAddress::from_hopr_address(safe_address).into_word(),
-            B256::ZERO,
+            word(safe_address),
+            word(channels_address),
         ]));
         assert_eq!(
             filters

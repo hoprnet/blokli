@@ -8,8 +8,8 @@ use async_stream::{stream, try_stream};
 use blokli_api_types::{
     Account, Channel, ChannelStateCursor, ChannelStatePosition, ChannelUpdate, CurvyCommittedNote,
     CurvyCommittedNullifier, CurvyEventPosition, CurvyPendingNote, OpenedChannelsGraphEntry, RedeemTicketDetails, Safe,
-    ServiceRegistryConfig, ServiceTypeUpdate, ServiceTypeUpdateKind, ServiceUpdate, ServiceUpdateKind,
-    TicketParameters, TokenValueString, Transaction, UInt64,
+    SafeHoprApproval, ServiceRegistryConfig, ServiceTypeUpdate, ServiceTypeUpdateKind, ServiceUpdate,
+    ServiceUpdateKind, TicketParameters, TokenValueString, Transaction, UInt64,
 };
 use blokli_chain_api::transaction_store::{
     TransactionEvent, TransactionStatus as StoreTransactionStatus, TransactionStore,
@@ -18,6 +18,8 @@ use blokli_chain_indexer::{
     IndexerState,
     state::{IndexerEvent, RedeemTicketDetailsInfo},
 };
+use blokli_chain_rpc::{HoprIndexerRpcOperations, ReqwestClient, rpc::RpcOperations};
+use blokli_chain_types::ContractAddresses;
 use blokli_db_entity::{
     chain_info,
     chain_info::Entity as ChainInfoEntity,
@@ -63,6 +65,50 @@ use crate::{
     snapshot::{SnapshotLimiter, SnapshotPoint, SubscriptionSnapshots},
     validation::{parse_service_type, validate_eth_address},
 };
+
+/// The `initial` allowance of `safe`, then each different value approved by the Safe, until shutdown or bus closure.
+///
+/// A shutdown during the first read ends the stream before anything is sent. Events published during the read
+/// wait in the receiver, so a read slower than the bus capacity ends the stream with SUBSCRIPTION_LAGGED.
+fn safe_allowance_stream(
+    safe: Address,
+    initial: impl Future<Output = Result<PrimitiveHoprBalance>> + Send + 'static,
+    mut events: Receiver<Arc<IndexerEvent>>,
+    mut shutdown: Receiver<()>,
+) -> impl Stream<Item = Result<PrimitiveHoprBalance>> {
+    try_stream! {
+        let initial = tokio::select! {
+            biased;
+            _ = shutdown.recv() => None,
+            read = initial => Some(read),
+        };
+        let Some(initial) = initial else { return };
+        let mut last = initial?;
+        yield last;
+
+        loop {
+            let event = tokio::select! {
+                biased;
+                _ = shutdown.recv() => Ok(None),
+                event = events.recv() => match event {
+                    Ok(event) => Ok(Some(event)),
+                    Err(async_broadcast::RecvError::Closed) => Ok(None),
+                    Err(async_broadcast::RecvError::Overflowed(missed)) => {
+                        Err(errors::graphql_subscription_lagged_error("safeHoprApproval", missed))
+                    }
+                },
+            }?;
+            let Some(event) = event else { break };
+            if let IndexerEvent::SafeHoprAllowanceUpdated { safe: updated, allowance } = *event
+                && updated == safe
+                && allowance != last
+            {
+                last = allowance;
+                yield allowance;
+            }
+        }
+    }
+}
 
 /// Builds the error for a read that held the indexer's watermark lock for too long
 fn synchronized_read_timed_out(operation: &str) -> async_graphql::Error {
@@ -936,6 +982,61 @@ pub struct SubscriptionRoot;
 
 #[Subscription]
 impl SubscriptionRoot {
+    /// Subscribe to the wxHOPR allowance an indexed Safe grants to the Channels contract.
+    ///
+    /// Emits the current allowance read from the chain, then each new value from the Safe's Approval logs (an
+    /// explicit approve, or a Channels transferFrom that spends it). The chain read can be ahead of the indexer, so
+    /// an older value may follow it briefly. A Safe that is not indexed is rejected with NOT_FOUND. Lag reports
+    /// SUBSCRIPTION_LAGGED and ends the stream; a reorganization or shutdown also ends it.
+    #[graphql(name = "safeHoprApproval")]
+    async fn safe_hopr_approval(
+        &self,
+        ctx: &Context<'_>,
+        #[graphql(desc = "Safe contract address (hexadecimal, with or without 0x prefix)")] address: String,
+    ) -> Result<impl Stream<Item = Result<SafeHoprApproval>>> {
+        validate_eth_address(&address)
+            .map_err(|error| errors::graphql_error(errors::invalid_address_query_failed(error.message)))?;
+        let safe = Address::from_hex(&address)
+            .map_err(|error| errors::graphql_error(errors::invalid_address_query_failed(error.to_string())))?;
+        let channels = ctx.data::<ContractAddresses>()?.channels;
+        let rpc = ctx.data::<Arc<RpcOperations<ReqwestClient>>>()?.clone();
+        let db = ctx.data::<DatabaseConnection>()?;
+        let indexer_state = ctx.data::<IndexerState>()?;
+
+        // The indexer only requests Approval logs of indexed Safes; any other address would never get an update.
+        if fetch_safe_by_address(db, safe.as_ref())
+            .await
+            .map_err(|error| errors::graphql_error(errors::query_failed("query Safe", error)))?
+            .is_none()
+        {
+            return Err(errors::graphql_error(errors::not_found("Safe", &address)));
+        }
+
+        // Under the coordination lock, so the stream starts at a block boundary and cannot miss a reorg signal.
+        let (events, shutdown) = {
+            let _lock = indexer_state.acquire_watermark_lock().await;
+            (
+                indexer_state.subscribe_to_events(),
+                indexer_state.subscribe_to_shutdown(),
+            )
+        };
+        let initial = async move {
+            rpc.get_hopr_allowance(safe, channels)
+                .await
+                .map_err(|error| errors::graphql_error(errors::rpc_query_failed("query HOPR allowance", error)))
+        };
+        let (owner, spender) = (safe.to_hex(), channels.to_hex());
+        Ok(
+            safe_allowance_stream(safe, initial, events, shutdown).map(move |allowance| {
+                allowance.map(|allowance| SafeHoprApproval {
+                    owner: owner.clone(),
+                    spender: spender.clone(),
+                    allowance: TokenValueString(allowance.to_string()),
+                })
+            }),
+        )
+    }
+
     /// Stream indexed Curvy `PendingNotes` entries with an optional historical phase.
     #[graphql(name = "curvyPendingNote")]
     async fn curvy_pending_note(
@@ -2748,6 +2849,89 @@ mod tests {
 
     use super::*;
     use crate::schema::GasMultiplier;
+
+    #[tokio::test]
+    async fn safe_allowance_stream_emits_the_initial_value_then_changes_of_that_safe() -> anyhow::Result<()> {
+        let safe = Address::from([0x5a; 20]);
+        let update = |safe, amount| {
+            Arc::new(IndexerEvent::SafeHoprAllowanceUpdated {
+                safe,
+                allowance: PrimitiveHoprBalance::new_base(amount),
+            })
+        };
+        let next =
+            |item: Option<Result<PrimitiveHoprBalance>>| item.transpose().map_err(|e| anyhow::anyhow!(e.message));
+        let (events_tx, events) = broadcast(16);
+        let (shutdown_tx, shutdown) = broadcast(1);
+        let stream = safe_allowance_stream(
+            safe,
+            async { Ok(PrimitiveHoprBalance::new_base(100)) },
+            events,
+            shutdown,
+        );
+        pin_mut!(stream);
+
+        assert_eq!(next(stream.next().await)?, Some(PrimitiveHoprBalance::new_base(100)));
+        events_tx.broadcast(update(Address::from([0x77; 20]), 1)).await?; // another Safe
+        events_tx.broadcast(update(safe, 100)).await?; // same value
+        events_tx.broadcast(update(safe, 62)).await?;
+        assert_eq!(next(stream.next().await)?, Some(PrimitiveHoprBalance::new_base(62)));
+        drop(events_tx);
+        assert_eq!(next(stream.next().await)?, None, "a closed bus ends the stream");
+        drop(shutdown_tx);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn safe_allowance_stream_reports_failures_and_stops_on_shutdown() -> anyhow::Result<()> {
+        let safe = Address::from([0x5a; 20]);
+        let start = |initial: futures::future::BoxFuture<'static, Result<PrimitiveHoprBalance>>| {
+            let (mut events_tx, events) = broadcast::<Arc<IndexerEvent>>(1);
+            events_tx.set_overflow(true);
+            let (shutdown_tx, shutdown) = broadcast(1);
+            (
+                Box::pin(safe_allowance_stream(safe, initial, events, shutdown)),
+                events_tx,
+                shutdown_tx,
+            )
+        };
+
+        // A failed first read is returned as the error.
+        let (mut failed, _events_tx, _shutdown_tx) =
+            start(Box::pin(async { Err(async_graphql::Error::new("rpc down")) }));
+        assert_eq!(
+            failed.next().await.and_then(Result::err).map(|e| e.message).as_deref(),
+            Some("rpc down")
+        );
+
+        // A shutdown during the first read ends the stream before anything is sent.
+        let (mut pending, _events_tx, shutdown_tx) = start(Box::pin(futures::future::pending()));
+        shutdown_tx.broadcast(()).await?;
+        assert!(pending.next().await.is_none());
+
+        // Lag ends the stream with SUBSCRIPTION_LAGGED.
+        let (mut lagged, events_tx, _shutdown_tx) = start(Box::pin(async { Ok(PrimitiveHoprBalance::new_base(1)) }));
+        assert!(lagged.next().await.is_some_and(|item| item.is_ok()));
+        for amount in [2, 3] {
+            events_tx
+                .broadcast(Arc::new(IndexerEvent::SafeHoprAllowanceUpdated {
+                    safe,
+                    allowance: PrimitiveHoprBalance::new_base(amount),
+                }))
+                .await?;
+        }
+        let code = lagged
+            .next()
+            .await
+            .and_then(Result::err)
+            .and_then(|e| e.extensions)
+            .and_then(|ext| ext.get("code").cloned());
+        assert_eq!(
+            code,
+            Some(async_graphql::Value::from(errors::codes::SUBSCRIPTION_LAGGED))
+        );
+        Ok(())
+    }
 
     // Dummy Query root
     #[derive(Default)]
