@@ -13,7 +13,12 @@ use std::{
 };
 
 use async_graphql::Schema;
-use blokli_api::{mutation::MutationRoot, query::QueryRoot, subscription::SubscriptionRoot};
+use blokli_api::{
+    errors::codes::{INVALID_ADDRESS, NOT_FOUND},
+    mutation::MutationRoot,
+    query::QueryRoot,
+    subscription::SubscriptionRoot,
+};
 use blokli_chain_indexer::{IndexerState, handlers::ContractEventHandlers, traits::ChainLogHandler};
 use blokli_chain_rpc::HoprIndexerRpcOperations;
 use blokli_chain_types::AlloyAddressExt;
@@ -425,8 +430,8 @@ async fn test_safe_hopr_approval_subscription_follows_approvals_and_spending() -
 
     // A Safe that is not indexed and an invalid address are rejected with their error codes.
     for (address, code) in [
-        (counterparty.to_hex(), blokli_api::errors::codes::NOT_FOUND),
-        ("0xinvalid".to_string(), blokli_api::errors::codes::INVALID_ADDRESS),
+        (counterparty.to_hex(), NOT_FOUND),
+        ("0xinvalid".to_string(), INVALID_ADDRESS),
     ] {
         let response = subscribe(address)
             .next()
