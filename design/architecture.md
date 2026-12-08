@@ -425,8 +425,19 @@ limit) and non-retryable errors (invalid transaction), and respects rate limits 
 
 **Components**:
 
-**TransactionValidator**: Validates raw transaction format and structure, checks target contract against allowlist, and validates function
-selectors against permitted operations. Prevents submission of malicious or unintended transactions.
+**TransactionPolicy**: Gates which raw transactions may be submitted. The allow-set is derived from the network's contract addresses
+(rotsee, jura, anvil-localhost, ...) — a property of the network, not operator configuration. The stand-alone `blokli-tx` crate decodes each
+transaction, recovers the sender, and unwraps Safe-module `execTransactionFromModule` calls so the inner call is what gets authorized; a
+module delegate call into the canonical Gnosis Safe `MultiSend` singleton is unpacked and each batched call validated individually. A
+transaction passes only if every effective `(contract, selector)` pair is in the set. Contract creation, any other delegate call, and
+unsupported transaction types are always rejected.
+
+Two relayable operations have no such pair. Node deregistration targets the node's own Safe management module, whose address is per-node, so
+its selector is matched on any target. A native xDAI transfer carries no calldata, so value transfers are permitted for any recipient —
+which does not make those recipients allowed contracts, since anything carrying a selector is still matched normally. Both rest on the same
+trust assumption as module unwrapping: the filter cannot verify which addresses are genuine node modules.
+
+The standalone API server derives the same allow-set. With no contracts configured it relays nothing rather than failing open.
 
 **TransactionExecutor**: Provides three submission modes with different guarantees:
 
@@ -690,10 +701,11 @@ Client sends mutation with raw signed transaction (hex encoded)
     ↓
 API decodes hex transaction to bytes
     ↓
-TransactionValidator validates transaction:
+TransactionPolicy validates transaction:
     - Decode transaction structure
     - Verify transaction format
-    - Check target contract against allowlist
+    - Unwrap Safe-module and MultiSend calls
+    - Check target contract against allow-set
     - Validate function selector against permitted operations
     ↓
 TransactionExecutor async submission:
@@ -878,9 +890,10 @@ Client
   │
   ▼
 ┌──────────────────────┐
-│ TransactionValidator │
+│ TransactionPolicy    │
 │ - Decode transaction │  Parses RLP-encoded transaction structure
-│ - Verify allowlist   │  Checks target contract against whitelist
+│ - Unwrap module call │  Resolves the effective call(s) behind a Safe module payload
+│ - Verify allow-set   │  Checks target contract against the network allow-set
 │ - Check selector     │  Validates function call is permitted
 └──────────────────────┘
   │
