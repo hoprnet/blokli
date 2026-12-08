@@ -125,8 +125,9 @@ pub struct FilteredTransaction {
 /// Two operation shapes have no pair to match and are refused unless opted in:
 ///
 /// - no calldata at all — a native value transfer. See [`TransactionFilter::allowing_value_transfers`].
-/// - a per-node Safe management module as target, such as `deregisterNodeBySafe`. See
-///   [`TransactionFilter::allowing_on_any_target`].
+/// - a selector that is valid on every target, for a direct transaction to a per-node Safe management module. See
+///   [`TransactionFilter::allowing_on_any_target`]. It never applies to a call unwrapped from a module call or to a
+///   `MultiSend` entry, which name a real contract.
 ///
 /// # Trust assumptions
 ///
@@ -207,7 +208,8 @@ impl TransactionFilter {
     /// Permit the given selectors on any target.
     ///
     /// For operations whose destination is a per-node Safe management module, and so not knowable
-    /// when the allow-set is built. Every other selector keeps matching on its target.
+    /// when the allow-set is built. Applies to direct transactions only: a call unwrapped from a
+    /// module call, and every `MultiSend` batch entry, keeps matching on its target.
     ///
     /// # Example
     ///
@@ -335,8 +337,10 @@ impl TransactionFilter {
                 continue;
             };
 
-            // Likewise for a per-node destination, which no network-derived allow-set can carry.
-            if self.any_target.contains(&selector) {
+            // Likewise for a per-node destination, which no network-derived allow-set can carry. Only
+            // a direct transaction can target the module itself: a call it unwraps, or a batch
+            // entry, names a real contract and must match the allow-set.
+            if !via_module && self.any_target.contains(&selector) {
                 continue;
             }
 
@@ -433,7 +437,9 @@ fn decode_multi_send(input: &[u8]) -> Result<Vec<AuthorizedCall>> {
 
         calls.push(AuthorizedCall {
             to: Address::from(to),
-            selector: call_selector(data)?,
+            // A batch entry always carries a call: the Safe payload generator never batches a bare
+            // value transfer, so an empty entry is rejected instead of being matched as one.
+            selector: Some(call_selector(data)?.ok_or(FilterError::MissingSelector)?),
         });
     }
 
@@ -759,14 +765,40 @@ mod tests {
     }
 
     #[test]
-    fn multi_send_entry_without_data_is_a_value_transfer() {
+    fn multi_send_entry_without_data_is_rejected_even_when_value_transfers_are_allowed() {
         let entries = multi_send_entry(OPERATION_CALL, OTHER, &[]);
         let raw = signed_tx(TxKind::Call(AlloyAddress::from(MODULE)), multi_send_calldata(entries));
 
         assert_eq!(
-            filter().filter_transaction(&raw),
-            Err(FilterError::ValueTransferNotAllowed)
+            filter().allowing_value_transfers().filter_transaction(&raw),
+            Err(FilterError::MissingSelector)
         );
+    }
+
+    #[test]
+    fn any_target_selector_is_not_applied_to_a_module_wrapped_call() {
+        let outer = module_calldata(OTHER, calldata(SELECTOR_ANY_TARGET), OPERATION_CALL);
+        let raw = signed_tx(TxKind::Call(AlloyAddress::from(MODULE)), outer);
+
+        assert!(matches!(
+            filter()
+                .allowing_on_any_target([SELECTOR_ANY_TARGET])
+                .filter_transaction(&raw),
+            Err(FilterError::ContractNotAllowed { .. })
+        ));
+    }
+
+    #[test]
+    fn any_target_selector_is_not_applied_to_a_multi_send_entry() {
+        let entries = multi_send_entry(OPERATION_CALL, OTHER, &calldata(SELECTOR_ANY_TARGET));
+        let raw = signed_tx(TxKind::Call(AlloyAddress::from(MODULE)), multi_send_calldata(entries));
+
+        assert!(matches!(
+            filter()
+                .allowing_on_any_target([SELECTOR_ANY_TARGET])
+                .filter_transaction(&raw),
+            Err(FilterError::ContractNotAllowed { .. })
+        ));
     }
 
     #[test]

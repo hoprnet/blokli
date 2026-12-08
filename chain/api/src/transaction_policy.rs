@@ -39,11 +39,10 @@ use hopr_types::primitive::prelude::Address;
 ///   service-registry calls are matched individually;
 /// - undeployed contracts carry the zero address and are dropped, so nothing authorizes calls to `0x0`.
 ///
-/// Two relayable operations have no `(contract, selector)` pair and use the filter's escape
-/// hatches instead:
+/// Two relayable operations have no `(contract, selector)` pair and use the filter's escape hatches instead:
 ///
 /// - `SafePayloadGenerator::deregister_node_by_safe` targets the per-node management module directly, so its selector
-///   is allowed on any target;
+///   is allowed on any target, for direct transactions only;
 /// - both payload generators relay native xDAI with no calldata, so value transfers are permitted for any destination.
 ///   This does not make those destinations allowed contracts — anything carrying a selector is still matched normally.
 pub fn network_transaction_filter(contracts: &ContractAddresses) -> TransactionFilter {
@@ -319,6 +318,16 @@ mod tests {
         // management module, whose address no allow-set can carry.
         let raw = signed_tx(MODULE, deregisterNodeBySafeCall::SELECTOR);
         assert!(network_policy().check(&raw).is_ok());
+    }
+
+    #[test]
+    fn network_filter_rejects_deregistration_selector_on_an_unknown_target_when_module_wrapped() {
+        // The target-agnostic selector is for the direct call only; wrapped, the inner target must match.
+        let raw = signed_module_tx([0xee; 20], deregisterNodeBySafeCall::SELECTOR);
+        assert!(matches!(
+            network_policy().check(&raw),
+            Err(FilterError::ContractNotAllowed { .. })
+        ));
     }
 
     #[test]
