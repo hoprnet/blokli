@@ -216,6 +216,11 @@ impl TransactionFilter {
             _ => return Err(FilterError::UnsupportedType),
         }
 
+        // A pre-EIP-155 legacy signature commits to no chain and is replayable on every network.
+        if envelope.chain_id().is_none() {
+            return Err(FilterError::MissingChainId);
+        }
+
         let outer_to = envelope.to().ok_or(FilterError::ContractCreation)?;
         let sender = envelope
             .recover_signer()
@@ -411,8 +416,13 @@ mod tests {
 
     /// Sign and 2718-encode a legacy transaction with the given recipient and calldata.
     fn signed_legacy_tx(to: TxKind, input: Vec<u8>) -> Vec<u8> {
+        signed_legacy_tx_with_chain_id(Some(1), to, input)
+    }
+
+    /// Like [`signed_legacy_tx`], with an explicit (possibly absent) chain id.
+    fn signed_legacy_tx_with_chain_id(chain_id: Option<u64>, to: TxKind, input: Vec<u8>) -> Vec<u8> {
         let tx = TxLegacy {
-            chain_id: Some(1),
+            chain_id,
             nonce: 0,
             gas_price: 1_000_000_000,
             gas_limit: 21_000,
@@ -481,6 +491,16 @@ mod tests {
     }
 
     #[test]
+    fn legacy_call_without_a_chain_id_is_rejected() {
+        let raw = signed_legacy_tx_with_chain_id(
+            None,
+            TxKind::Call(AlloyAddress::from(CONTRACT)),
+            calldata(SELECTOR_TRANSFER),
+        );
+        assert_eq!(filter().filter_transaction(&raw), Err(FilterError::MissingChainId));
+    }
+
+    #[test]
     fn legacy_disallowed_call_is_rejected() {
         let raw = signed_legacy_tx(TxKind::Call(AlloyAddress::from(OTHER)), calldata(SELECTOR_TRANSFER));
         assert!(matches!(
@@ -530,6 +550,54 @@ mod tests {
             filter().filter_transaction(&raw),
             Err(FilterError::DelegateCallNotAllowed)
         );
+    }
+
+    #[test]
+    fn empty_multi_send_batch_is_rejected() {
+        let raw = signed_tx(
+            TxKind::Call(AlloyAddress::from(MODULE)),
+            multi_send_calldata(Vec::new()),
+        );
+
+        assert!(matches!(
+            filter().filter_transaction(&raw),
+            Err(FilterError::MultiSendDecode(_))
+        ));
+    }
+
+    #[test]
+    fn multi_send_batch_with_a_truncated_entry_header_is_rejected() {
+        let mut entries = multi_send_entry(OPERATION_CALL, CONTRACT, &calldata(SELECTOR_APPROVE));
+        entries.truncate(84);
+        let raw = signed_tx(TxKind::Call(AlloyAddress::from(MODULE)), multi_send_calldata(entries));
+
+        assert!(matches!(
+            filter().filter_transaction(&raw),
+            Err(FilterError::MultiSendDecode(_))
+        ));
+    }
+
+    #[test]
+    fn multi_send_entry_with_an_unknown_operation_is_rejected() {
+        let entries = multi_send_entry(2, CONTRACT, &calldata(SELECTOR_APPROVE));
+        let raw = signed_tx(TxKind::Call(AlloyAddress::from(MODULE)), multi_send_calldata(entries));
+
+        assert_eq!(
+            filter().filter_transaction(&raw),
+            Err(FilterError::DelegateCallNotAllowed)
+        );
+    }
+
+    #[test]
+    fn multi_send_entry_with_high_bytes_in_the_data_length_is_rejected() {
+        let mut entries = multi_send_entry(OPERATION_CALL, CONTRACT, &calldata(SELECTOR_APPROVE));
+        entries[53] = 1;
+        let raw = signed_tx(TxKind::Call(AlloyAddress::from(MODULE)), multi_send_calldata(entries));
+
+        assert!(matches!(
+            filter().filter_transaction(&raw),
+            Err(FilterError::MultiSendDecode(_))
+        ));
     }
 
     #[test]

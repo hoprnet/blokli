@@ -40,6 +40,10 @@ pub enum FilterError {
     #[error("unsupported transaction type: only legacy and EIP-1559 transactions are supported")]
     UnsupportedType,
 
+    /// A legacy transaction was signed without a chain id, so its signature is replayable on any chain.
+    #[error("legacy transactions must carry a chain id (EIP-155 replay protection)")]
+    MissingChainId,
+
     /// The transaction creates a contract (it has no recipient) and is always rejected.
     #[error("contract creation transactions are not allowed")]
     ContractCreation,
