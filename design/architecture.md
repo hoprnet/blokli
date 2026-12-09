@@ -438,10 +438,11 @@ its selector is matched on any target. A native xDAI transfer carries no calldat
 which does not make those recipients allowed contracts, since anything carrying a selector is still matched normally. Both rest on the same
 trust assumption as module unwrapping: the filter cannot verify which addresses are genuine node modules.
 
-The set also carries CoW Protocol's ETH-flow contract (`createOrder`, `invalidateOrder`) at its canonical address, and xHOPR
+On Gnosis Chain the set also carries CoW Protocol's ETH-flow contract (`createOrder`, `invalidateOrder`) at its canonical address, and xHOPR
 `transferAndCall` on every network that has an xHOPR token. Together with the token `transfer` these let a node buy wxHOPR with its xDAI:
 place the order, wrap the xHOPR it receives, forward the wxHOPR to its Safe. The order carries the xDAI as transaction value, which the
-filter does not inspect.
+filter does not inspect. Nor does it inspect the `transferAndCall` arguments: as with `transfer` on the same token, a node can send its own
+xHOPR to any receiver, not only the wrapper.
 
 The standalone API server derives the same allow-set. With no contracts configured it relays nothing rather than failing open.
 

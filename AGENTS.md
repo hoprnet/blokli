@@ -156,8 +156,8 @@ Two operations have no `(contract, selector)` pair: one sent straight to the nod
 native xDAI transfer (no calldata). They use `TransactionFilter::allowing_on_any_target` and `allowing_value_transfers`. Reach for these
 only when an operation genuinely has no static pair — the `(contract, selector)` set is the tighter check.
 
-Three pairs serve edge clients rather than `hopr-types`: CoW ETH-flow `createOrder`/`invalidateOrder` (at CoW's canonical address) and xHOPR
-`transferAndCall`, which together buy wxHOPR with a node's xDAI. Their ABIs are declared with `sol!` in the same file.
+Three pairs serve edge clients rather than `hopr-types`: CoW ETH-flow `createOrder`/`invalidateOrder` (Gnosis Chain only, at CoW's canonical
+address) and xHOPR `transferAndCall`, which together buy wxHOPR with a node's xDAI. Their ABIs are declared with `sol!` in the same file.
 
 ## Testing
 
