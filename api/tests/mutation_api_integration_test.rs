@@ -584,10 +584,13 @@ const WHITELISTED_CHANNELS: [u8; 20] = [0x42; 20];
 
 /// A whitelist policy allowing only the HOPR operations on [`WHITELISTED_CHANNELS`].
 fn whitelist_policy() -> TransactionPolicy {
-    TransactionPolicy::Whitelist(network_transaction_filter(&ContractAddresses {
-        channels: Address::from(WHITELISTED_CHANNELS),
-        ..Default::default()
-    }))
+    TransactionPolicy::Whitelist(network_transaction_filter(
+        &ContractAddresses {
+            channels: Address::from(WHITELISTED_CHANNELS),
+            ..Default::default()
+        },
+        100,
+    ))
 }
 
 /// Build a `sendTransaction` mutation covering the policy rejection arms of the union.

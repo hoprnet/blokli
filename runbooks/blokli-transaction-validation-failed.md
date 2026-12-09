@@ -34,5 +34,6 @@ no gas was spent and no partial state change occurred, but the caller's operatio
 - Identify the calling service from the request pattern/timing and check whether it recently changed the transactions it submits (e.g. a new
   funding flow, a new target contract).
 - If the target should be allowed, update the transaction validator's allowlist configuration and redeploy.
+- CoW ETH-flow orders (`0xba3cb449bd2b4adddbc894d8697f5170800eadec`) are only relayed on Gnosis Chain; a rejection elsewhere is expected.
 - If the target should not be allowed, the fix is on the caller's side — coordinate with the owning team to correct the transaction being
   built.

@@ -90,16 +90,16 @@ fn redact_url(url: &str) -> String {
 
 /// Build the transaction policy for a standalone API server.
 ///
-/// Derives the same allow-set bloklid does, from the configured contract addresses. With none
-/// configured there is nothing to derive, so the empty allow-set refuses everything: the executor
+/// Derives the same allow-set bloklid does, from the configured contract addresses and chain. With
+/// none configured there is nothing to derive, so the empty allow-set refuses everything: the executor
 /// here is fully functional, and failing open would make it an unrestricted relay.
-fn standalone_transaction_policy(contracts: &ContractAddresses) -> TransactionPolicy {
+fn standalone_transaction_policy(contracts: &ContractAddresses, chain_id: u64) -> TransactionPolicy {
     if contracts == &ContractAddresses::default() {
         warn!("No contract addresses configured - transaction relaying is disabled");
         return TransactionPolicy::Whitelist(TransactionFilter::default());
     }
 
-    TransactionPolicy::Whitelist(network_transaction_filter(contracts))
+    TransactionPolicy::Whitelist(network_transaction_filter(contracts, chain_id))
 }
 
 /// Start the API server
@@ -131,7 +131,10 @@ pub async fn start_server(network: String, finality: u16, config: ApiConfig) -> 
     info!("Running in standalone mode - transaction mutations are gated by the configured contract addresses");
 
     let transaction_store = Arc::new(TransactionStore::new());
-    let transaction_policy = Arc::new(standalone_transaction_policy(&config.contract_addresses));
+    let transaction_policy = Arc::new(standalone_transaction_policy(
+        &config.contract_addresses,
+        config.chain_id,
+    ));
 
     // Create RPC connection for balance queries
     info!("Connecting to RPC: {}", redact_url(&config.rpc_url));
@@ -276,13 +279,13 @@ mod tests {
 
     #[test]
     fn standalone_policy_enforces_the_network_allow_set_when_contracts_are_configured() {
-        let policy = standalone_transaction_policy(&configured_contracts());
+        let policy = standalone_transaction_policy(&configured_contracts(), 100);
         assert!(policy.check(&signed_token_approve()).is_ok());
     }
 
     #[test]
     fn standalone_policy_rejects_calls_outside_the_network_allow_set() {
-        let policy = standalone_transaction_policy(&configured_contracts());
+        let policy = standalone_transaction_policy(&configured_contracts(), 100);
         let raw = signed_token_approve();
         // Same calldata, a contract the network does not deploy.
         let unknown = ContractAddresses {
@@ -291,7 +294,7 @@ mod tests {
         };
 
         assert!(matches!(
-            standalone_transaction_policy(&unknown).check(&raw),
+            standalone_transaction_policy(&unknown, 100).check(&raw),
             Err(FilterError::ContractNotAllowed { .. })
         ));
         assert!(policy.check(&raw).is_ok());
@@ -301,7 +304,7 @@ mod tests {
     fn standalone_policy_relays_nothing_when_no_contracts_are_configured() {
         // Failing open here would make the standalone server an open relay for any signed
         // transaction, contract creation included.
-        let policy = standalone_transaction_policy(&ContractAddresses::default());
+        let policy = standalone_transaction_policy(&ContractAddresses::default(), 100);
 
         assert!(matches!(
             policy.check(&signed_token_approve()),

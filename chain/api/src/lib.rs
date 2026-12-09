@@ -185,9 +185,10 @@ impl<T: BlokliDbAllOperations + Send + Sync + Clone + std::fmt::Debug + 'static>
 
         // Build transaction submission infrastructure
         let transaction_store = Arc::new(TransactionStore::new());
-        // The transaction allow-set is a property of the network, derived from its contract addresses.
+        // The transaction allow-set is a property of the network, derived from its contract addresses and chain.
         let transaction_policy = Arc::new(TransactionPolicy::Whitelist(network_transaction_filter(
             &contract_addresses,
+            chain_config.chain_id,
         )));
         let rpc_adapter = Arc::new(RpcAdapter::new(rpc_operations.clone()).with_fee_policy(
             transaction_monitor_config.gas_multiplier,

@@ -6,11 +6,15 @@
 //! [`network_transaction_filter`] — so what is relayable is a property of the network, not of
 //! operator configuration.
 
-use blokli_chain_types::ContractAddresses;
+use alloy_sol_types::sol;
+use blokli_chain_types::{AlloyAddressExt, ContractAddresses};
 use blokli_tx::{FilterError, FilteredTransaction, TransactionFilter};
 use curvy_bindings::curvy_aggregator_alpha_v2::CurvyAggregatorAlphaV2::submitWithdrawalRequestCall;
 use hopr_bindings::{
-    exports::alloy::sol_types::SolCall,
+    exports::alloy::{
+        primitives::{Address as AlloyAddress, address},
+        sol_types::SolCall,
+    },
     hopr_channels::HoprChannels::{
         closeIncomingChannelCall, closeIncomingChannelSafeCall, finalizeOutgoingChannelClosureCall,
         finalizeOutgoingChannelClosureSafeCall, fundChannelCall, fundChannelSafeCall,
@@ -27,7 +31,29 @@ use hopr_bindings::{
 };
 use hopr_types::primitive::prelude::Address;
 
-/// Build the network transaction allow-set from its contract addresses.
+/// CoW Protocol's ETH-flow contract, at this one address on every chain CoW deploys to.
+const COW_ETH_FLOW: AlloyAddress = address!("ba3cb449bd2b4adddbc894d8697f5170800eadec");
+/// Gnosis Chain, the only chain where an ETH-flow order can buy xHOPR.
+const GNOSIS_CHAIN_ID: u64 = 100;
+
+sol! {
+    struct EthFlowOrder {
+        address buyToken;
+        address receiver;
+        uint256 sellAmount;
+        uint256 buyAmount;
+        bytes32 appData;
+        uint256 feeAmount;
+        uint32 validTo;
+        bool partiallyFillable;
+        int64 quoteId;
+    }
+    function createOrder(EthFlowOrder order) external payable returns (bytes32);
+    function invalidateOrder(EthFlowOrder order) external;
+    function transferAndCall(address to, uint256 value, bytes data) external returns (bool);
+}
+
+/// Build the network transaction allow-set from its contract addresses and chain.
 ///
 /// Maps each HOPR contract to the selectors bloklid relays for it. A few entries are not obvious
 /// from the list below:
@@ -37,7 +63,10 @@ use hopr_types::primitive::prelude::Address;
 /// - node announcements and Safe deployments ride on the token's `send`, so they need no entry;
 /// - paid service registration arrives as a module delegate call into `MultiSend`, whose batched `(token, approve)` and
 ///   service-registry calls are matched individually;
-/// - undeployed contracts carry the zero address and are dropped, so nothing authorizes calls to `0x0`.
+/// - undeployed contracts carry the zero address and are dropped, so nothing authorizes calls to `0x0`;
+/// - buying wxHOPR with xDAI is three node transactions: a CoW ETH-flow order (reclaimable with `invalidateOrder`), an
+///   xHOPR `transferAndCall` into the wrapper, and a token `transfer`. ETH-flow is allowed on Gnosis Chain only. The
+///   `transferAndCall` receiver is not checked, as with `transfer`: a node may send its xHOPR anywhere.
 ///
 /// Two relayable operations have no `(contract, selector)` pair and use the filter's escape hatches instead:
 ///
@@ -45,7 +74,7 @@ use hopr_types::primitive::prelude::Address;
 ///   is allowed on any target, for direct transactions only;
 /// - both payload generators relay native xDAI with no calldata, so value transfers are permitted for any destination.
 ///   This does not make those destinations allowed contracts — anything carrying a selector is still matched normally.
-pub fn network_transaction_filter(contracts: &ContractAddresses) -> TransactionFilter {
+pub fn network_transaction_filter(contracts: &ContractAddresses, chain_id: u64) -> TransactionFilter {
     let token = contracts.token;
     let xhopr_token = contracts.xhopr_token;
     let channels = contracts.channels;
@@ -54,12 +83,18 @@ pub fn network_transaction_filter(contracts: &ContractAddresses) -> TransactionF
     let winning_probability_oracle = contracts.winning_probability_oracle;
     let ticket_price_oracle = contracts.ticket_price_oracle;
     let curvy_aggregator = contracts.curvy_aggregator;
+    let cow_eth_flow = if chain_id == GNOSIS_CHAIN_ID {
+        COW_ETH_FLOW.to_hopr_address()
+    } else {
+        Address::default()
+    };
 
     let allowed = [
         (token, approveCall::SELECTOR),
         (token, transferCall::SELECTOR),
         (token, sendCall::SELECTOR),
         (xhopr_token, transferCall::SELECTOR),
+        (xhopr_token, transferAndCallCall::SELECTOR),
         (channels, fundChannelCall::SELECTOR),
         (channels, fundChannelSafeCall::SELECTOR),
         (channels, closeIncomingChannelCall::SELECTOR),
@@ -79,6 +114,8 @@ pub fn network_transaction_filter(contracts: &ContractAddresses) -> TransactionF
         (winning_probability_oracle, setWinProbCall::SELECTOR),
         (ticket_price_oracle, setTicketPriceCall::SELECTOR),
         (curvy_aggregator, submitWithdrawalRequestCall::SELECTOR),
+        (cow_eth_flow, createOrderCall::SELECTOR),
+        (cow_eth_flow, invalidateOrderCall::SELECTOR),
     ];
 
     // Whitelisting an undeployed contract would authorize calls to `0x0`.
@@ -157,7 +194,10 @@ mod tests {
         primitive::prelude::{Address, HoprBalance},
     };
 
-    use crate::transaction_policy::{TransactionPolicy, network_transaction_filter};
+    use crate::transaction_policy::{
+        COW_ETH_FLOW, GNOSIS_CHAIN_ID, TransactionPolicy, createOrderCall, invalidateOrderCall,
+        network_transaction_filter, transferAndCallCall,
+    };
 
     const KEY: &str = "ac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80";
     const TOKEN: [u8; 20] = [0x11; 20];
@@ -178,6 +218,10 @@ mod tests {
     }
 
     fn sign(to: [u8; 20], input: Vec<u8>) -> Vec<u8> {
+        sign_with_value(to, input, U256::ZERO)
+    }
+
+    fn sign_with_value(to: [u8; 20], input: Vec<u8>, value: U256) -> Vec<u8> {
         let signer: PrivateKeySigner = KEY.parse().expect("valid private key");
         let tx = TxEip1559 {
             chain_id: 1,
@@ -186,7 +230,7 @@ mod tests {
             max_fee_per_gas: 1_000_000_000,
             max_priority_fee_per_gas: 1_000_000_000,
             to: TxKind::Call(AlloyAddress::from(to)),
-            value: U256::ZERO,
+            value,
             access_list: Default::default(),
             input: Bytes::from(input),
         };
@@ -273,7 +317,7 @@ mod tests {
     }
 
     fn network_policy() -> TransactionPolicy {
-        TransactionPolicy::Whitelist(network_transaction_filter(&test_contracts()))
+        TransactionPolicy::Whitelist(network_transaction_filter(&test_contracts(), GNOSIS_CHAIN_ID))
     }
 
     #[test]
@@ -395,11 +439,14 @@ mod tests {
 
     #[tokio::test]
     async fn network_filter_rejects_paid_service_batch_with_unknown_target() {
-        let policy = TransactionPolicy::Whitelist(network_transaction_filter(&ContractAddresses {
-            // Without a service registry, the batched registry call has no allowed pair to match.
-            service_registry: Address::default(),
-            ..test_contracts()
-        }));
+        let policy = TransactionPolicy::Whitelist(network_transaction_filter(
+            &ContractAddresses {
+                // Without a service registry, the batched registry call has no allowed pair to match.
+                service_registry: Address::default(),
+                ..test_contracts()
+            },
+            GNOSIS_CHAIN_ID,
+        ));
         let raw = signed_paid_service_tx(&test_contracts(), false).await;
 
         assert!(matches!(
@@ -424,7 +471,7 @@ mod tests {
     fn network_filter_rejects_curvy_withdrawal_when_curvy_is_not_configured() {
         let mut contracts = test_contracts();
         contracts.curvy_aggregator = Address::default();
-        let policy = TransactionPolicy::Whitelist(network_transaction_filter(&contracts));
+        let policy = TransactionPolicy::Whitelist(network_transaction_filter(&contracts, GNOSIS_CHAIN_ID));
         let raw = signed_tx(CURVY_AGGREGATOR, submitWithdrawalRequestCall::SELECTOR);
 
         assert!(matches!(
@@ -439,7 +486,7 @@ mod tests {
         let mut contracts = test_contracts();
         contracts.xhopr_token = Address::default();
         contracts.service_registry = Address::default();
-        let policy = TransactionPolicy::Whitelist(network_transaction_filter(&contracts));
+        let policy = TransactionPolicy::Whitelist(network_transaction_filter(&contracts, GNOSIS_CHAIN_ID));
 
         for selector in [transferCall::SELECTOR, selfRegisterCall::SELECTOR] {
             let raw = signed_tx([0u8; 20], selector);
@@ -448,6 +495,54 @@ mod tests {
                 Err(FilterError::ContractNotAllowed { .. })
             ));
         }
+    }
+
+    #[test]
+    fn network_filter_allows_xhopr_wrap() {
+        let raw = signed_tx(XHOPR_TOKEN, transferAndCallCall::SELECTOR);
+        assert!(network_policy().check(&raw).is_ok());
+    }
+
+    #[test]
+    fn network_filter_allows_cow_eth_flow_order_carrying_value() {
+        let raw = sign_with_value(
+            COW_ETH_FLOW.into_array(),
+            calldata(createOrderCall::SELECTOR),
+            U256::from(1_000u64),
+        );
+        assert!(network_policy().check(&raw).is_ok());
+    }
+
+    #[test]
+    fn network_filter_allows_cow_eth_flow_order_invalidation() {
+        let raw = signed_tx(COW_ETH_FLOW.into_array(), invalidateOrderCall::SELECTOR);
+        assert!(network_policy().check(&raw).is_ok());
+    }
+
+    #[test]
+    fn network_filter_rejects_other_selectors_on_cow_eth_flow() {
+        let raw = signed_tx(COW_ETH_FLOW.into_array(), approveCall::SELECTOR);
+        assert!(matches!(
+            network_policy().check(&raw),
+            Err(FilterError::Unauthorized { .. })
+        ));
+    }
+
+    #[test]
+    fn network_filter_rejects_cow_eth_flow_off_gnosis() {
+        let policy = TransactionPolicy::Whitelist(network_transaction_filter(&test_contracts(), 31337));
+        let raw = signed_tx(COW_ETH_FLOW.into_array(), createOrderCall::SELECTOR);
+        assert!(matches!(
+            policy.check(&raw),
+            Err(FilterError::ContractNotAllowed { .. })
+        ));
+    }
+
+    #[test]
+    fn cow_and_wrap_selectors_match_the_deployed_contracts() {
+        // As seen in Gnosis Chain transactions to the ETH-flow contract and the xHOPR token.
+        assert_eq!(createOrderCall::SELECTOR, [0x32, 0x2b, 0xba, 0x21]);
+        assert_eq!(transferAndCallCall::SELECTOR, [0x40, 0x00, 0xae, 0xa0]);
     }
 
     #[test]
