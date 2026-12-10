@@ -93,6 +93,7 @@ impl Args {
             ("BLOKLI_RPC_URL", "rpc_url"),
             ("BLOKLI_RPC_WS_URL", "rpc_ws_url"),
             ("BLOKLI_MAX_RPC_REQUESTS_PER_SEC", "max_rpc_requests_per_sec"),
+            ("BLOKLI_MAX_LOGS_FILTER_VALUES", "max_logs_filter_values"),
             ("BLOKLI_MAX_BLOCK_RANGE", "max_block_range"),
             (
                 "BLOKLI_INDEXER_SAFE_TX_PREFETCH_BATCH_SIZE",
@@ -126,6 +127,7 @@ impl Args {
             ("BLOKLI_DATABASE_INDEX_PATH", "database.index_path"),
             ("BLOKLI_DATABASE_LOGS_PATH", "database.logs_path"),
             ("BLOKLI_INDEXER_FAST_SYNC", "indexer.fast_sync"),
+            ("BLOKLI_INDEXER_MAX_LOOP_FAILURES", "indexer.max_loop_failures"),
             ("BLOKLI_INDEXER_ENABLE_LOGS_SNAPSHOT", "indexer.enable_logs_snapshot"),
             ("BLOKLI_INDEXER_ENABLE_CURVY_INDEXING", "indexer.enable_curvy_indexing"),
             ("BLOKLI_INDEXER_LOGS_SNAPSHOT_URL", "indexer.logs_snapshot_url"),
@@ -359,6 +361,9 @@ impl Args {
             block_range_reprobe_interval: config.block_range_reprobe_interval,
             channel_contract_deploy_block: network_config.indexer_start_block_number,
             max_requests_per_sec: config.max_rpc_requests_per_sec,
+            retryable_json_rpc_errors: config.rpc_retryable_error_codes.clone(),
+            max_logs_filter_values: config.max_logs_filter_values,
+            max_indexer_loop_failures: config.indexer.max_loop_failures,
             expected_block_time: config.network.expected_block_time(),
         };
 
@@ -1461,6 +1466,8 @@ mod tests {
             [
                 ("BLOKLI_MAX_BLOCK_RANGE", None::<&str>),
                 ("BLOKLI_BLOCK_RANGE_REPROBE_INTERVAL", None::<&str>),
+                ("BLOKLI_MAX_LOGS_FILTER_VALUES", None::<&str>),
+                ("BLOKLI_INDEXER_MAX_LOOP_FAILURES", None::<&str>),
             ],
             || {
                 let args = Args {
@@ -1472,6 +1479,9 @@ mod tests {
                 let config = args.load_config(false).expect("Failed to load config");
                 assert_eq!(config.max_block_range, 10000, "max_block_range should default to 10000");
                 assert_eq!(config.block_range_reprobe_interval, 100);
+                assert_eq!(config.rpc_retryable_error_codes, vec![-32005, -32016, 429]);
+                assert_eq!(config.max_logs_filter_values, 0);
+                assert_eq!(config.indexer.max_loop_failures, 5);
             },
         );
     }
@@ -1573,6 +1583,76 @@ mod tests {
             let config = args.load_config(false).expect("Failed to load config");
             assert_eq!(config.block_range_reprobe_interval, 0);
         });
+    }
+
+    #[test]
+    fn test_rpc_retry_and_log_filter_settings_from_config_file_and_env() {
+        let _env = env_guard();
+        let mut file = tempfile::Builder::new().suffix(".toml").tempfile().unwrap();
+        writeln!(
+            file,
+            r#"
+            network = "jura-dev"
+            rpc_url = "http://localhost:8545"
+            rpc_retryable_error_codes = [-32602, 429]
+            max_logs_filter_values = 16
+            [indexer]
+            max_loop_failures = 9
+            [database]
+            type = "postgresql"
+            url = "postgres://file:5432/db"
+        "#
+        )
+        .unwrap();
+        let path = file.path().to_path_buf();
+
+        temp_env::with_vars(
+            [
+                ("BLOKLI_MAX_LOGS_FILTER_VALUES", None::<&str>),
+                ("BLOKLI_INDEXER_MAX_LOOP_FAILURES", None::<&str>),
+            ],
+            || {
+                let config = Args {
+                    verbose: 0,
+                    config: Some(path.clone()),
+                    command: None,
+                }
+                .load_config(false)
+                .expect("Failed to load config");
+
+                assert_eq!(config.rpc_retryable_error_codes, vec![-32602, 429]);
+                assert_eq!(config.max_logs_filter_values, 16);
+                assert_eq!(config.indexer.max_loop_failures, 9);
+
+                let chain = config.chain_network.expect("chain config should be resolved");
+                assert_eq!(chain.retryable_json_rpc_errors, vec![-32602, 429]);
+                assert_eq!(chain.max_logs_filter_values, 16);
+                assert_eq!(chain.max_indexer_loop_failures, 9);
+            },
+        );
+
+        temp_env::with_vars(
+            [
+                ("BLOKLI_MAX_LOGS_FILTER_VALUES", Some("4")),
+                ("BLOKLI_INDEXER_MAX_LOOP_FAILURES", Some("2")),
+            ],
+            || {
+                let config = Args {
+                    verbose: 0,
+                    config: Some(path.clone()),
+                    command: None,
+                }
+                .load_config(false)
+                .expect("Failed to load config");
+
+                assert_eq!(config.max_logs_filter_values, 4);
+                assert_eq!(config.indexer.max_loop_failures, 2);
+
+                let chain = config.chain_network.expect("chain config should be resolved");
+                assert_eq!(chain.max_logs_filter_values, 4);
+                assert_eq!(chain.max_indexer_loop_failures, 2);
+            },
+        );
     }
 
     #[test]

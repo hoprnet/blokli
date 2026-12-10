@@ -113,7 +113,10 @@ impl<T: BlokliDbAllOperations + Send + Sync + Clone + std::fmt::Debug + 'static>
             .map_err(BlokliChainError::Configuration)?;
         // TODO(#7140): replace this DefaultRetryPolicy with a custom one that computes backoff with the number of
         // retries
-        let rpc_http_retry_policy = DefaultRetryPolicy::default();
+        let rpc_http_retry_policy = DefaultRetryPolicy {
+            retryable_json_rpc_errors: chain_config.retryable_json_rpc_errors.clone(),
+            ..DefaultRetryPolicy::default()
+        };
 
         // None applies the default rate, Some(0) means unlimited and Some(n) is a hard cap of n requests per second.
         // The same value feeds the rate limiter and, as a compute-unit budget, the retry backoff. The latter divides
@@ -149,6 +152,8 @@ impl<T: BlokliDbAllOperations + Send + Sync + Clone + std::fmt::Debug + 'static>
             head_ws_url_derived,
             max_block_range_fetch_size: chain_config.max_block_range as u64,
             log_block_range_reprobe_interval: chain_config.block_range_reprobe_interval as u64,
+            max_logs_filter_values: chain_config.max_logs_filter_values,
+            max_indexer_loop_failures: chain_config.max_indexer_loop_failures,
             ..Default::default()
         };
 

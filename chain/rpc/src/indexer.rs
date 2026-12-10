@@ -8,6 +8,7 @@
 //!
 //! For details on the Indexer see the `chain-indexer` crate.
 use std::{
+    array::from_fn,
     cmp::Ordering,
     future::Future,
     pin::Pin,
@@ -24,7 +25,7 @@ use hopr_bindings::exports::alloy::{
     providers::Provider,
     rpc::{
         client::BatchRequest,
-        types::{Filter, Log as AlloyLog, Transaction as AlloyTransaction},
+        types::{Filter, Log as AlloyLog, Topic, Transaction as AlloyTransaction},
     },
     sol_types::SolCall,
 };
@@ -135,6 +136,71 @@ fn split_range<'a>(
         }
     })
     .boxed()
+}
+
+/// Partitions `values` into chunks of at most `cap` values.
+///
+/// An empty set yields one empty chunk: it is a wildcard, and dropping it would remove the
+/// wildcard from the cartesian product.
+fn chunks_of<T: Clone>(values: Vec<T>, cap: usize) -> Vec<Vec<T>> {
+    if values.is_empty() {
+        return vec![Vec::new()];
+    }
+
+    values.chunks(cap).map(<[T]>::to_vec).collect()
+}
+
+/// Splits each filter so that no request carries more than `cap` addresses or more than `cap`
+/// values in any topic position.
+///
+/// A `cap` of `0` leaves the filters unchanged. Otherwise, the address set and every topic
+/// position are partitioned into chunks of at most `cap` values, and one filter is emitted for
+/// every combination of an address chunk and the topic chunks. Because the chunks partition the
+/// original sets, the emitted filters cover exactly the original filter and no value combination
+/// is emitted twice.
+fn split_filters(filters: Vec<Filter>, cap: usize) -> Vec<Filter> {
+    if cap == 0 {
+        return filters;
+    }
+
+    let mut split = Vec::new();
+
+    for filter in filters {
+        let mut addresses = filter.address.iter().copied().collect::<Vec<_>>();
+        addresses.sort();
+        let address_chunks = chunks_of(addresses, cap);
+
+        let topic_chunks: [Vec<Vec<B256>>; 4] = from_fn(|position| {
+            let mut values = filter.topics[position].iter().copied().collect::<Vec<_>>();
+            values.sort();
+            chunks_of(values, cap)
+        });
+
+        let mut topic_combinations = vec![[Topic::default(), Topic::default(), Topic::default(), Topic::default()]];
+        for (position, chunks) in topic_chunks.iter().enumerate() {
+            let mut next = Vec::new();
+            for combination in &topic_combinations {
+                for chunk in chunks {
+                    let mut topics = combination.clone();
+                    topics[position] = chunk.iter().copied().collect();
+                    next.push(topics);
+                }
+            }
+            topic_combinations = next;
+        }
+
+        for addresses in &address_chunks {
+            for topics in &topic_combinations {
+                split.push(Filter {
+                    block_option: filter.block_option,
+                    address: addresses.iter().copied().collect(),
+                    topics: topics.clone(),
+                });
+            }
+        }
+    }
+
+    split
 }
 
 async fn fetch_subrange_logs_concurrently<F, Fut, E>(filters: Vec<Filter>, fetch_logs: F) -> Vec<Result<Log>>
@@ -429,6 +495,7 @@ impl<R: HttpRequestor + 'static + Clone> HoprIndexerRpcOperations for RpcOperati
         } else {
             filters.all
         };
+        let log_filters = split_filters(log_filters, self.cfg.max_logs_filter_values);
 
         Ok(Box::pin(stream! {
             let tracker = self.tip_tracker();
@@ -520,6 +587,10 @@ impl<R: HttpRequestor + 'static + Clone> HoprIndexerRpcOperations for RpcOperati
                                         // that may be incomplete due to this error.
                                         // We will start at this block again to re-query it.
                                         from_block = current_block_log.block_id;
+                                        // A request for a block just past the provider's verified head
+                                        // fails until the provider advances. Wait for the next poll
+                                        // instead of burning the failure budget in a tight loop.
+                                        sleep(self.cfg.head_poll_interval).await;
                                         continue 'outer;
                                     } else {
                                         panic!("!!! Cannot advance the chain indexing due to unrecoverable RPC errors.
@@ -714,7 +785,11 @@ impl<R: HttpRequestor + 'static + Clone> HoprIndexerRpcOperations for RpcOperati
         to_block: u64,
     ) -> Result<Vec<SerializableLog>> {
         let mut logs = Vec::new();
-        let mut log_stream = self.stream_logs(filters, from_block, to_block);
+        let mut log_stream = self.stream_logs(
+            split_filters(filters, self.cfg.max_logs_filter_values),
+            from_block,
+            to_block,
+        );
 
         while let Some(result) = log_stream.next().await {
             logs.push(SerializableLog::from(result?));
@@ -842,6 +917,7 @@ impl<R: HttpRequestor + 'static + Clone> HoprIndexerRpcOperations for RpcOperati
 #[cfg(test)]
 mod tests {
     use std::{
+        collections::HashSet,
         sync::{Arc, Mutex},
         time::{Duration, Instant},
     };
@@ -870,7 +946,7 @@ mod tests {
     use crate::{
         FilterSet, HoprIndexerRpcOperations,
         errors::{HttpRequestError, Result as RpcResult, RpcError},
-        indexer::{fetch_subrange_logs_concurrently, split_range},
+        indexer::{fetch_subrange_logs_concurrently, split_filters, split_range},
         rpc::{RpcOperations, RpcOperationsConfig},
         tip::{
             ChainTip, ChainTipTracker, ConfirmationConfig, ConfirmationMode, FcrState, HeadSource, TipObservation,
@@ -1574,6 +1650,90 @@ mod tests {
 
         Ok(())
     }
+    #[test]
+    fn test_split_filters_caps_request_size_and_preserves_coverage() {
+        let addresses = (0..5u8)
+            .map(|index| AlloyAddress::from([index + 1; 20]))
+            .collect::<Vec<_>>();
+        let topic0 = (0..4u8).map(|index| B256::from([index + 1; 32])).collect::<Vec<_>>();
+        let original = Filter::new().address(addresses.clone()).event_signature(topic0.clone());
+
+        let split = split_filters(vec![original.clone()], 2);
+
+        // 5 addresses form 3 chunks and 4 topic0 values form 2 chunks.
+        assert_eq!(split.len(), 6);
+        assert!(
+            split
+                .iter()
+                .all(|filter| filter.address.len() <= 2 && filter.topics.iter().all(|topic| topic.len() <= 2))
+        );
+
+        let original_pairs = addresses
+            .iter()
+            .flat_map(|address| topic0.iter().map(move |topic| (*address, *topic)))
+            .collect::<HashSet<_>>();
+        let split_pairs = split
+            .iter()
+            .flat_map(|filter| {
+                filter
+                    .address
+                    .iter()
+                    .flat_map(move |address| filter.topics[0].iter().map(move |topic| (*address, *topic)))
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(split_pairs.len(), original_pairs.len());
+        assert_eq!(split_pairs.into_iter().collect::<HashSet<_>>(), original_pairs);
+
+        // A single address with 5 topic1 values and 1 topic2 value forms 1 x 3 x 1 requests.
+        let address = AlloyAddress::from([0xaa; 20]);
+        let topic1 = (0..5u8).map(|index| B256::from([index + 1; 32])).collect::<Vec<_>>();
+        let topic2 = B256::from([0xbb; 32]);
+        let original = Filter::new().address(address).topic1(topic1.clone()).topic2(topic2);
+
+        let split = split_filters(vec![original.clone()], 2);
+
+        assert_eq!(split.len(), 3);
+        assert!(
+            split
+                .iter()
+                .all(|filter| filter.address.len() <= 2 && filter.topics.iter().all(|topic| topic.len() <= 2))
+        );
+
+        let original_triples = topic1
+            .iter()
+            .map(|topic| (address, *topic, topic2))
+            .collect::<HashSet<_>>();
+        let split_triples = split
+            .iter()
+            .flat_map(|filter| {
+                filter.address.iter().flat_map(move |address| {
+                    filter.topics[1]
+                        .iter()
+                        .flat_map(move |topic| filter.topics[2].iter().map(move |topic2| (*address, *topic, *topic2)))
+                })
+            })
+            .collect::<HashSet<_>>();
+        assert_eq!(split_triples.len(), original_triples.len());
+        assert_eq!(split_triples, original_triples);
+
+        // A wildcard address stays one empty chunk, so only the topic positions are split.
+        let wildcard_topics = (0..5u8).map(|index| B256::from([index + 1; 32])).collect::<Vec<_>>();
+        let wildcard_filter = Filter::new()
+            .event_signature(wildcard_topics)
+            .from_block(10)
+            .to_block(20);
+        let split = split_filters(vec![wildcard_filter.clone()], 2);
+        assert_eq!(split.len(), 3);
+        for filter in &split {
+            assert!(filter.address.is_empty());
+            assert_eq!(filter.block_option, wildcard_filter.block_option);
+        }
+
+        // A cap of 0 means no limit and leaves the filters untouched.
+        let unchanged = split_filters(vec![original.clone()], 0);
+        assert_eq!(unchanged, vec![original]);
+    }
+
     #[test]
     fn test_snapshot_from_multicall_returns() {
         let owner = AlloyAddress::from([0x11; 20]);

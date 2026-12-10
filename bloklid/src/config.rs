@@ -56,6 +56,14 @@ fn default_max_safe_gap() -> u64 {
     DEFAULT_MAX_SAFE_GAP
 }
 
+fn default_rpc_retryable_error_codes() -> Vec<i64> {
+    vec![-32005, -32016, 429]
+}
+
+fn default_max_loop_failures() -> usize {
+    5
+}
+
 /// PostgreSQL database configuration
 ///
 /// Supports two formats:
@@ -343,6 +351,21 @@ pub struct Config {
     #[serde(default)]
     pub max_rpc_requests_per_sec: Option<u32>,
 
+    /// JSON-RPC error codes that the RPC client retries with backoff.
+    ///
+    /// Defaults to `[-32005, -32016, 429]`. Codes that are not listed are not retried.
+    #[default(_code = "default_rpc_retryable_error_codes()")]
+    #[serde(default = "default_rpc_retryable_error_codes")]
+    pub rpc_retryable_error_codes: Vec<i64>,
+
+    /// Maximum number of addresses or values in one topic position that a single `eth_getLogs` filter may carry.
+    ///
+    /// `0` disables the limit. Set it when the RPC provider rejects large filters, such as a Nethermind light client
+    /// with a limit of 16.
+    #[default(0)]
+    #[serde(default)]
+    pub max_logs_filter_values: usize,
+
     #[default(10000)]
     #[serde(default = "default_max_block_range")]
     pub max_block_range: u32,
@@ -462,6 +485,11 @@ impl Config {
             "  max_rpc_requests_per_sec: {:?}\n",
             self.max_rpc_requests_per_sec
         ));
+        output.push_str(&format!(
+            "  rpc_retryable_error_codes: {:?}\n",
+            self.rpc_retryable_error_codes
+        ));
+        output.push_str(&format!("  max_logs_filter_values: {}\n", self.max_logs_filter_values));
         output.push_str(&format!("  max_block_range: {}\n", self.max_block_range));
         output.push_str(&format!(
             "  block_range_reprobe_interval: {}\n",
@@ -482,6 +510,10 @@ impl Config {
         output.push_str(&format!(
             "  indexer.enable_curvy_indexing: {}\n",
             self.indexer.enable_curvy_indexing
+        ));
+        output.push_str(&format!(
+            "  indexer.max_loop_failures: {}\n",
+            self.indexer.max_loop_failures
         ));
         output.push_str(&format!(
             "  indexer.head_tracking.head_poll_interval: {:?}\n",
@@ -727,6 +759,13 @@ pub struct IndexerConfig {
     #[serde(default = "default_false")]
     pub enable_curvy_indexing: bool,
 
+    /// Maximum number of consecutive log-streaming failures before bloklid gives up.
+    ///
+    /// The value must be at least 1. Defaults to 5.
+    #[default(_code = "default_max_loop_failures()")]
+    #[serde(default = "default_max_loop_failures")]
+    pub max_loop_failures: usize,
+
     #[serde(default)]
     pub logs_snapshot_url: Option<String>,
 
@@ -770,6 +809,7 @@ impl IndexerConfig {
     /// Makes sure that the indexer configuration obeys these rules:
     ///
     /// - `head_tracking.head_poll_interval` must be greater than 0.
+    /// - `max_loop_failures` must be at least 1.
     /// - If `confirmation.depth` is set, it must be from 1 to 100.
     /// - `confirmation.max_safe_gap` must be at least 1.
     /// - If `enable_logs_snapshot` is true or `logs_snapshot_url` is not empty, `logs_snapshot_sha256` must be set.
@@ -781,6 +821,10 @@ impl IndexerConfig {
     pub fn validate(&self) -> Result<(), String> {
         if self.head_tracking.head_poll_interval.is_zero() {
             return Err("indexer.head_tracking.head_poll_interval must be greater than 0".to_string());
+        }
+
+        if self.max_loop_failures == 0 {
+            return Err("indexer.max_loop_failures must be at least 1".to_string());
         }
 
         if let Some(depth) = self.confirmation.depth
@@ -1501,6 +1545,8 @@ mod tests {
 
         // Basic verification that values are loaded correctly
         assert_eq!(config.network, Network::JuraDev);
+        assert_eq!(config.rpc_retryable_error_codes, vec![-32005, -32016, 429]);
+        assert_eq!(config.max_logs_filter_values, 0);
 
         // Check database config (should be present in example-config.toml)
         match &config.database {
@@ -1514,6 +1560,7 @@ mod tests {
         // Check indexer config
         assert!(config.indexer.fast_sync);
         assert!(!config.indexer.enable_curvy_indexing);
+        assert_eq!(config.indexer.max_loop_failures, 5);
         assert_eq!(config.indexer.subscription.event_bus_capacity, 1000);
         assert!(config.indexer.head_tracking.head_subscription);
         assert_eq!(config.indexer.head_tracking.head_poll_interval, Duration::from_secs(1));
@@ -1633,6 +1680,7 @@ mod tests {
         assert!(!cfg.indexer.fast_sync);
         assert!(!cfg.indexer.enable_logs_snapshot); // Default
         assert!(!cfg.indexer.enable_curvy_indexing); // Default
+        assert_eq!(cfg.indexer.max_loop_failures, 5); // Default
         assert_eq!(cfg.indexer.subscription.event_bus_capacity, 1000); // Default
         assert!(cfg.indexer.head_tracking.head_subscription); // Default
         assert_eq!(cfg.indexer.head_tracking.head_poll_interval, Duration::from_secs(1)); // Default
@@ -1746,6 +1794,17 @@ mod tests {
      "#;
         let cfg: Config = toml::from_str(zero_interval).expect("zero interval should parse");
         assert!(cfg.indexer.validate().is_err(), "zero poll interval must be rejected");
+    }
+
+    #[test]
+    fn test_indexer_max_loop_failures_must_be_at_least_one() {
+        let zero = IndexerConfig {
+            max_loop_failures: 0,
+            ..Default::default()
+        };
+        let error = zero.validate().expect_err("zero loop failures must be rejected");
+        assert!(error.contains("indexer.max_loop_failures"), "{error}");
+        assert!(IndexerConfig::default().validate().is_ok());
     }
 
     #[test]

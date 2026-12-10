@@ -98,6 +98,13 @@ pub struct ChainConfig {
     /// Hard cap on RPC requests per second, enforced by a token bucket on the shared RPC client
     /// (None = default of 100, Some(0) = unlimited). Retries count towards the cap.
     pub max_requests_per_sec: Option<u32>,
+    /// JSON-RPC error codes that the RPC client retries.
+    pub retryable_json_rpc_errors: Vec<i64>,
+    /// Maximum number of addresses or values in one topic position that a single `eth_getLogs` filter may carry
+    /// (0 = no limit).
+    pub max_logs_filter_values: usize,
+    /// Maximum number of consecutive log-streaming failures before the indexer gives up.
+    pub max_indexer_loop_failures: usize,
     /// Expected block time in seconds (network-specific, affects indexer polling frequency)
     pub expected_block_time: u64,
 }
