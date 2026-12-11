@@ -19,9 +19,9 @@ failed with a non-retryable error) is returned intact after one attempt and neve
 per request (`chain/api/src/lib.rs`), so observed values are 0..2 and, since the alert uses a strict `>`, the p95 cannot exceed the default
 `thresholdRetries` of 3: set it to 1 for the alert to be able to fire.
 
-**Known gap — fixed backoff**: `TODO(#7140)` (`chain/api/src/lib.rs`, `chain/rpc/src/client.rs`) is still open: alloy's
-`RetryPolicy::backoff_hint` doesn't receive the current retry count, so retries use a fixed delay instead of the configured exponential
-backoff. This does not affect the metric, which counts retries in the layer itself.
+**Backoff**: retries use the policy's exponential backoff: retry `n` waits `initial_backoff * (1 + backoff_coefficient)^(n - 1)`, capped at
+`max_backoff`. `min_retries` can retry an error the policy would otherwise reject, and `backoff_on_transport_errors` controls whether errors
+that leave no usable response grow or stay at `initial_backoff`. This does not affect the metric, which counts retries in the layer itself.
 
 ## Impact
 

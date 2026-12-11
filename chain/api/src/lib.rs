@@ -111,8 +111,6 @@ impl<T: BlokliDbAllOperations + Send + Sync + Clone + std::fmt::Debug + 'static>
         transaction_monitor_config
             .validate()
             .map_err(BlokliChainError::Configuration)?;
-        // TODO(#7140): replace this DefaultRetryPolicy with a custom one that computes backoff with the number of
-        // retries
         let rpc_http_retry_policy = DefaultRetryPolicy::default();
 
         // None applies the default rate, Some(0) means unlimited and Some(n) is a hard cap of n requests per second.
@@ -159,7 +157,6 @@ impl<T: BlokliDbAllOperations + Send + Sync + Clone + std::fmt::Debug + 'static>
         let rpc_client = ClientBuilder::default()
             .layer(InstrumentedRetryBackoffLayer::new_with_policy(
                 2,
-                100,
                 retry_compute_units_per_sec,
                 rpc_http_retry_policy,
             ))
