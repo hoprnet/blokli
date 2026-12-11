@@ -73,7 +73,7 @@ use crate::{
 fn safe_allowance_stream(
     safe: Address,
     initial: impl Future<Output = Result<PrimitiveHoprBalance>> + Send + 'static,
-    mut events: Receiver<Arc<IndexerEvent>>,
+    mut events: Receiver<Arc<PublishedEvent>>,
     mut shutdown: Receiver<()>,
 ) -> impl Stream<Item = Result<PrimitiveHoprBalance>> {
     try_stream! {
@@ -99,7 +99,7 @@ fn safe_allowance_stream(
                 },
             }?;
             let Some(event) = event else { break };
-            if let IndexerEvent::SafeHoprAllowanceUpdated { safe: updated, allowance } = *event
+            if let IndexerEvent::SafeHoprAllowanceUpdated { safe: updated, allowance } = *event.event()
                 && updated == safe
                 && allowance != last
             {
@@ -2887,10 +2887,10 @@ mod tests {
     async fn safe_allowance_stream_emits_the_initial_value_then_changes_of_that_safe() -> anyhow::Result<()> {
         let safe = Address::from([0x5a; 20]);
         let update = |safe, amount| {
-            Arc::new(IndexerEvent::SafeHoprAllowanceUpdated {
+            Arc::new(PublishedEvent::new(IndexerEvent::SafeHoprAllowanceUpdated {
                 safe,
                 allowance: PrimitiveHoprBalance::new_base(amount),
-            })
+            }))
         };
         let next =
             |item: Option<Result<PrimitiveHoprBalance>>| item.transpose().map_err(|e| anyhow::anyhow!(e.message));
@@ -2919,7 +2919,7 @@ mod tests {
     async fn safe_allowance_stream_reports_failures_and_stops_on_shutdown() -> anyhow::Result<()> {
         let safe = Address::from([0x5a; 20]);
         let start = |initial: futures::future::BoxFuture<'static, Result<PrimitiveHoprBalance>>| {
-            let (mut events_tx, events) = broadcast::<Arc<IndexerEvent>>(1);
+            let (mut events_tx, events) = broadcast::<Arc<PublishedEvent>>(1);
             events_tx.set_overflow(true);
             let (shutdown_tx, shutdown) = broadcast(1);
             (
@@ -2947,10 +2947,10 @@ mod tests {
         assert!(lagged.next().await.is_some_and(|item| item.is_ok()));
         for amount in [2, 3] {
             events_tx
-                .broadcast(Arc::new(IndexerEvent::SafeHoprAllowanceUpdated {
+                .broadcast(Arc::new(PublishedEvent::new(IndexerEvent::SafeHoprAllowanceUpdated {
                     safe,
                     allowance: PrimitiveHoprBalance::new_base(amount),
-                }))
+                })))
                 .await?;
         }
         let code = lagged
