@@ -3820,6 +3820,82 @@ mod tests {
         Ok(())
     }
 
+    /// A reorg correction writes state at the block before its logs are dispatched, so the
+    /// whole-block batch must keep the processing lock across a retry.
+    #[tokio::test]
+    async fn test_process_block_keeps_the_processing_lock_after_a_reorg_correction() -> anyhow::Result<()> {
+        let db = BlokliDb::new_in_memory().await?;
+        let indexer_state = IndexerState::default();
+        let attempt_started = Arc::new(Notify::new());
+        let handler = TransientBatchLogHandler {
+            batch_calls: Arc::new(StdAtomicUsize::new(0)),
+            transient_failures: 1,
+            attempt_started: Some(attempt_started.clone()),
+        };
+
+        let removed_log = SerializableLog {
+            address: Address::new(b"my address 123456789"),
+            topics: vec![Hash::create(&[b"my topic"]).into()],
+            data: vec![1, 2, 3],
+            tx_hash: Hash::create(&[b"my removed tx hash"]).into(),
+            block_hash: Hash::create(&[b"my block hash"]).into(),
+            tx_index: 1,
+            block_number: 100,
+            log_index: 2,
+            removed: true,
+            ..Default::default()
+        };
+        let canonical_log = SerializableLog {
+            tx_hash: Hash::create(&[b"my canonical tx hash"]).into(),
+            tx_index: 2,
+            log_index: 3,
+            removed: false,
+            ..removed_log.clone()
+        };
+        db.store_logs(vec![removed_log.clone(), canonical_log.clone()]).await?;
+
+        // The removed log makes `detect_reorg` fire; `handle_reorg` finds no channel state to
+        // correct and returns Ok, which is what keeps the lock held for the batch below.
+        let (block_result, canonical_processed_when_read) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(
+                Indexer::<MockHoprIndexerOps, TransientBatchLogHandler, BlokliDb>::process_block(
+                    &db,
+                    &handler,
+                    BlockWithLogs {
+                        block_id: canonical_log.block_number,
+                        logs: BTreeSet::from([removed_log.clone(), canonical_log.clone()]),
+                    },
+                    false,
+                    false,
+                    &indexer_state,
+                    false,
+                    PrefetchedLogData::default(),
+                ),
+                async {
+                    attempt_started.notified().await;
+                    indexer_state
+                        .read_synchronized(Duration::from_secs(1), async {
+                            db.get_log(100, 2, 3).await.ok().and_then(|log| log.processed)
+                        })
+                        .await
+                }
+            )
+        })
+        .await
+        .expect("the block must complete while the read waits for it");
+
+        assert!(block_result.is_some());
+        // One failing attempt and one successful replay of the block's only dispatchable log.
+        assert_eq!(handler.batch_calls.load(StdOrdering::SeqCst), 2);
+        assert_eq!(
+            canonical_processed_when_read.expect("the watermark read must not time out"),
+            Some(true),
+            "the read must only observe the block once every log of it is processed"
+        );
+
+        Ok(())
+    }
+
     #[tokio::test]
     #[should_panic(expected = "unknown transaction outcome")]
     async fn test_process_block_does_not_replay_a_batch_whose_outcome_is_unknown() {
