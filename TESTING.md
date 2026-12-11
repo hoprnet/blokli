@@ -240,10 +240,13 @@ passes the variable through, for example `ANVIL_BLOCK_TIME=2.5`. Anvil 1.10.1-ni
 
 The default is unchanged, so runs that do not set the variable keep a 1 second block time.
 
-Finality and expected block time are fixed in code and do not follow `ANVIL_BLOCK_TIME` (`bloklid/src/network.rs`):
+Finality is fixed in code at 1 confirmation on every network (`bloklid/src/network.rs`).
 
-- Finality is 1 confirmation on every network.
-- The expected block time of `AnvilLocalhost` is 1 second, so it differs from the real block time when `ANVIL_BLOCK_TIME` is changed.
+The expected block time of `AnvilLocalhost` defaults to 1 second in code and does not follow `ANVIL_BLOCK_TIME`. When `ANVIL_BLOCK_TIME` is
+changed, set `BLOKLI_EXPECTED_BLOCK_TIME_MS` to the same block time in milliseconds, for example `ANVIL_BLOCK_TIME=2.5` with
+`BLOKLI_EXPECTED_BLOCK_TIME_MS=2500`. The Anvil entrypoint reads both variables: it passes `ANVIL_BLOCK_TIME` to Anvil and writes
+`BLOKLI_EXPECTED_BLOCK_TIME_MS` as `expected_block_time_ms` into the generated bloklid config. The override must be between 100 and 60000
+ms.
 
 ## Troubleshooting
 

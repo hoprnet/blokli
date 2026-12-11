@@ -412,11 +412,21 @@ fn validate_api(api: &ApiConfig) -> Result<(), validator::ValidationError> {
     Ok(())
 }
 
-/// Makes sure that `expected_block_time_ms` is greater than zero.
+/// Smallest accepted value of `expected_block_time_ms`, in milliseconds.
+pub const MIN_EXPECTED_BLOCK_TIME_MS: u64 = 100;
+/// Largest accepted value of `expected_block_time_ms`, in milliseconds.
+pub const MAX_EXPECTED_BLOCK_TIME_MS: u64 = 60_000;
+
+/// Makes sure that `expected_block_time_ms` is within `MIN_EXPECTED_BLOCK_TIME_MS..=MAX_EXPECTED_BLOCK_TIME_MS`.
 fn validate_expected_block_time_ms(value: u64) -> Result<(), ValidationError> {
-    if value == 0 {
-        return Err(ValidationError::new("expected_block_time_ms")
-            .with_message("expected_block_time_ms must be greater than 0".into()));
+    if !(MIN_EXPECTED_BLOCK_TIME_MS..=MAX_EXPECTED_BLOCK_TIME_MS).contains(&value) {
+        return Err(ValidationError::new("expected_block_time_ms").with_message(
+            format!(
+                "expected_block_time_ms must be between {MIN_EXPECTED_BLOCK_TIME_MS} and {MAX_EXPECTED_BLOCK_TIME_MS} \
+                 milliseconds, got {value}"
+            )
+            .into(),
+        ));
     }
     Ok(())
 }
@@ -449,6 +459,22 @@ fn validate_rpc_ws_url(value: &str) -> Result<(), ValidationError> {
 }
 
 impl Config {
+    /// Logs a warning when `expected_block_time_ms` overrides the block time of a network other than Anvil.
+    ///
+    /// The override exists to follow the block time of a local Anvil node. On a public network it hides the real
+    /// block time from clients.
+    pub fn warn_on_block_time_override(&self) {
+        if let Some(value) = self.expected_block_time_ms
+            && self.network != Network::AnvilLocalhost
+        {
+            warn!(
+                network = %self.network,
+                expected_block_time_ms = value,
+                "expected_block_time_ms overrides the block time of a non-anvil network"
+            );
+        }
+    }
+
     /// Returns the expected block time: `expected_block_time_ms` when set, else the one of the network.
     pub fn expected_block_time(&self) -> Duration {
         self.expected_block_time_ms.map_or_else(
@@ -1753,13 +1779,42 @@ mod tests {
     }
 
     #[test]
-    fn test_expected_block_time_ms_rejects_zero() {
-        let cfg: Config = toml::from_str("expected_block_time_ms = 0").expect("config should parse");
-        let error = cfg.validate().expect_err("zero must be rejected").to_string();
+    fn test_expected_block_time_ms_rejects_values_below_the_minimum() {
+        for value in [0, MIN_EXPECTED_BLOCK_TIME_MS - 1] {
+            let cfg: Config =
+                toml::from_str(&format!("expected_block_time_ms = {value}")).expect("config should parse");
+            let error = cfg
+                .validate()
+                .expect_err("a too small value must be rejected")
+                .to_string();
+            assert!(
+                error.contains("expected_block_time_ms must be between 100 and 60000 milliseconds"),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_expected_block_time_ms_rejects_values_above_the_maximum() {
+        let cfg: Config = toml::from_str(&format!("expected_block_time_ms = {}", MAX_EXPECTED_BLOCK_TIME_MS + 1))
+            .expect("config should parse");
+        let error = cfg
+            .validate()
+            .expect_err("a too large value must be rejected")
+            .to_string();
         assert!(
-            error.contains("expected_block_time_ms must be greater than 0"),
+            error.contains("expected_block_time_ms must be between 100 and 60000 milliseconds"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn test_expected_block_time_ms_accepts_the_bounds() {
+        for value in [MIN_EXPECTED_BLOCK_TIME_MS, 2500, MAX_EXPECTED_BLOCK_TIME_MS] {
+            let cfg: Config =
+                toml::from_str(&format!("expected_block_time_ms = {value}")).expect("config should parse");
+            cfg.validate().expect("a value in the accepted range should validate");
+        }
     }
 
     #[test]

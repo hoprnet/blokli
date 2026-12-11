@@ -91,6 +91,10 @@ if [ -n "${BLOKLI_EXPECTED_BLOCK_TIME_MS:-}" ]; then
 		exit 1
 		;;
 	esac
+	if [ "${BLOKLI_EXPECTED_BLOCK_TIME_MS}" -lt 100 ] || [ "${BLOKLI_EXPECTED_BLOCK_TIME_MS}" -gt 60000 ]; then
+		echo "BLOKLI_EXPECTED_BLOCK_TIME_MS must be between 100 and 60000" >&2
+		exit 1
+	fi
 	echo "expected_block_time_ms = ${BLOKLI_EXPECTED_BLOCK_TIME_MS}" >>"${CONFIG_PATH}"
 fi
 

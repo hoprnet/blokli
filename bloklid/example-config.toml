@@ -15,7 +15,8 @@ network = "jura-dev"
 rpc_url = "http://localhost:8545"
 
 # Expected block time in whole milliseconds (for example 2500 for 2.5 s). This value is optional.
-# If it is not set, bloklid uses the expected block time of the selected network. It must be greater than 0.
+# If it is not set, bloklid uses the expected block time of the selected network. It must be between 100 and 60000.
+# Use it to follow the block time of a local Anvil node; bloklid warns when it is set on another network.
 # The GraphQL expectedBlockTime field reports it in whole seconds, rounded up.
 # expected_block_time_ms = 2500
 

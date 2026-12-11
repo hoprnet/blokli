@@ -94,6 +94,7 @@ impl Args {
             ("BLOKLI_RPC_WS_URL", "rpc_ws_url"),
             ("BLOKLI_MAX_RPC_REQUESTS_PER_SEC", "max_rpc_requests_per_sec"),
             ("BLOKLI_MAX_BLOCK_RANGE", "max_block_range"),
+            ("BLOKLI_EXPECTED_BLOCK_TIME_MS", "expected_block_time_ms"),
             (
                 "BLOKLI_INDEXER_SAFE_TX_PREFETCH_BATCH_SIZE",
                 "indexer.safe_tx_prefetch.batch_size",
@@ -400,6 +401,7 @@ impl Args {
         );
 
         config.validate().map_err(ConfigError::Validation)?;
+        config.warn_on_block_time_override();
         Ok(config)
     }
 }
@@ -1524,6 +1526,35 @@ mod tests {
                 config.max_block_range, 5000,
                 "max_block_range should be parsed from config file"
             );
+        });
+    }
+
+    #[test]
+    fn test_expected_block_time_ms_env_override() {
+        let _env = env_guard();
+        let mut file = tempfile::Builder::new().suffix(".toml").tempfile().unwrap();
+        writeln!(
+            file,
+            r#"
+            network = "anvil-localhost"
+            rpc_url = "http://localhost:8545"
+            [database]
+            type = "postgresql"
+            url = "postgres://file:5432/db"
+        "#
+        )
+        .unwrap();
+        let path = file.path().to_path_buf();
+
+        temp_env::with_var("BLOKLI_EXPECTED_BLOCK_TIME_MS", Some("2500"), || {
+            let args = Args {
+                verbose: 0,
+                config: Some(path),
+                command: None,
+            };
+
+            let config = args.load_config(false).expect("Failed to load config");
+            assert_eq!(config.expected_block_time_ms, Some(2500));
         });
     }
 
