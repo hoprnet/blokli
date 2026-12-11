@@ -322,9 +322,10 @@ impl DefaultRetryPolicy {
 
 impl LocalRetryPolicy<TransportError> for DefaultRetryPolicy {
     fn is_retryable_error(&self, err: &TransportError, retry_number: u32, retry_queue_size: u32) -> RetryAction {
-        // `retry_queue_size` is the position reserved when the request joined the retry phase.
-        // A request at or beyond the limit is not admitted; an admitted request keeps its position
-        // on later retries and is never evicted by requests that join after it.
+        // `retry_queue_size` is the request's position among retrying requests: the position it
+        // would take when joining, or its fixed position once admitted. A request at or beyond the
+        // limit is not admitted; an admitted request keeps its position on later retries and is
+        // never evicted by requests that join after it.
         if retry_queue_size >= self.max_retry_queue_size {
             return RetryAction::NoRetry;
         }
@@ -340,7 +341,7 @@ impl LocalRetryPolicy<TransportError> for DefaultRetryPolicy {
             TransportError::NullResp | TransportError::Transport(TransportErrorKind::MissingBatchResponse(_))
         );
         if retryable && transport_without_response && !self.backoff_on_transport_errors {
-            return RetryAction::RetryAfter(self.initial_backoff);
+            return RetryAction::RetryAfter(self.initial_backoff.min(self.max_backoff));
         }
 
         RetryAction::RetryAfter(self.backoff_for_retry(retry_number))
@@ -604,22 +605,27 @@ where
                     Err(error) => error,
                 };
 
-                // Reserve a retry slot when this request first wants to retry. The reservation is
-                // atomic, and the returned position is fixed for all later retries, so an admitted
-                // request cannot be evicted by requests that join after it.
-                let retry_queue_size = match &retrying_request {
-                    Some(retrying) => retrying.queue_position,
-                    None => {
+                // A request that is not retrying yet first asks the policy without reserving a slot,
+                // so a non-retryable error never touches the retry counter. Only a retryable answer
+                // reserves a slot; the policy is then asked again with the reserved position, which
+                // can still be refused if other requests filled the queue in between. Requests that
+                // are already retrying keep using their fixed position.
+                let retry_queue_size = retrying_request.as_ref().map(|retrying| retrying.queue_position);
+                let action = this.policy.is_retryable_error(
+                    &error,
+                    retry_count + 1,
+                    retry_queue_size.unwrap_or_else(|| this.requests_retrying.load(Ordering::SeqCst)),
+                );
+                let action = match action {
+                    RetryAction::RetryAfter(_) if retry_queue_size.is_none() => {
                         let retrying = RetryingRequest::new(this.requests_retrying.clone());
                         let queue_position = retrying.queue_position;
                         retrying_request = Some(retrying);
-                        queue_position
+                        this.policy.is_retryable_error(&error, retry_count + 1, queue_position)
                     }
+                    action => action,
                 };
-                let retry_delay = match this
-                    .policy
-                    .is_retryable_error(&error, retry_count + 1, retry_queue_size)
-                {
+                let retry_delay = match action {
                     RetryAction::NoRetry => {
                         record_rpc_retries(&metric_label, retry_count);
                         return Err(error);
@@ -1465,6 +1471,17 @@ mod tests {
                 RetryAction::RetryAfter(Duration::from_millis(225))
             );
         }
+
+        // The constant transport delay is also capped by max_backoff.
+        let capped_policy = DefaultRetryPolicy {
+            initial_backoff: Duration::from_millis(60),
+            max_backoff: Duration::from_millis(30),
+            ..DefaultRetryPolicy::default()
+        };
+        assert_eq!(
+            capped_policy.is_retryable_error(&TransportError::NullResp, 1, 0),
+            RetryAction::RetryAfter(Duration::from_millis(30))
+        );
     }
 
     #[test]
