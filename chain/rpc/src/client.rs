@@ -207,12 +207,10 @@ pub struct DefaultRetryPolicy {
 
     /// List of HTTP errors that should be retried with backoff.
     ///
-    /// Default is \[429, 504, 503\]
+    /// Default is \[429, 502, 503, 504\]
     #[serde_as(as = "Vec<DisplayFromStr>")]
-    #[default(
-        _code = "vec![http::StatusCode::TOO_MANY_REQUESTS,http::StatusCode::GATEWAY_TIMEOUT,\
-                 http::StatusCode::SERVICE_UNAVAILABLE]"
-    )]
+    #[default(_code = "vec![http::StatusCode::TOO_MANY_REQUESTS,http::StatusCode::BAD_GATEWAY,\
+                       http::StatusCode::SERVICE_UNAVAILABLE,http::StatusCode::GATEWAY_TIMEOUT]")]
     pub retryable_http_errors: Vec<http::StatusCode>,
 
     /// Maximum number of different requests that are being retried at the same time.
@@ -248,14 +246,14 @@ impl RetryPolicy for DefaultRetryPolicy {
                 match err {
                     // Missing batch response errors can be retried.
                     TransportErrorKind::MissingBatchResponse(_) => true,
-                    TransportErrorKind::HttpError(http_err) => {
-                        http_err.is_rate_limit_err() || self.is_retryable_http_errors(http_err)
-                    }
-                    TransportErrorKind::Custom(err) => {
-                        let msg = err.to_string();
-                        msg.contains("429 Too Many Requests")
-                    }
-                    _ => false,
+                    // `as_http_error` also covers `HttpErrorWithRetryAfter`, which is how a 429 or
+                    // 503 response that carries a `Retry-After` header arrives.
+                    kind => match kind.as_http_error() {
+                        Some(http_err) => http_err.is_rate_limit_err() || self.is_retryable_http_errors(http_err),
+                        None => {
+                            matches!(kind, TransportErrorKind::Custom(err) if err.to_string().contains("429 Too Many Requests"))
+                        }
+                    },
                 }
             }
             // The transport could not serialize the error itself. The request was malformed from
@@ -1277,7 +1275,11 @@ mod tests {
         primitives::U64,
         providers::{Provider, ProviderBuilder},
         rpc::client::{BatchRequest, ClientBuilder},
-        transports::{http::ReqwestTransport, layers::RetryBackoffLayer},
+        transports::{
+            HttpError, TransportError, TransportErrorKind,
+            http::ReqwestTransport,
+            layers::{RetryBackoffLayer, RetryPolicy},
+        },
     };
     use serde_json::json;
     use tempfile::{NamedTempFile, tempdir};
@@ -1424,6 +1426,26 @@ mod tests {
         //     client.requests_enqueued.load(Ordering::SeqCst),
         //     "retry queue should be zero when policy says no more retries"
         // );
+    }
+
+    #[test]
+    fn test_default_retry_policy_retries_gateway_errors_and_retry_after_responses() {
+        let policy = DefaultRetryPolicy::default();
+
+        let bad_gateway = TransportErrorKind::http_error(502, String::new());
+        assert!(policy.should_retry(&bad_gateway));
+
+        let unavailable_with_retry_after = TransportError::Transport(TransportErrorKind::HttpErrorWithRetryAfter {
+            error: HttpError {
+                status: 503,
+                body: String::new(),
+            },
+            retry_after: Duration::from_secs(1),
+        });
+        assert!(policy.should_retry(&unavailable_with_retry_after));
+
+        let not_found = TransportErrorKind::http_error(404, String::new());
+        assert!(!policy.should_retry(&not_found));
     }
 
     #[tokio::test]
