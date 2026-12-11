@@ -207,6 +207,7 @@ pub struct FilterSet {
 }
 
 /// Indicates what retry action should be taken, as result of a `RetryPolicy` implementation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RetryAction {
     /// Request should not be retried
     NoRetry,
@@ -216,8 +217,9 @@ pub enum RetryAction {
 
 /// Simple retry policy trait
 pub trait RetryPolicy<E> {
-    /// Indicates whether a client should retry the request given the last error, current number of retries
-    /// of this request and the number of other requests being retried by the client at this time.
+    /// Indicates whether a client should retry the request given the last error, the one-based number
+    /// of the retry being considered, and the request's position among requests currently in their
+    /// retry phase.
     fn is_retryable_error(&self, _err: &E, _retry_number: u32, _retry_queue_size: u32) -> RetryAction {
         NoRetry
     }
