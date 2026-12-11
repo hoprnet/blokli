@@ -139,6 +139,21 @@ static EVENTS_DELIVERED: AtomicU64 = AtomicU64::new(0);
 static EVENTS_LOST: AtomicU64 = AtomicU64::new(0);
 static EVENT_LATENCY_OBSERVATIONS: AtomicU64 = AtomicU64::new(0);
 
+/// Registers all subscription metrics with Prometheus so that they report a zero sample from startup.
+///
+/// The metrics are `lazy_static` and would otherwise appear only on first use, so `increase()` and `rate()` would
+/// miss the first overflow. Call it once when the API is set up.
+pub fn init_subscription_metrics() {
+    #[cfg(all(feature = "telemetry", not(test)))]
+    {
+        lazy_static::initialize(&METRIC_BLOKLI_SUBSCRIPTION_CONNECTIONS);
+        lazy_static::initialize(&METRIC_BLOKLI_SUBSCRIPTIONS_ACTIVE);
+        lazy_static::initialize(&METRIC_BLOKLI_SUBSCRIPTION_EVENTS_DELIVERED_TOTAL);
+        lazy_static::initialize(&METRIC_BLOKLI_SUBSCRIPTION_EVENTS_LOST_TOTAL);
+        lazy_static::initialize(&METRIC_BLOKLI_SUBSCRIPTION_EVENT_LATENCY_SECONDS);
+    }
+}
+
 /// Keeps `blokli_subscription_connections` incremented while it is alive.
 ///
 /// The gauge is decremented on drop, so cancellation and client disconnects are covered.
@@ -297,6 +312,19 @@ pub(crate) static GAUGE_TEST_LOCK: AsyncMutex<()> = AsyncMutex::const_new(());
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn init_subscription_metrics_does_not_change_values() {
+        let _lock = GAUGE_TEST_LOCK.blocking_lock();
+        let (connections, delivered, lost) = (open_connections(), events_delivered(), events_lost());
+
+        init_subscription_metrics();
+        init_subscription_metrics();
+
+        assert_eq!(open_connections(), connections);
+        assert_eq!(events_delivered(), delivered);
+        assert_eq!(events_lost(), lost);
+    }
 
     #[test]
     fn concurrent_guards_end_at_zero() {

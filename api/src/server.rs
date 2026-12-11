@@ -289,6 +289,7 @@ pub async fn build_app(
     transaction_store: Arc<TransactionStore>,
     rpc_operations: Arc<RpcOperations<ReqwestClient>>,
 ) -> ApiResult<Router> {
+    metrics::init_subscription_metrics();
     let db = databases.index;
     let logs_db = databases.logs;
     let readiness_checker = ReadinessChecker::new(db.clone(), rpc_operations.clone(), config.health.clone())
