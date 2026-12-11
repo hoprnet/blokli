@@ -94,6 +94,7 @@ fn safe_allowance_stream(
                     Ok(event) => Ok(Some(event)),
                     Err(async_broadcast::RecvError::Closed) => Ok(None),
                     Err(async_broadcast::RecvError::Overflowed(missed)) => {
+                        metrics::add_events_lost(missed);
                         Err(errors::graphql_subscription_lagged_error("safeHoprApproval", missed))
                     }
                 },
@@ -104,6 +105,7 @@ fn safe_allowance_stream(
                 && allowance != last
             {
                 last = allowance;
+                metrics::observe_emit_latency(Some(event.published_at));
                 yield allowance;
             }
         }
@@ -2894,6 +2896,7 @@ mod tests {
         };
         let next =
             |item: Option<Result<PrimitiveHoprBalance>>| item.transpose().map_err(|e| anyhow::anyhow!(e.message));
+        let latency_before = metrics::emit_latency_observations();
         let (events_tx, events) = broadcast(16);
         let (shutdown_tx, shutdown) = broadcast(1);
         let stream = safe_allowance_stream(
@@ -2909,6 +2912,8 @@ mod tests {
         events_tx.broadcast(update(safe, 100)).await?; // same value
         events_tx.broadcast(update(safe, 62)).await?;
         assert_eq!(next(stream.next().await)?, Some(PrimitiveHoprBalance::new_base(62)));
+        // Other tests may also record latencies concurrently, so only a lower bound is asserted.
+        assert!(metrics::emit_latency_observations() > latency_before);
         drop(events_tx);
         assert_eq!(next(stream.next().await)?, None, "a closed bus ends the stream");
         drop(shutdown_tx);
@@ -2943,6 +2948,7 @@ mod tests {
         assert!(pending.next().await.is_none());
 
         // Lag ends the stream with SUBSCRIPTION_LAGGED.
+        let lost_before = metrics::events_lost();
         let (mut lagged, events_tx, _shutdown_tx) = start(Box::pin(async { Ok(PrimitiveHoprBalance::new_base(1)) }));
         assert!(lagged.next().await.is_some_and(|item| item.is_ok()));
         for amount in [2, 3] {
@@ -2963,6 +2969,8 @@ mod tests {
             code,
             Some(async_graphql::Value::from(errors::codes::SUBSCRIPTION_LAGGED))
         );
+        // Other tests may also lose events concurrently, so only a lower bound is asserted.
+        assert!(metrics::events_lost() > lost_before);
         Ok(())
     }
 
