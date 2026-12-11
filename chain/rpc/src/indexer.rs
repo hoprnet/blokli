@@ -60,6 +60,9 @@ const MULTICALL3_DETECTION_TTL: Duration = Duration::from_secs(600);
 /// Maximum number of concurrent reads when Multicall3 is not available.
 const SAFE_READ_CONCURRENCY: usize = 8;
 
+/// Bounds `eth_getLogs` requests so split filters cannot reserve the whole rate limiter.
+const MAX_CONCURRENT_LOG_REQUESTS: usize = 8;
+
 /// Waits until the confirmed tip reaches `from_block`.
 ///
 /// Returns `true` if the wait timed out. A head driver that stopped publishing keeps the watch sender
@@ -210,7 +213,7 @@ where
     E: Into<RpcError>,
 {
     let mut results = futures::stream::iter(filters)
-        .then_concurrent(fetch_logs, None)
+        .then_concurrent(fetch_logs, MAX_CONCURRENT_LOG_REQUESTS)
         .flat_map(|result| {
             futures::stream::iter(match result {
                 Ok(logs) => logs
@@ -919,7 +922,10 @@ mod tests {
     use std::{
         collections::HashSet,
         panic::AssertUnwindSafe,
-        sync::{Arc, Mutex},
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicUsize, Ordering},
+        },
         time::{Duration, Instant},
     };
 
@@ -941,6 +947,7 @@ mod tests {
     use url::Url;
 
     use super::{
+        MAX_CONCURRENT_LOG_REQUESTS,
         SafeSingleton::{getOwnersCall, getThresholdCall},
         SolCall, snapshot_from_returns, wait_for_confirmed_tip,
     };
@@ -1306,22 +1313,40 @@ mod tests {
 
         let early_filter = Filter::new().from_block(1_u64).to_block(1_u64);
         let late_filter = Filter::new().from_block(2_u64).to_block(2_u64);
-        let results = fetch_subrange_logs_concurrently(vec![late_filter, early_filter], |filter| async move {
-            let from_block = filter.get_from_block().expect("from block should be present");
+        let mut filters = vec![late_filter, early_filter];
+        filters.extend((3_u64..=12).map(|block| Filter::new().from_block(block).to_block(block)));
 
-            match from_block {
-                1 => {
-                    sleep(Duration::from_millis(20)).await;
-                    Ok::<_, RpcError>(vec![create_test_log(Some(7), Some(3), Some(9))])
-                }
-                2 => {
-                    sleep(Duration::from_millis(1)).await;
-                    Ok::<_, RpcError>(vec![
-                        create_test_log(Some(5), Some(1), Some(4)),
-                        create_test_log(Some(5), Some(0), Some(2)),
-                    ])
-                }
-                _ => Err(RpcError::Other("unexpected filter".to_string())),
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_in_flight = Arc::new(AtomicUsize::new(0));
+        let results = fetch_subrange_logs_concurrently(filters, |filter| {
+            let in_flight = in_flight.clone();
+            let max_in_flight = max_in_flight.clone();
+            async move {
+                let current = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                max_in_flight.fetch_max(current, Ordering::SeqCst);
+
+                let from_block = filter.get_from_block().expect("from block should be present");
+                let logs = match from_block {
+                    1 => {
+                        sleep(Duration::from_millis(20)).await;
+                        vec![create_test_log(Some(7), Some(3), Some(9))]
+                    }
+                    2 => {
+                        sleep(Duration::from_millis(1)).await;
+                        vec![
+                            create_test_log(Some(5), Some(1), Some(4)),
+                            create_test_log(Some(5), Some(0), Some(2)),
+                        ]
+                    }
+                    3..=12 => {
+                        sleep(Duration::from_millis(20)).await;
+                        vec![]
+                    }
+                    _ => return Err(RpcError::Other("unexpected filter".to_string())),
+                };
+
+                in_flight.fetch_sub(1, Ordering::SeqCst);
+                Ok::<_, RpcError>(logs)
             }
         })
         .await;
@@ -1330,6 +1355,13 @@ mod tests {
         assert_eq!(results[0].as_ref().expect("first log should succeed").tx_index, 0);
         assert_eq!(results[1].as_ref().expect("second log should succeed").tx_index, 1);
         assert_eq!(results[2].as_ref().expect("third log should succeed").block_number, 7);
+
+        let max_in_flight = max_in_flight.load(Ordering::SeqCst);
+        assert!(
+            max_in_flight <= MAX_CONCURRENT_LOG_REQUESTS,
+            "at most {MAX_CONCURRENT_LOG_REQUESTS} fetches may run at once, saw {max_in_flight}"
+        );
+        assert!(max_in_flight > 1, "the test should exercise concurrent fetches");
 
         Ok(())
     }
