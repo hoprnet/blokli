@@ -63,8 +63,8 @@ impl RpcError {
     ///
     /// These are the failures worth retrying until the endpoint recovers: the request itself was
     /// not rejected, so sending the same request again later can succeed. A transport failure with
-    /// a permanent cause, such as a 4xx status or a node that cannot serve subscriptions, is not
-    /// included, and neither is a JSON-RPC error response: the node answered.
+    /// a permanent cause, such as a 401 or 404 status or a node that cannot serve subscriptions, is
+    /// not included, and neither is a JSON-RPC error response: the node answered.
     pub fn is_transient_transport_error(&self) -> bool {
         match self {
             RpcError::AlloyRpcError(error) => is_transient_transport_kind(error),

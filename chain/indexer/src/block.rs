@@ -1445,7 +1445,7 @@ where
         debug!(block_id, "processing events");
 
         // Whether corrective state was written at this block before its logs are dispatched. Such
-        // state is already visible to a watermark captured during a retry, so the lock stays held.
+        // state is not covered by a watermark captured during a retry, so the lock stays held.
         let mut reorg_corrected = false;
 
         // Check for blockchain reorganization before processing logs
