@@ -7,7 +7,14 @@
 #   SMOKE_CONFIG=config-smoke-gnosis.toml ./run-smoke-test.sh  # Test with Gnosis Chain RPC (allows high lag)
 #   SMOKE_CONFIG=config-smoke-piz-palu-prod.toml ./run-smoke-test.sh  # Test piz-palu-prod on Gnosis Chain with safe_or_depth FCR
 #   SMOKE_CONFIG=config-smoke-gnosis-full-sync.toml ./run-smoke-test.sh  # Test with Gnosis Chain RPC (requires full sync within 10 blocks)
+#   SMOKE_CONFIG=config-smoke-piz-palu-prod-light-client.toml ./run-smoke-test.sh  # Full sync of piz-palu-prod through a Nethermind light client (hours)
 #   SOURCE_IMAGE=myimage:tag ./run-smoke-test.sh  # Pull image, push to local registry
+#
+# The light-client test has two phases. The light client keeps at most 262,144
+# blocks of verified log history, which cannot cover piz-palu-prod's 1.2M-block
+# history from block 48,530,952. Phase 1 therefore syncs the history through a
+# normal Gnosis RPC. Phase 2 recreates bloklid against the light client and
+# soaks the live tail, where the 533 known Safes exercise filter splitting.
 #
 # Environment variables:
 #   SMOKE_CONFIG     - Config file to use (default: config-smoke.toml)
@@ -15,9 +22,16 @@
 #                      - config-smoke-gnosis.toml: Real Gnosis Chain RPC testing (allows high lag, 30s timeout)
 #                      - config-smoke-piz-palu-prod.toml: Piz Palu prod on Gnosis Chain with safe_or_depth FCR (allows high lag, 30s timeout)
 #                      - config-smoke-gnosis-full-sync.toml: Real Gnosis Chain RPC testing (requires full sync within 10 blocks, 600s timeout)
+#                      - config-smoke-piz-palu-prod-light-client.toml: Piz Palu prod full sync through a Nethermind light client (requires full sync within 2 blocks, 6h timeout)
 #   SOURCE_IMAGE     - Image to pull from remote registry (optional, builds from nix if not set)
 #   REGISTRY_HOST    - Local registry hostname (default: localhost)
 #   REGISTRY_PORT    - Local registry port (default: 5000)
+#   LIGHT_CLIENT_SYNC_TIMEOUT - Timeout for the light-client phase in seconds (default: 21600 = 6h)
+#   LIGHT_CLIENT_SYNC_POLL_INTERVAL - Poll interval for the light-client phase in seconds (default: 30)
+#   LIGHT_CLIENT_BOOTSTRAP_RPC_URL - Normal RPC used for the historical bootstrap (default: https://rpc.gnosischain.com)
+#   LIGHT_CLIENT_BOOTSTRAP_RPC_WS_URL - WebSocket URL for the bootstrap RPC (default: wss://rpc.gnosischain.com/wss)
+#   LIGHT_CLIENT_BOOTSTRAP_TIMEOUT - Timeout for the historical bootstrap in seconds (default: 14400 = 4h)
+#   LIGHT_CLIENT_SOAK_SECONDS - How long to soak the live light-client phase in seconds (default: 3600 = 1h; 0 disables the soak, but phase 2 must still index past phase 1)
 #   KEEP_RUNNING     - If set to "1" or "true", keeps services running after tests
 #
 # Exit codes:
@@ -30,6 +44,8 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 COMPOSE_FILE="${SCRIPT_DIR}/docker-compose.yml"
+COMPOSE_LIGHT_CLIENT_FILE="${SCRIPT_DIR}/docker-compose.light-client.yml"
+COMPOSE_ARGS=(-f "${COMPOSE_FILE}")
 
 # Registry configuration with defaults
 REGISTRY_HOST="${REGISTRY_HOST:-localhost}"
@@ -53,6 +69,20 @@ CHAIN_SYNC_TIMEOUT=30      # Default timeout, overridden for full sync test
 CHAIN_SYNC_POLL_INTERVAL=2 # Default poll interval, overridden for full sync test
 MAX_INDEXER_LAG=2
 
+# Long-running light-client test. Override these to shorten or lengthen the run
+# without changing the script.
+LIGHT_CLIENT_SYNC_TIMEOUT="${LIGHT_CLIENT_SYNC_TIMEOUT:-21600}" # 6 hours
+LIGHT_CLIENT_SYNC_POLL_INTERVAL="${LIGHT_CLIENT_SYNC_POLL_INTERVAL:-30}"
+LIGHT_CLIENT_BOOTSTRAP_RPC_URL="${LIGHT_CLIENT_BOOTSTRAP_RPC_URL:-https://rpc.gnosischain.com}"
+LIGHT_CLIENT_BOOTSTRAP_RPC_WS_URL="${LIGHT_CLIENT_BOOTSTRAP_RPC_WS_URL:-wss://rpc.gnosischain.com/wss}"
+LIGHT_CLIENT_BOOTSTRAP_TIMEOUT="${LIGHT_CLIENT_BOOTSTRAP_TIMEOUT:-14400}" # 4 hours
+LIGHT_CLIENT_SOAK_SECONDS="${LIGHT_CLIENT_SOAK_SECONDS:-3600}"            # 1 hour
+
+# Set per config in main().
+REQUIRE_FULL_SYNC=false
+SKIP_CHECKPOINT_RESUME=false
+LIGHT_CLIENT_TWO_PHASE=false
+
 # Logging functions
 log_info() {
 	echo "[INFO] $1"
@@ -68,6 +98,12 @@ log_error() {
 
 should_keep_running() {
 	[ "${KEEP_RUNNING:-}" = "1" ] || [ "${KEEP_RUNNING:-}" = "true" ]
+}
+
+# Run docker compose with the files selected for this smoke test. The
+# light-client overlay is appended only in that mode.
+compose() {
+	docker compose "${COMPOSE_ARGS[@]}" "$@"
 }
 
 # JSON parsing helper - Extract a single field from JSON response
@@ -95,7 +131,8 @@ extract_json_field() {
 # Unified retry function with timeout and interval
 # Usage: retry_with_timeout <timeout_seconds> <interval_seconds> <description> <validation_command>
 # Returns: 0 on success, 1 on timeout/failure
-# The validation_command should return 0 on success, non-zero on failure
+# The validation_command should return 0 on success, non-zero on failure.
+# A return code of 2 is fatal and stops the retry loop immediately.
 retry_with_timeout() {
 	local timeout="$1"
 	local interval="$2"
@@ -113,6 +150,12 @@ retry_with_timeout() {
 		if eval "$validation_cmd"; then
 			log_info "  ${description} succeeded after ${elapsed}s (${attempt} attempts)"
 			return 0
+		else
+			local status=$?
+			if [ "$status" -eq 2 ]; then
+				log_error "${description} aborted after ${elapsed}s (${attempt} attempts)"
+				return 1
+			fi
 		fi
 
 		sleep "$interval"
@@ -209,7 +252,7 @@ cleanup() {
 	collect_blokli_logs
 
 	log_info "Cleaning up Docker Compose stack..."
-	docker compose -f "${COMPOSE_FILE}" down -v --remove-orphans 2>/dev/null || true
+	compose down -v --remove-orphans 2>/dev/null || true
 }
 
 # Register cleanup on exit
@@ -251,7 +294,7 @@ start_registry() {
 	export REGISTRY_PORT
 
 	# Start only the registry service
-	docker compose -f "${COMPOSE_FILE}" up -d registry
+	compose up -d registry
 
 	# Wait for registry to be healthy (via Docker healthcheck)
 	if ! retry_with_timeout "$REGISTRY_TIMEOUT" "$REGISTRY_POLL_INTERVAL" "Waiting for local registry to be ready" "check_registry_health"; then
@@ -312,34 +355,132 @@ start_stack() {
 	export BLOKLID_IMAGE="${LOCAL_IMAGE}"
 	export SMOKE_CONFIG="${SMOKE_CONFIG:-config-smoke.toml}"
 
-	docker compose -f "${COMPOSE_FILE}" up -d
+	compose up -d
 
 	log_info "Waiting for services to start..."
 }
 
 # Check if bloklid is ready (not just alive)
 check_bloklid_health() {
-	local readyz_response
-	readyz_response=$(curl -sf "${BLOKLID_URL}/readyz" 2>&1) || return 1
-
-	# Show container status for debugging
+	# A stopped or dead container will never become ready again. Return 2 so
+	# the retry loop fails immediately instead of waiting for the full timeout.
+	local container_state
+	container_state=$(docker inspect --format='{{.State.Status}}' blokli-smoke-bloklid 2>/dev/null || echo "unknown")
 	local container_status
 	container_status=$(docker inspect --format='{{.State.Health.Status}}' blokli-smoke-bloklid 2>/dev/null || echo "unknown")
-	log_info "    Container status: ${container_status}"
+	log_info "    Container state: ${container_state}, health: ${container_status}"
+	if [ "$container_state" = "exited" ] || [ "$container_state" = "dead" ]; then
+		log_error "bloklid container is ${container_state}; last log lines:"
+		docker logs --tail 40 blokli-smoke-bloklid 2>&1 | while IFS= read -r line; do
+			log_error "  ${line}"
+		done
+		return 2
+	fi
+
+	local readyz_response
+	if ! readyz_response=$(curl -s --max-time 10 "${BLOKLID_URL}/readyz" 2>&1); then
+		log_warn "    readyz request failed: ${readyz_response}"
+		return 1
+	fi
 
 	# Extract and validate status from readyz response
 	local status
 	status=$(extract_json_field "$readyz_response" '.status' '')
 	log_info "    Readiness status: ${status}"
 
+	local indexed lag
+	indexed=$(extract_json_field "$readyz_response" '.checks.indexer.last_indexed_block' 'null')
+	lag=$(extract_json_field "$readyz_response" '.checks.indexer.lag' 'null')
+	log_info "    last_indexed_block: ${indexed}, lag: ${lag}"
+
 	[ "$status" = "ready" ]
+}
+
+# Read the indexer's last indexed block from /readyz. The body is retained on
+# HTTP 503 so callers can see progress while the indexer is not ready.
+read_readyz_indexed_block() {
+	local response indexed
+	if ! response=$(curl -s --max-time 10 "${BLOKLID_URL}/readyz" 2>&1); then
+		log_error "readyz request failed: ${response}"
+		return 1
+	fi
+
+	indexed=$(extract_json_field "$response" '.checks.indexer.last_indexed_block' '')
+	case "$indexed" in
+	'' | *[!0-9]*)
+		log_error "readyz returned no numeric last_indexed_block: ${response}"
+		return 1
+		;;
+	esac
+
+	printf '%s' "$indexed"
+}
+
+# Fetch the light client /status body from the registry container, which
+# always runs on the same compose network and ships wget.
+# shellcheck disable=SC2329
+fetch_light_client_status() {
+	docker exec blokli-smoke-registry wget -qO- -T 10 http://light-client:8545/status 2>/dev/null
+}
+
+# Check that the light client is running with a fresh authenticated head.
+# Called through retry_with_timeout, so shellcheck cannot see the call.
+# shellcheck disable=SC2329
+check_light_client_ready() {
+	local status
+	if ! status=$(fetch_light_client_status); then
+		log_info "    light client /status is not reachable yet"
+		return 1
+	fi
+
+	local stage rpc_initialized latest_fresh
+	stage=$(extract_json_field "$status" '.startupStage' '')
+	rpc_initialized=$(extract_json_field "$status" '.rpcInitialized' 'false')
+	latest_fresh=$(extract_json_field "$status" '.latest.fresh' 'false')
+	log_info "    light client: stage=${stage}, rpcInitialized=${rpc_initialized}, latest.fresh=${latest_fresh}"
+
+	if [ "$stage" = "failed" ]; then
+		log_error "light client startup failed: ${status}"
+		return 2
+	fi
+
+	[ "$stage" = "running" ] && [ "$rpc_initialized" = "true" ] && [ "$latest_fresh" = "true" ]
+}
+
+# Wait for phase 2 to be ready and to index past the phase 1 block. Called
+# through retry_with_timeout, so shellcheck cannot see the call.
+# shellcheck disable=SC2329
+check_phase2_progress() {
+	local phase1_block="$1"
+	local container_state
+	container_state=$(docker inspect --format='{{.State.Status}}' blokli-smoke-bloklid 2>/dev/null || echo "unknown")
+	if [ "$container_state" = "exited" ] || [ "$container_state" = "dead" ]; then
+		log_error "bloklid container is ${container_state} while waiting for phase 2 progress"
+		docker logs --tail 40 blokli-smoke-bloklid 2>&1 || true
+		return 2
+	fi
+
+	local response status indexed
+	if ! response=$(curl -s --max-time 10 "${BLOKLID_URL}/readyz" 2>&1); then
+		log_warn "    readyz request failed: ${response}"
+		return 1
+	fi
+	status=$(extract_json_field "$response" '.status' '')
+	indexed=$(extract_json_field "$response" '.checks.indexer.last_indexed_block' '')
+	log_info "    Phase 2 readiness: status=${status}, last_indexed_block=${indexed}, phase1_block=${phase1_block}"
+	case "$indexed" in
+	'' | *[!0-9]*)
+		return 1
+		;;
+	esac
+	[ "$status" = "ready" ] && [ "$indexed" -gt "$phase1_block" ]
 }
 
 # Wait for bloklid to become healthy
 wait_for_healthy() {
 	if ! retry_with_timeout "$CHAIN_SYNC_TIMEOUT" "$CHAIN_SYNC_POLL_INTERVAL" "Waiting for bloklid to become healthy" "check_bloklid_health"; then
 		log_error "Dumping bloklid logs:"
-		docker compose -f "${COMPOSE_FILE}" logs bloklid
+		compose logs bloklid
 		return 1
 	fi
 
@@ -456,10 +597,10 @@ test_readyz() {
 		return 1
 	fi
 
-	# For Gnosis full sync test, indexer must be healthy (within 10 blocks)
-	# For other tests, indexer might not be fully synced yet
-	if [[ $SMOKE_CONFIG == *"gnosis-full-sync"* ]] && [ "$indexer_status" != "healthy" ]; then
-		log_error "Indexer check failed for Gnosis full sync test - must be within 10 blocks of chain head"
+	# Full-sync configs require the indexer to be healthy (within the configured lag).
+	# Other tests may not be fully synced yet.
+	if [ "$REQUIRE_FULL_SYNC" = true ] && [ "$indexer_status" != "healthy" ]; then
+		log_error "Indexer check failed for full sync test - must be within ${MAX_INDEXER_LAG} blocks of chain head"
 		return 1
 	elif [ "$indexer_status" != "healthy" ]; then
 		log_warn "Indexer is not fully healthy (this may be expected for fresh start)"
@@ -551,7 +692,7 @@ test_checkpoint_resume() {
 
 	# Phase 3: Graceful shutdown
 	log_info "Stopping bloklid container..."
-	if ! docker compose -f "${COMPOSE_FILE}" stop bloklid; then
+	if ! compose stop bloklid; then
 		log_error "Failed to stop bloklid container"
 		return 1
 	fi
@@ -568,7 +709,7 @@ test_checkpoint_resume() {
 
 	# Phase 4: Restart bloklid
 	log_info "Restarting bloklid container..."
-	if ! docker compose -f "${COMPOSE_FILE}" start bloklid; then
+	if ! compose start bloklid; then
 		log_error "Failed to start bloklid container"
 		return 1
 	fi
@@ -692,6 +833,94 @@ test_indexer_follows_chain() {
 	return 0
 }
 
+# Keep the indexer on the light client for a while and verify it stays ready
+# and advances. This catches the tip race (-32602 just past the verified head)
+# and filter splitting failures, which appear only after the indexer has to
+# follow live blocks with all known Safes.
+test_light_client_soak() {
+	local duration="${LIGHT_CLIENT_SOAK_SECONDS}"
+	local interval="${LIGHT_CLIENT_SYNC_POLL_INTERVAL}"
+
+	if [ "$duration" -le 0 ]; then
+		log_info "Light-client soak disabled"
+		return 0
+	fi
+
+	local soak_start_block
+	soak_start_block=$(read_readyz_indexed_block) || {
+		log_error "Could not read the indexed block before the light-client soak"
+		return 1
+	}
+
+	log_info "Soaking the light-client phase for ${duration}s (interval: ${interval}s)..."
+	log_info "  Soak start block: ${soak_start_block}"
+	local elapsed=0
+	local consecutive_failures=0
+	local initial_restarts
+	initial_restarts=$(docker inspect --format='{{.RestartCount}}' blokli-smoke-bloklid 2>/dev/null || echo 0)
+
+	while [ "$elapsed" -lt "$duration" ]; do
+		local container_state
+		container_state=$(docker inspect --format='{{.State.Status}}' blokli-smoke-bloklid 2>/dev/null || echo "unknown")
+		if [ "$container_state" = "exited" ] || [ "$container_state" = "dead" ]; then
+			log_error "bloklid container is ${container_state} during the light-client soak"
+			docker logs --tail 80 blokli-smoke-bloklid 2>&1 || true
+			return 1
+		fi
+
+		local response status indexed lag
+		if ! response=$(curl -s --max-time 10 "${BLOKLID_URL}/readyz" 2>&1); then
+			log_warn "  readyz request failed: ${response}"
+			response="{}"
+		fi
+		status=$(extract_json_field "$response" '.status' 'unreachable')
+		indexed=$(extract_json_field "$response" '.checks.indexer.last_indexed_block' 'null')
+		lag=$(extract_json_field "$response" '.checks.indexer.lag' 'null')
+		log_info "  Soak ${elapsed}s/${duration}s: status=${status}, last_indexed_block=${indexed}, lag=${lag}"
+
+		if [ "$status" != "ready" ]; then
+			consecutive_failures=$((consecutive_failures + 1))
+			log_warn "  Indexer not ready (${consecutive_failures}/3 consecutive samples)"
+			if [ "$consecutive_failures" -ge 3 ]; then
+				log_error "bloklid stayed unready for 3 consecutive soak samples"
+				docker logs --tail 80 blokli-smoke-bloklid 2>&1 || true
+				return 1
+			fi
+		else
+			consecutive_failures=0
+		fi
+
+		local restarts
+		restarts=$(docker inspect --format='{{.RestartCount}}' blokli-smoke-bloklid 2>/dev/null || echo 0)
+		if [ "$restarts" -gt "$initial_restarts" ]; then
+			log_error "bloklid restarted during the light-client soak (${initial_restarts} -> ${restarts})"
+			docker logs --tail 80 blokli-smoke-bloklid 2>&1 || true
+			return 1
+		fi
+
+		sleep "$interval"
+		elapsed=$((elapsed + interval))
+	done
+
+	if [ "$consecutive_failures" -gt 0 ]; then
+		log_error "Light-client soak ended with ${consecutive_failures} consecutive unready sample(s)"
+		return 1
+	fi
+
+	local soak_end_block
+	soak_end_block=$(read_readyz_indexed_block) || {
+		log_error "Could not read the indexed block after the light-client soak"
+		return 1
+	}
+	if [ "$soak_end_block" -le "$soak_start_block" ]; then
+		log_error "last_indexed_block did not advance during the soak (${soak_start_block} -> ${soak_end_block})"
+		return 1
+	fi
+
+	log_info "Light-client soak passed: ${duration}s, last_indexed_block ${soak_start_block} -> ${soak_end_block}"
+	return 0
+}
+
 # Main test execution
 main() {
 	local config_desc
@@ -710,6 +939,25 @@ main() {
 		# Use longer timeouts for full sync test
 		CHAIN_SYNC_TIMEOUT=600 # 10min
 		CHAIN_SYNC_POLL_INTERVAL=5
+		REQUIRE_FULL_SYNC=true
+		;;
+	"config-smoke-piz-palu-prod-light-client.toml")
+		config_desc="Piz Palu prod full sync: normal RPC bootstrap, then live light client"
+		# The overlay adds the light client and makes bloklid depend on its health.
+		COMPOSE_ARGS+=(-f "${COMPOSE_LIGHT_CLIENT_FILE}")
+		CHAIN_SYNC_TIMEOUT="$LIGHT_CLIENT_BOOTSTRAP_TIMEOUT"
+		CHAIN_SYNC_POLL_INTERVAL="$LIGHT_CLIENT_SYNC_POLL_INTERVAL"
+		REQUIRE_FULL_SYNC=true
+		# A restart would interrupt the soak; checkpoint resume is covered by the
+		# other configs.
+		SKIP_CHECKPOINT_RESUME=true
+		LIGHT_CLIENT_TWO_PHASE=true
+		# Phase 1: build the full index over a normal RPC. The light client
+		# cannot serve the 1.2M-block history from block 48,530,952 because it
+		# retains at most 262,144 blocks of verified log history.
+		export BLOKLID_RPC_URL="$LIGHT_CLIENT_BOOTSTRAP_RPC_URL"
+		export BLOKLID_RPC_WS_URL="$LIGHT_CLIENT_BOOTSTRAP_RPC_WS_URL"
+		export BLOKLID_MAX_LOGS_FILTER_VALUES=0
 		;;
 	*)
 		config_desc="Custom config: ${SMOKE_CONFIG}"
@@ -734,10 +982,56 @@ main() {
 	prepare_image
 	start_stack
 
-	# Wait for bloklid to become healthy
-	if ! wait_for_healthy; then
-		log_error "Smoke test FAILED: bloklid did not become healthy"
-		exit 1
+	if [ "$LIGHT_CLIENT_TWO_PHASE" = true ]; then
+		local phase1_block
+		log_info "Phase 1/2: historical bootstrap through ${BLOKLID_RPC_URL}"
+		if ! wait_for_healthy; then
+			log_error "Smoke test FAILED: historical bootstrap did not become healthy"
+			exit 1
+		fi
+		phase1_block=$(read_readyz_indexed_block) || {
+			log_error "Smoke test FAILED: could not read the phase 1 indexed block"
+			exit 1
+		}
+		log_info "Phase 1/2 indexed block: ${phase1_block}"
+
+		log_info "Waiting for the light client to be running..."
+		if ! retry_with_timeout "$LIGHT_CLIENT_SYNC_TIMEOUT" "$LIGHT_CLIENT_SYNC_POLL_INTERVAL" "Waiting for the light client to be running" "check_light_client_ready"; then
+			log_error "Smoke test FAILED: light client did not become ready"
+			exit 1
+		fi
+
+		log_info "Phase 1/2 complete; restarting bloklid against the light client"
+		export BLOKLID_RPC_URL="http://light-client:8545"
+		export BLOKLID_RPC_WS_URL="ws://light-client:8545/ws"
+		export BLOKLID_MAX_LOGS_FILTER_VALUES=16
+		CHAIN_SYNC_TIMEOUT="$LIGHT_CLIENT_SYNC_TIMEOUT"
+		CHAIN_SYNC_POLL_INTERVAL="$LIGHT_CLIENT_SYNC_POLL_INTERVAL"
+		if ! compose up -d --no-deps --force-recreate bloklid; then
+			log_error "Smoke test FAILED: could not recreate bloklid against the light client"
+			exit 1
+		fi
+		if ! wait_for_healthy; then
+			log_error "Smoke test FAILED: bloklid did not become healthy through the light client"
+			exit 1
+		fi
+
+		if ! retry_with_timeout "$CHAIN_SYNC_TIMEOUT" "$CHAIN_SYNC_POLL_INTERVAL" "Waiting for phase 2 to index past phase 1" "check_phase2_progress $phase1_block"; then
+			log_error "Smoke test FAILED: phase 2 did not index past phase 1 (${phase1_block})"
+			exit 1
+		fi
+		local phase2_block
+		phase2_block=$(read_readyz_indexed_block) || {
+			log_error "Smoke test FAILED: could not read the phase 2 indexed block"
+			exit 1
+		}
+		log_info "Phase 2/2: bloklid is healthy through the light client and indexed past phase 1 (${phase1_block} -> ${phase2_block})"
+	else
+		# Wait for bloklid to become healthy
+		if ! wait_for_healthy; then
+			log_error "Smoke test FAILED: bloklid did not become healthy"
+			exit 1
+		fi
 	fi
 
 	# Run tests
@@ -759,7 +1053,15 @@ main() {
 		tests_passed=false
 	fi
 
-	if ! test_checkpoint_resume; then
+	if [ "$LIGHT_CLIENT_TWO_PHASE" = true ]; then
+		if ! test_light_client_soak; then
+			tests_passed=false
+		fi
+	fi
+
+	if [ "$SKIP_CHECKPOINT_RESUME" = true ]; then
+		log_info "Skipping checkpoint resume test for ${SMOKE_CONFIG}"
+	elif ! test_checkpoint_resume; then
 		tests_passed=false
 	fi
 

@@ -1,0 +1,58 @@
+---
+# Overlay for the piz-palu-prod full-sync smoke test.
+#
+# The light client only starts when the smoke script includes this file, so the
+# other smoke tests are unchanged.
+services:
+  light-client:
+    image: nethermindeth/nethermind:light-client-1.0.3
+    container_name: blokli-smoke-light-client
+    command:
+      - --network
+      - gnosis
+      - --urls
+      - http://0.0.0.0:8545
+      - --AllowedHosts
+      - light-client;localhost
+      - --data-dir
+      - /data
+    volumes:
+      - light-client-data:/data
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    # The image's --health-check only verifies that /status answers HTTP 200,
+    # which succeeds before startup finishes. The script therefore polls
+    # /status for startupStage=running, rpcInitialized and latest.fresh.
+    healthcheck:
+      test: ["CMD", "./Nethermind.LightClient", "--health-check"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+    restart: unless-stopped
+    stop_grace_period: 1m
+    networks:
+      - smoke-test
+
+  bloklid:
+    depends_on:
+      light-client:
+        condition: service_healthy
+    environment:
+      # The script points bloklid at a normal RPC for the historical bootstrap,
+      # then recreates it with these defaults for the light-client phase.
+      BLOKLI_RPC_URL: ${BLOKLID_RPC_URL:-http://light-client:8545}
+      BLOKLI_RPC_WS_URL: ${BLOKLID_RPC_WS_URL:-ws://light-client:8545/ws}
+      # 0 disables filter splitting for the bootstrap RPC. 16 exercises the
+      # split against the light client.
+      BLOKLI_MAX_LOGS_FILTER_VALUES: ${BLOKLID_MAX_LOGS_FILTER_VALUES:-16}
+      # Keep the multi-hour run at info unless the caller opts into more detail.
+      RUST_LOG: ${BLOKLID_LOG_LEVEL:-info}
+
+volumes:
+  light-client-data:

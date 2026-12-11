@@ -1,0 +1,96 @@
+# Smoke test configuration for bloklid: full sync of piz-palu-prod, then live
+# indexing through a Nethermind light client. The light client verifies
+# execution data from beacon and execution P2P peers and exposes JSON-RPC
+# locally. It retains at most 262,144 blocks of verified log history, which is
+# less than the 1.2M blocks between piz-palu-prod's start block (48,530,952)
+# and the current head. The smoke script therefore builds the historical index
+# through a normal Gnosis RPC first, then recreates bloklid against the light
+# client for the live tail. The live tail exercises the 533 known Safes in the
+# filters and the -32602 race at the verified head.
+
+# Directory for the data files
+data_directory = "/data"
+
+# Piz Palu production network on Gnosis Chain. Its indexer start block is
+# 48,530,952.
+network = "piz-palu-prod"
+
+# The light-client service in docker-compose.light-client.yml.
+rpc_url = "http://light-client:8545"
+# The light client serves WebSocket subscriptions on /ws.
+rpc_ws_url = "ws://light-client:8545/ws"
+
+# Keep a modest cap so indexing and readiness calls share the local light
+# client. The RPC layer separately bounds concurrent getLogs requests.
+max_rpc_requests_per_sec = 10
+
+# The light client accepts eth_getLogs spans of at most 4,096 blocks.
+max_block_range = 4096
+
+# Exercise filter splitting with the 533 known Safes. The bootstrap phase
+# overrides this to 0 through BLOKLI_MAX_LOGS_FILTER_VALUES so the normal RPC
+# gets the original filters; the light-client phase uses this cap.
+max_logs_filter_values = 16
+
+# Retry transient light-client errors:
+# -32005 all getLogs slots are busy, -32016 timeout, 429 rate limited,
+# -32602 a range just past the verified head, -32001 a stale head or a cold
+# history request that is still backfilling. -32001 is permanent when the
+# request is older than the light client's 262,144-block history window; the
+# two-phase bootstrap keeps the live phase inside that window.
+rpc_retryable_error_codes = [-32001, -32005, -32016, -32602, 429]
+
+# PostgreSQL database configuration
+[database]
+type = "postgresql"
+url  = "postgresql://bloklid:bloklid_smoke_test@postgres:5432/bloklid"
+
+# Indexer configuration
+[indexer]
+# The network starts at block 48,530,952; fast sync avoids scanning from genesis.
+fast_sync = true
+
+# Disable the logs snapshot for smoke tests.
+enable_logs_snapshot = false
+
+# The light client can return transient -32001 or -32602 while it advances its
+# verified head or backfills a cold history request. Do not give up after the
+# default five failures.
+max_loop_failures = 100
+
+# The light client publishes authenticated newHeads over WebSocket. If the
+# subscription is unavailable, the indexer falls back to polling.
+[indexer.head_tracking]
+head_poll_interval = "1s"
+head_subscription  = true
+
+# Depth confirmation avoids requiring the safe tag while the light client
+# advances its head. Post-finality verification stays enabled.
+[indexer.confirmation]
+depth            = 3
+max_safe_gap     = 32
+mode             = "depth"
+verify_finalized = true
+
+# GraphQL subscription configuration
+[indexer.subscription]
+event_bus_capacity       = 100
+shutdown_signal_capacity = 10
+
+# API server configuration
+[api]
+bind_address       = "0.0.0.0:8080"
+enabled            = true
+playground_enabled = true
+
+# The smoke test does not submit transactions. Skip the startup tracing
+# capability check and revert-reason tracing; the light client's callTracer
+# support is not needed here.
+[api.transactions]
+enable_revert_reason_tracing = false
+
+# Full sync means the indexer is within 2 blocks of the light client's
+# confirmed tip, as in the Gnosis full-sync smoke test.
+[api.health]
+max_indexer_lag = 2
+timeout         = "10s"

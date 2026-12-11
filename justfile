@@ -363,6 +363,10 @@ smoke-test-gnosis:
 smoke-test-piz-palu-prod:
     SMOKE_CONFIG=config-smoke-piz-palu-prod.toml ./tests/smoke/run-smoke-test.sh
 
+# Run the piz-palu-prod full-sync smoke test through a Nethermind light client (long-running)
+smoke-test-piz-palu-prod-light-client:
+    SMOKE_CONFIG=config-smoke-piz-palu-prod-light-client.toml ./tests/smoke/run-smoke-test.sh
+
 # Run smoke tests against Gnosis Chain RPC with full sync (requires indexer to catch up within 10 blocks) - includes checkpoint resume validation
 smoke-test-gnosis-full-sync:
     SMOKE_CONFIG=config-smoke-gnosis-full-sync.toml ./tests/smoke/run-smoke-test.sh
