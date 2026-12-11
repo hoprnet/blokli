@@ -403,7 +403,8 @@ recovered from the transaction's ECDSA signature by the blockchain itself.
 
 **Configuration Parameters**: The RPC layer is configured with network-specific parameters including chain ID, contract addresses, expected
 block time for polling intervals, transaction polling configuration, the confirmation rule and depth, and a maximum block range ceiling for
-log fetching.
+log fetching. Operators also set the JSON-RPC error codes that the client retries, the maximum number of addresses or values in one topic
+position that a single log request may carry, and the number of consecutive log-streaming failures before the indexer gives up.
 
 **Adaptive Log Range Discovery**: The configured log block range is a ceiling, not a fixed request size. The RPC layer treats real
 `eth_getLogs` requests as observations: it starts with the ceiling, records successful ranges, records rejected ranges, and uses binary
@@ -419,8 +420,14 @@ configured ceiling is periodically probed upward again, keeping it as the known-
 or a transient failure. If even single-block log requests are rejected with a range limit error, the RPC layer uses single-block mode until
 the next upward probe and surfaces the underlying RPC error while warning that this mode is very slow.
 
+**Log Filter Splitting**: When the per-request filter limit is set, each log filter is partitioned before streaming. The address set and
+every topic position are split into chunks no larger than the limit, and the stream requests every combination of chunks. The chunks
+partition the original sets, so the requests together return exactly the logs of the original filter, each once.
+
 **Retry Strategy**: Implements exponential backoff with jitter for transient failures, distinguishes between retryable errors (network, rate
-limit) and non-retryable errors (invalid transaction), and respects rate limits through request throttling.
+limit) and non-retryable errors (invalid transaction), and respects rate limits through request throttling. A failed log-streaming pass
+waits one head-poll interval before it retries, so a request for a block just beyond the provider's verified head does not exhaust the
+failure budget in a burst.
 
 ### 7. Transaction Submission System
 

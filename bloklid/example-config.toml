@@ -25,6 +25,17 @@ rpc_url = "http://localhost:8545"
 # If omitted, defaults to 100 req/sec. Set to 0 for unlimited, or a positive value to override the default.
 max_rpc_requests_per_sec = 0
 
+# JSON-RPC error codes that the RPC client retries with backoff (default: [-32005, -32016, 429]).
+# Codes that are not listed are not retried. -32602 (invalid params) is not retried by default,
+# because it usually means the request itself is wrong rather than that the provider is busy.
+rpc_retryable_error_codes = [-32005, -32016, 429]
+
+# Maximum number of addresses or values in one topic position that a single eth_getLogs filter
+# may carry (default: 0 = no limit). When set, bloklid splits every filter into requests no
+# larger than this value. A Nethermind light client rejects more than 16 addresses or more than
+# 16 values in one topic position, so set this to 16 when running against one.
+max_logs_filter_values = 0
+
 # Maximum block range ceiling for adaptive RPC log queries (default: 10000)
 # The effective range is learned from real eth_getLogs requests and reused
 # until the RPC endpoint rejects it. Set to 0 to auto-discover with the
@@ -145,6 +156,10 @@ enable_logs_snapshot = false
 # Requires curvy_aggregator and its resolved Vault to be non-zero. A zero
 # PortalFactory is allowed, but Portal-specific GraphQL queries are unavailable.
 enable_curvy_indexing = false
+
+# Maximum number of consecutive log-streaming failures before bloklid gives up
+# (default: 5). The value must be at least 1.
+max_loop_failures = 5
 
 # Configuration for how the indexer follows the chain head.
 [indexer.head_tracking]

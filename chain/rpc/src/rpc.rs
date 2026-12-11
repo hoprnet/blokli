@@ -170,6 +170,14 @@ pub struct RpcOperationsConfig {
     /// Defaults to [`DEFAULT_LOG_BLOCK_RANGE_REPROBE_INTERVAL`].
     #[default(DEFAULT_LOG_BLOCK_RANGE_REPROBE_INTERVAL)]
     pub log_block_range_reprobe_interval: u64,
+    /// Maximum number of addresses or values in one topic position that a single `eth_getLogs` filter may carry.
+    ///
+    /// A value of `0` disables the limit. When set, log streaming splits each filter into requests that stay within
+    /// this limit.
+    ///
+    /// Defaults to 0 (no limit).
+    #[default(0)]
+    pub max_logs_filter_values: usize,
     /// Interval for polling on TX submission
     ///
     /// Defaults to 7 seconds.
@@ -241,7 +249,7 @@ pub struct RpcOperationsConfig {
     /// before panicking. This prevents infinite retry loops when RPC issues persist.
     ///
     /// Defaults to 5 failures.
-    #[validate(range(min = 1, max = 20))]
+    #[validate(range(min = 1))]
     #[default = 5]
     pub max_indexer_loop_failures: usize,
     /// Maximum number of blocks the indexer can be ahead of the RPC provider.
@@ -266,6 +274,7 @@ impl fmt::Debug for RpcOperationsConfig {
                 "log_block_range_reprobe_interval",
                 &self.log_block_range_reprobe_interval,
             )
+            .field("max_logs_filter_values", &self.max_logs_filter_values)
             .field("tx_polling_interval", &self.tx_polling_interval)
             .field("finality", &self.finality)
             .field("confirmation_depth", &self.confirmation_depth)

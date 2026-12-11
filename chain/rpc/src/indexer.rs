@@ -8,6 +8,7 @@
 //!
 //! For details on the Indexer see the `chain-indexer` crate.
 use std::{
+    array::from_fn,
     cmp::Ordering,
     future::Future,
     pin::Pin,
@@ -24,7 +25,7 @@ use hopr_bindings::exports::alloy::{
     providers::Provider,
     rpc::{
         client::BatchRequest,
-        types::{Filter, Log as AlloyLog, Transaction as AlloyTransaction},
+        types::{Filter, Log as AlloyLog, Topic, Transaction as AlloyTransaction},
     },
     sol_types::SolCall,
 };
@@ -58,6 +59,9 @@ const MULTICALL3_DETECTION_TTL: Duration = Duration::from_secs(600);
 
 /// Maximum number of concurrent reads when Multicall3 is not available.
 const SAFE_READ_CONCURRENCY: usize = 8;
+
+/// Bounds `eth_getLogs` requests so split filters cannot reserve the whole rate limiter.
+const MAX_CONCURRENT_LOG_REQUESTS: usize = 8;
 
 /// Waits until the confirmed tip reaches `from_block`.
 ///
@@ -137,6 +141,71 @@ fn split_range<'a>(
     .boxed()
 }
 
+/// Partitions `values` into chunks of at most `cap` values.
+///
+/// An empty set yields one empty chunk: it is a wildcard, and dropping it would remove the
+/// wildcard from the cartesian product.
+fn chunks_of<T: Clone>(values: Vec<T>, cap: usize) -> Vec<Vec<T>> {
+    if values.is_empty() {
+        return vec![Vec::new()];
+    }
+
+    values.chunks(cap).map(<[T]>::to_vec).collect()
+}
+
+/// Splits each filter so that no request carries more than `cap` addresses or more than `cap`
+/// values in any topic position.
+///
+/// A `cap` of `0` leaves the filters unchanged. Otherwise, the address set and every topic
+/// position are partitioned into chunks of at most `cap` values, and one filter is emitted for
+/// every combination of an address chunk and the topic chunks. Because the chunks partition the
+/// original sets, the emitted filters cover exactly the original filter and no value combination
+/// is emitted twice.
+fn split_filters(filters: Vec<Filter>, cap: usize) -> Vec<Filter> {
+    if cap == 0 {
+        return filters;
+    }
+
+    let mut split = Vec::new();
+
+    for filter in filters {
+        let mut addresses = filter.address.iter().copied().collect::<Vec<_>>();
+        addresses.sort();
+        let address_chunks = chunks_of(addresses, cap);
+
+        let topic_chunks: [Vec<Vec<B256>>; 4] = from_fn(|position| {
+            let mut values = filter.topics[position].iter().copied().collect::<Vec<_>>();
+            values.sort();
+            chunks_of(values, cap)
+        });
+
+        let mut topic_combinations = vec![[Topic::default(), Topic::default(), Topic::default(), Topic::default()]];
+        for (position, chunks) in topic_chunks.iter().enumerate() {
+            let mut next = Vec::new();
+            for combination in &topic_combinations {
+                for chunk in chunks {
+                    let mut topics = combination.clone();
+                    topics[position] = chunk.iter().copied().collect();
+                    next.push(topics);
+                }
+            }
+            topic_combinations = next;
+        }
+
+        for addresses in &address_chunks {
+            for topics in &topic_combinations {
+                split.push(Filter {
+                    block_option: filter.block_option,
+                    address: addresses.iter().copied().collect(),
+                    topics: topics.clone(),
+                });
+            }
+        }
+    }
+
+    split
+}
+
 async fn fetch_subrange_logs_concurrently<F, Fut, E>(filters: Vec<Filter>, fetch_logs: F) -> Vec<Result<Log>>
 where
     F: FnMut(Filter) -> Fut,
@@ -144,7 +213,7 @@ where
     E: Into<RpcError>,
 {
     let mut results = futures::stream::iter(filters)
-        .then_concurrent(fetch_logs, None)
+        .then_concurrent(fetch_logs, MAX_CONCURRENT_LOG_REQUESTS)
         .flat_map(|result| {
             futures::stream::iter(match result {
                 Ok(logs) => logs
@@ -429,6 +498,7 @@ impl<R: HttpRequestor + 'static + Clone> HoprIndexerRpcOperations for RpcOperati
         } else {
             filters.all
         };
+        let log_filters = split_filters(log_filters, self.cfg.max_logs_filter_values);
 
         Ok(Box::pin(stream! {
             let tracker = self.tip_tracker();
@@ -520,6 +590,10 @@ impl<R: HttpRequestor + 'static + Clone> HoprIndexerRpcOperations for RpcOperati
                                         // that may be incomplete due to this error.
                                         // We will start at this block again to re-query it.
                                         from_block = current_block_log.block_id;
+                                        // A request for a block just past the provider's verified head
+                                        // fails until the provider advances. Wait for the next poll
+                                        // instead of burning the failure budget in a tight loop.
+                                        sleep(self.cfg.head_poll_interval).await;
                                         continue 'outer;
                                     } else {
                                         panic!("!!! Cannot advance the chain indexing due to unrecoverable RPC errors.
@@ -714,7 +788,11 @@ impl<R: HttpRequestor + 'static + Clone> HoprIndexerRpcOperations for RpcOperati
         to_block: u64,
     ) -> Result<Vec<SerializableLog>> {
         let mut logs = Vec::new();
-        let mut log_stream = self.stream_logs(filters, from_block, to_block);
+        let mut log_stream = self.stream_logs(
+            split_filters(filters, self.cfg.max_logs_filter_values),
+            from_block,
+            to_block,
+        );
 
         while let Some(result) = log_stream.next().await {
             logs.push(SerializableLog::from(result?));
@@ -842,14 +920,19 @@ impl<R: HttpRequestor + 'static + Clone> HoprIndexerRpcOperations for RpcOperati
 #[cfg(test)]
 mod tests {
     use std::{
-        sync::{Arc, Mutex},
+        collections::HashSet,
+        panic::AssertUnwindSafe,
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicUsize, Ordering},
+        },
         time::{Duration, Instant},
     };
 
     use anyhow::Context;
     use async_trait::async_trait;
     use blokli_chain_types::{AlloyAddressExt as _, ContractAddresses};
-    use futures::StreamExt;
+    use futures::{FutureExt, StreamExt};
     use hopr_bindings::exports::alloy::{
         primitives::{Address as AlloyAddress, B256, Log as AlloyPrimitiveLog, LogData, U256 as TestU256},
         rpc::{
@@ -864,13 +947,14 @@ mod tests {
     use url::Url;
 
     use super::{
+        MAX_CONCURRENT_LOG_REQUESTS,
         SafeSingleton::{getOwnersCall, getThresholdCall},
         SolCall, snapshot_from_returns, wait_for_confirmed_tip,
     };
     use crate::{
         FilterSet, HoprIndexerRpcOperations,
         errors::{HttpRequestError, Result as RpcResult, RpcError},
-        indexer::{fetch_subrange_logs_concurrently, split_range},
+        indexer::{fetch_subrange_logs_concurrently, split_filters, split_range},
         rpc::{RpcOperations, RpcOperationsConfig},
         tip::{
             ChainTip, ChainTipTracker, ConfirmationConfig, ConfirmationMode, FcrState, HeadSource, TipObservation,
@@ -1229,22 +1313,40 @@ mod tests {
 
         let early_filter = Filter::new().from_block(1_u64).to_block(1_u64);
         let late_filter = Filter::new().from_block(2_u64).to_block(2_u64);
-        let results = fetch_subrange_logs_concurrently(vec![late_filter, early_filter], |filter| async move {
-            let from_block = filter.get_from_block().expect("from block should be present");
+        let mut filters = vec![late_filter, early_filter];
+        filters.extend((3_u64..=12).map(|block| Filter::new().from_block(block).to_block(block)));
 
-            match from_block {
-                1 => {
-                    sleep(Duration::from_millis(20)).await;
-                    Ok::<_, RpcError>(vec![create_test_log(Some(7), Some(3), Some(9))])
-                }
-                2 => {
-                    sleep(Duration::from_millis(1)).await;
-                    Ok::<_, RpcError>(vec![
-                        create_test_log(Some(5), Some(1), Some(4)),
-                        create_test_log(Some(5), Some(0), Some(2)),
-                    ])
-                }
-                _ => Err(RpcError::Other("unexpected filter".to_string())),
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_in_flight = Arc::new(AtomicUsize::new(0));
+        let results = fetch_subrange_logs_concurrently(filters, |filter| {
+            let in_flight = in_flight.clone();
+            let max_in_flight = max_in_flight.clone();
+            async move {
+                let current = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                max_in_flight.fetch_max(current, Ordering::SeqCst);
+
+                let from_block = filter.get_from_block().expect("from block should be present");
+                let logs = match from_block {
+                    1 => {
+                        sleep(Duration::from_millis(20)).await;
+                        vec![create_test_log(Some(7), Some(3), Some(9))]
+                    }
+                    2 => {
+                        sleep(Duration::from_millis(1)).await;
+                        vec![
+                            create_test_log(Some(5), Some(1), Some(4)),
+                            create_test_log(Some(5), Some(0), Some(2)),
+                        ]
+                    }
+                    3..=12 => {
+                        sleep(Duration::from_millis(20)).await;
+                        vec![]
+                    }
+                    _ => return Err(RpcError::Other("unexpected filter".to_string())),
+                };
+
+                in_flight.fetch_sub(1, Ordering::SeqCst);
+                Ok::<_, RpcError>(logs)
             }
         })
         .await;
@@ -1253,6 +1355,13 @@ mod tests {
         assert_eq!(results[0].as_ref().expect("first log should succeed").tx_index, 0);
         assert_eq!(results[1].as_ref().expect("second log should succeed").tx_index, 1);
         assert_eq!(results[2].as_ref().expect("third log should succeed").block_number, 7);
+
+        let max_in_flight = max_in_flight.load(Ordering::SeqCst);
+        assert!(
+            max_in_flight <= MAX_CONCURRENT_LOG_REQUESTS,
+            "at most {MAX_CONCURRENT_LOG_REQUESTS} fetches may run at once, saw {max_in_flight}"
+        );
+        assert!(max_in_flight > 1, "the test should exercise concurrent fetches");
 
         Ok(())
     }
@@ -1323,6 +1432,71 @@ mod tests {
         mock.assert();
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].as_ref().expect("log fetch should succeed").block_number, 5);
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_get_logs_for_block_range_splits_filters_to_the_configured_cap() -> anyhow::Result<()> {
+        let mut server = mockito::Server::new_async().await;
+        let transport_client = ReqwestTransport::new(Url::parse(&server.url())?);
+        let rpc_client = ClientBuilder::default().transport(transport_client.clone(), transport_client.guess_local());
+        let cfg = RpcOperationsConfig {
+            contract_addrs: ContractAddresses::default(),
+            gas_oracle_url: None,
+            tx_polling_interval: Duration::from_secs(1),
+            max_logs_filter_values: 2,
+            ..RpcOperationsConfig::default()
+        };
+        let rpc = RpcOperations::new(rpc_client, TestRequestor, cfg, Some(true))?;
+
+        let addresses = (0..5u8)
+            .map(|index| AlloyAddress::from([index + 1; 20]))
+            .collect::<Vec<_>>();
+        let filter = Filter::new().address(addresses.clone());
+
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let captured = requests.clone();
+        let mock = server
+            .mock("POST", "/")
+            .match_body(mockito::Matcher::PartialJson(json!({"method": "eth_getLogs"})))
+            .with_status(200)
+            .with_body_from_request(move |request| {
+                let body: serde_json::Value =
+                    serde_json::from_slice(request.body().expect("request body")).expect("valid JSON request body");
+                captured.lock().expect("request lock").push(body);
+                empty_logs_response().into_bytes()
+            })
+            .expect(3)
+            .create();
+
+        let logs = rpc.get_logs_for_block_range(vec![filter], 10, 20).await?;
+
+        mock.assert();
+        assert!(logs.is_empty());
+
+        let requests = requests.lock().expect("request lock");
+        assert_eq!(requests.len(), 3);
+        let mut requested_addresses = Vec::new();
+        for request in requests.iter() {
+            let chunk = match &request["params"][0]["address"] {
+                serde_json::Value::String(address) => vec![address.clone()],
+                serde_json::Value::Array(addresses) => addresses
+                    .iter()
+                    .map(|address| address.as_str().expect("address should be a string").to_string())
+                    .collect(),
+                other => panic!("unexpected address field: {other}"),
+            };
+            assert!(chunk.len() <= 2, "request exceeds the filter cap: {chunk:?}");
+            requested_addresses.extend(chunk);
+        }
+
+        assert_eq!(requested_addresses.len(), 5);
+        let requested_addresses = requested_addresses
+            .iter()
+            .map(|address| address.parse::<AlloyAddress>().expect("address should parse"))
+            .collect::<HashSet<_>>();
+        assert_eq!(requested_addresses, addresses.into_iter().collect::<HashSet<_>>());
 
         Ok(())
     }
@@ -1574,6 +1748,200 @@ mod tests {
 
         Ok(())
     }
+
+    /// A single-block failure is not absorbed by the adaptive range, so it reaches the indexer's
+    /// failure handling. The retry waits one head-poll interval before the next attempt.
+    #[tokio::test]
+    async fn test_try_stream_logs_waits_head_poll_interval_before_retrying() -> anyhow::Result<()> {
+        let mut server = mockito::Server::new_async().await;
+        let mut rpc = create_test_rpc_operations_with_max_range(&server.url(), 8)?;
+        rpc.cfg.head_poll_interval = Duration::from_millis(300);
+
+        // Chain head 10 with the default depth of 3 makes block 7 the confirmed tip.
+        let block_number = mock_block_number_batch(&mut server, 10);
+
+        let request_times = Arc::new(Mutex::new(Vec::new()));
+        let recorded_times = request_times.clone();
+        let invalid_params = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "error": {
+                "code": -32602,
+                "message": "Invalid verified RPC parameters"
+            }
+        })
+        .to_string();
+        let get_logs = server
+            .mock("POST", "/")
+            .match_body(mockito::Matcher::AllOf(vec![
+                mockito::Matcher::Regex(r#""method"\s*:\s*"eth_getLogs""#.to_string()),
+                mockito::Matcher::Regex(r#""fromBlock"\s*:\s*"0x7""#.to_string()),
+                mockito::Matcher::Regex(r#""toBlock"\s*:\s*"0x7""#.to_string()),
+            ]))
+            .with_status(200)
+            .with_body_from_request(move |_| {
+                let mut times = recorded_times.lock().expect("request times lock");
+                times.push(Instant::now());
+                let first = times.len() == 1;
+                drop(times);
+
+                if first {
+                    invalid_params.clone().into_bytes()
+                } else {
+                    single_log_response(7).into_bytes()
+                }
+            })
+            .expect(2)
+            .create();
+
+        let filters = FilterSet {
+            all: vec![Filter::new()],
+            token: vec![],
+            no_token: vec![Filter::new()],
+        };
+        let blocks = rpc.try_stream_logs(7, filters, true)?.take(1).collect::<Vec<_>>().await;
+
+        block_number.assert();
+        get_logs.assert();
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].block_id, 7);
+        assert_eq!(blocks[0].logs.len(), 1);
+
+        let request_times = request_times.lock().expect("request times lock");
+        assert_eq!(request_times.len(), 2);
+        let retry_delay = request_times[1].duration_since(request_times[0]);
+        assert!(
+            retry_delay >= Duration::from_millis(300),
+            "retry after {retry_delay:?}, expected at least 300ms"
+        );
+
+        Ok(())
+    }
+
+    /// A single-block failure is not absorbed by the adaptive range. The stream gives up after
+    /// the configured number of failed passes instead of the default.
+    #[tokio::test]
+    async fn test_try_stream_logs_stops_after_configured_failure_budget() -> anyhow::Result<()> {
+        let mut server = mockito::Server::new_async().await;
+        let mut rpc = create_test_rpc_operations_with_max_range(&server.url(), 8)?;
+        rpc.cfg.max_indexer_loop_failures = 2;
+        rpc.cfg.head_poll_interval = Duration::from_millis(1);
+
+        // Chain head 10 with the default depth of 3 makes block 7 the confirmed tip.
+        let block_number = mock_block_number_batch(&mut server, 10);
+        let failing = mock_get_logs_range(&mut server, 7, 7, range_limit_error_response()).expect(2);
+
+        let filters = FilterSet {
+            all: vec![Filter::new()],
+            token: vec![],
+            no_token: vec![Filter::new()],
+        };
+
+        let panic = AssertUnwindSafe(async {
+            let mut stream = rpc.try_stream_logs(7, filters, true).expect("stream should be created");
+            let _ = stream.next().await;
+        })
+        .catch_unwind()
+        .await
+        .expect_err("the stream should panic after the configured failures");
+
+        let message = panic
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| panic.downcast_ref::<&str>().copied())
+            .unwrap_or_default();
+        assert!(message.contains("Cannot advance the chain indexing"), "{message}");
+
+        block_number.assert();
+        failing.assert();
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_split_filters_caps_request_size_and_preserves_coverage() {
+        let addresses = (0..5u8)
+            .map(|index| AlloyAddress::from([index + 1; 20]))
+            .collect::<Vec<_>>();
+        let topic0 = (0..4u8).map(|index| B256::from([index + 1; 32])).collect::<Vec<_>>();
+        let original = Filter::new().address(addresses.clone()).event_signature(topic0.clone());
+
+        let split = split_filters(vec![original.clone()], 2);
+
+        // 5 addresses form 3 chunks and 4 topic0 values form 2 chunks.
+        assert_eq!(split.len(), 6);
+        assert!(
+            split
+                .iter()
+                .all(|filter| filter.address.len() <= 2 && filter.topics.iter().all(|topic| topic.len() <= 2))
+        );
+
+        let original_pairs = addresses
+            .iter()
+            .flat_map(|address| topic0.iter().map(move |topic| (*address, *topic)))
+            .collect::<HashSet<_>>();
+        let split_pairs = split
+            .iter()
+            .flat_map(|filter| {
+                filter
+                    .address
+                    .iter()
+                    .flat_map(move |address| filter.topics[0].iter().map(move |topic| (*address, *topic)))
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(split_pairs.len(), original_pairs.len());
+        assert_eq!(split_pairs.into_iter().collect::<HashSet<_>>(), original_pairs);
+
+        // A single address with 5 topic1 values and 1 topic2 value forms 1 x 3 x 1 requests.
+        let address = AlloyAddress::from([0xaa; 20]);
+        let topic1 = (0..5u8).map(|index| B256::from([index + 1; 32])).collect::<Vec<_>>();
+        let topic2 = B256::from([0xbb; 32]);
+        let original = Filter::new().address(address).topic1(topic1.clone()).topic2(topic2);
+
+        let split = split_filters(vec![original.clone()], 2);
+
+        assert_eq!(split.len(), 3);
+        assert!(
+            split
+                .iter()
+                .all(|filter| filter.address.len() <= 2 && filter.topics.iter().all(|topic| topic.len() <= 2))
+        );
+
+        let original_triples = topic1
+            .iter()
+            .map(|topic| (address, *topic, topic2))
+            .collect::<HashSet<_>>();
+        let split_triples = split
+            .iter()
+            .flat_map(|filter| {
+                filter.address.iter().flat_map(move |address| {
+                    filter.topics[1]
+                        .iter()
+                        .flat_map(move |topic| filter.topics[2].iter().map(move |topic2| (*address, *topic, *topic2)))
+                })
+            })
+            .collect::<HashSet<_>>();
+        assert_eq!(split_triples.len(), original_triples.len());
+        assert_eq!(split_triples, original_triples);
+
+        // A wildcard address stays one empty chunk, so only the topic positions are split.
+        let wildcard_topics = (0..5u8).map(|index| B256::from([index + 1; 32])).collect::<Vec<_>>();
+        let wildcard_filter = Filter::new()
+            .event_signature(wildcard_topics)
+            .from_block(10)
+            .to_block(20);
+        let split = split_filters(vec![wildcard_filter.clone()], 2);
+        assert_eq!(split.len(), 3);
+        for filter in &split {
+            assert!(filter.address.is_empty());
+            assert_eq!(filter.block_option, wildcard_filter.block_option);
+        }
+
+        // A cap of 0 means no limit and leaves the filters untouched.
+        let unchanged = split_filters(vec![original.clone()], 0);
+        assert_eq!(unchanged, vec![original]);
+    }
+
     #[test]
     fn test_snapshot_from_multicall_returns() {
         let owner = AlloyAddress::from([0x11; 20]);
