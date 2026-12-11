@@ -33,8 +33,8 @@ use blokli_api::{
 use blokli_chain_api::{
     rpc_adapter::RpcAdapter,
     transaction_executor::{RawTransactionExecutor, RawTransactionExecutorConfig},
+    transaction_policy::TransactionPolicy,
     transaction_store::TransactionStore,
-    transaction_validator::TransactionValidator,
 };
 use blokli_chain_indexer::IndexerState;
 use blokli_chain_rpc::{
@@ -960,7 +960,7 @@ async fn test_chain_info_through_build_schema_reports_the_configured_confirmatio
     let transaction_executor = Arc::new(RawTransactionExecutor::with_shared_dependencies(
         Arc::new(RpcAdapter::new(rpc_operations(&server, ChainConfirmationMode::Depth)?)),
         transaction_store.clone(),
-        Arc::new(TransactionValidator::new()),
+        Arc::new(TransactionPolicy::AllowAll),
         RawTransactionExecutorConfig::default(),
     ));
     let readiness_checker = ReadinessChecker::new(

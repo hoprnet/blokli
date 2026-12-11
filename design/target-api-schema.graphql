@@ -2163,6 +2163,24 @@ Result type for Safe HOPR allowance queries
 union SafeHoprAllowanceResult = SafeHoprAllowance | InvalidAddressError | QueryFailedError
 
 """
+A Safe's absolute wxHOPR allowance to the configured Channels contract.
+"""
+type SafeHoprApproval {
+	"""
+	Safe contract address that owns the tokens (0x-prefixed hexadecimal).
+	"""
+	owner: String!
+	"""
+	Configured Channels contract address (0x-prefixed hexadecimal).
+	"""
+	spender: String!
+	"""
+	Absolute allowance, using the same lossless token string as safeHoprAllowance (for example, "1 wxHOPR").
+	"""
+	allowance: TokenValueString!
+}
+
+"""
 Result type for deprecated single-safe queries (`safe`, `safeByChainKey`, `safeByRegisteredNode`).
 """
 union SafeResult = Safe | InvalidAddressError | QueryFailedError
@@ -2476,6 +2494,20 @@ Result type for the services list query
 union ServicesResult = ServicesList | MissingFilterError | QueryFailedError
 
 type SubscriptionRoot {
+	"""
+	Subscribe to the wxHOPR allowance an indexed Safe grants to the Channels contract.
+	
+	Emits the current allowance read from the chain, then each new value from the Safe's Approval logs (an
+	explicit approve, or a Channels transferFrom that spends it). The chain read can be ahead of the indexer, so
+	an older value may follow it briefly. A Safe that is not indexed is rejected with NOT_FOUND. Lag reports
+	SUBSCRIPTION_LAGGED and ends the stream; a reorganization or shutdown also ends it.
+	"""
+	safeHoprApproval(
+		"""
+		Safe contract address (hexadecimal, with or without 0x prefix)
+		"""
+		address: String!
+	): SafeHoprApproval!
 	"""
 	Stream indexed Curvy `PendingNotes` entries with an optional historical phase.
 	"""

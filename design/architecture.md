@@ -200,7 +200,7 @@ RPC Endpoint
 
 - **HoprAnnouncements**: Node multiaddress announcements for network discovery
 - **HoprChannels**: Payment channel lifecycle events (open, fund, close)
-- **HoprToken**: wxHOPR token transfers and approvals for balance tracking
+- **HoprToken**: wxHOPR approvals of tracked Safes to the Channels contract, published as allowance updates after their block commits
 - **HoprNodeSafeRegistry**: Safe contract address registration linking accounts to multisig wallets
 - **HoprNodeStakeFactory**: Safe contract deployment events with module and owner tracking
 - **HoprTicketPriceOracle**: Network-wide ticket price updates
@@ -353,6 +353,7 @@ The schema is organized into three root types following GraphQL best practices:
 - Account updates: Real-time changes to account balances and Safe linking
 - Channel updates: Real-time changes to payment channel states
 - Safe deployments: Real-time notifications when new Safe contracts are deployed
+- Safe allowance: current wxHOPR allowance of a Safe to Channels (read from the chain), then each approved change
 - Network topology: Opened channel graph updates for routing decisions, resumable from a cursor
 - Service registry updates: snapshot-first streams of entries, service types and registry-wide configuration followed by live changes
 - Transaction updates: Status changes for submitted transactions
@@ -425,8 +426,25 @@ limit) and non-retryable errors (invalid transaction), and respects rate limits 
 
 **Components**:
 
-**TransactionValidator**: Validates raw transaction format and structure, checks target contract against allowlist, and validates function
-selectors against permitted operations. Prevents submission of malicious or unintended transactions.
+**TransactionPolicy**: Gates which raw transactions may be submitted. The allow-set is derived from the network's contract addresses
+(rotsee, jura, anvil-localhost, ...) — a property of the network, not operator configuration. The stand-alone `blokli-tx` crate decodes each
+transaction, recovers the sender, and unwraps Safe-module `execTransactionFromModule` calls so the inner call is what gets authorized; a
+module delegate call into the canonical Gnosis Safe `MultiSend` singleton is unpacked and each batched call validated individually. A
+transaction passes only if every effective `(contract, selector)` pair is in the set. Contract creation, any other delegate call, and
+unsupported transaction types are always rejected.
+
+Two relayable operations have no such pair. Node deregistration targets the node's own Safe management module, whose address is per-node, so
+its selector is matched on any target. A native xDAI transfer carries no calldata, so value transfers are permitted for any recipient —
+which does not make those recipients allowed contracts, since anything carrying a selector is still matched normally. Both rest on the same
+trust assumption as module unwrapping: the filter cannot verify which addresses are genuine node modules.
+
+On Gnosis Chain the set also carries CoW Protocol's ETH-flow contract (`createOrder`, `invalidateOrder`) at its canonical address, and xHOPR
+`transferAndCall` on every network that has an xHOPR token. Together with the token `transfer` these let a node buy wxHOPR with its xDAI:
+place the order, wrap the xHOPR it receives, forward the wxHOPR to its Safe. The order carries the xDAI as transaction value, which the
+filter does not inspect. Nor does it inspect the `transferAndCall` arguments: as with `transfer` on the same token, a node can send its own
+xHOPR to any receiver, not only the wrapper.
+
+The standalone API server derives the same allow-set. With no contracts configured it relays nothing rather than failing open.
 
 **TransactionExecutor**: Provides three submission modes with different guarantees:
 
@@ -690,10 +708,11 @@ Client sends mutation with raw signed transaction (hex encoded)
     ↓
 API decodes hex transaction to bytes
     ↓
-TransactionValidator validates transaction:
+TransactionPolicy validates transaction:
     - Decode transaction structure
     - Verify transaction format
-    - Check target contract against allowlist
+    - Unwrap Safe-module and MultiSend calls
+    - Check target contract against allow-set
     - Validate function selector against permitted operations
     ↓
 TransactionExecutor async submission:
@@ -878,9 +897,10 @@ Client
   │
   ▼
 ┌──────────────────────┐
-│ TransactionValidator │
+│ TransactionPolicy    │
 │ - Decode transaction │  Parses RLP-encoded transaction structure
-│ - Verify allowlist   │  Checks target contract against whitelist
+│ - Unwrap module call │  Resolves the effective call(s) behind a Safe module payload
+│ - Verify allow-set   │  Checks target contract against the network allow-set
 │ - Check selector     │  Validates function call is permitted
 └──────────────────────┘
   │

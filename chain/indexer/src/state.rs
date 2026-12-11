@@ -22,7 +22,7 @@ use blokli_api_types::{
     Account, ChannelUpdate, CurvyCommittedNote, CurvyCommittedNullifier, CurvyPendingNote, RedeemTicketDetails,
     RedemptionResult, ServiceTypeUpdate, ServiceUpdate, TicketParameters, TokenValueString, UInt64,
 };
-use hopr_types::primitive::prelude::Address;
+use hopr_types::primitive::prelude::{Address, HoprBalance};
 #[cfg(all(feature = "telemetry", not(test)))]
 use hopr_types::telemetry::SimpleGauge;
 use tokio::{sync::RwLock, time::error::Elapsed};
@@ -141,6 +141,9 @@ pub enum IndexerEvent {
 
     /// A new safe was deployed
     SafeDeployed(Address),
+
+    /// A tracked Safe approved a new wxHOPR allowance (absolute value) for the Channels contract.
+    SafeHoprAllowanceUpdated { safe: Address, allowance: HoprBalance },
 
     /// Ticket parameters (price or winning probability) were updated
     ///
