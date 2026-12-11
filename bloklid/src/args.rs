@@ -94,6 +94,7 @@ impl Args {
             ("BLOKLI_RPC_WS_URL", "rpc_ws_url"),
             ("BLOKLI_MAX_RPC_REQUESTS_PER_SEC", "max_rpc_requests_per_sec"),
             ("BLOKLI_MAX_BLOCK_RANGE", "max_block_range"),
+            ("BLOKLI_EXPECTED_BLOCK_TIME_MS", "expected_block_time_ms"),
             (
                 "BLOKLI_INDEXER_SAFE_TX_PREFETCH_BATCH_SIZE",
                 "indexer.safe_tx_prefetch.batch_size",
@@ -359,7 +360,7 @@ impl Args {
             block_range_reprobe_interval: config.block_range_reprobe_interval,
             channel_contract_deploy_block: network_config.indexer_start_block_number,
             max_requests_per_sec: config.max_rpc_requests_per_sec,
-            expected_block_time: config.network.expected_block_time(),
+            expected_block_time_ms: expected_block_time_ms(&config),
         };
 
         config.chain_network = Some(chain_config.clone());
@@ -400,8 +401,14 @@ impl Args {
         );
 
         config.validate().map_err(ConfigError::Validation)?;
+        config.warn_on_block_time_override();
         Ok(config)
     }
+}
+
+/// Returns the expected block time of the chain in milliseconds, honouring `expected_block_time_ms`.
+fn expected_block_time_ms(config: &Config) -> u64 {
+    u64::try_from(config.expected_block_time().as_millis()).unwrap_or(u64::MAX)
 }
 
 #[cfg(test)]
@@ -420,6 +427,19 @@ mod tests {
     use std::{io::Write, os::unix::ffi::OsStringExt, time::Duration};
 
     use super::*;
+
+    #[test]
+    fn test_chain_expected_block_time_ms_uses_override() {
+        let config: Config = toml::from_str("network = \"anvil-localhost\"\nexpected_block_time_ms = 2500")
+            .expect("config should parse");
+        assert_eq!(expected_block_time_ms(&config), 2500);
+    }
+
+    #[test]
+    fn test_chain_expected_block_time_ms_defaults_to_network() {
+        let config: Config = toml::from_str("network = \"anvil-localhost\"").expect("config should parse");
+        assert_eq!(expected_block_time_ms(&config), 1000);
+    }
 
     #[test]
     fn test_peek_verbosity_counts_short_verbose_flags() {
@@ -1506,6 +1526,35 @@ mod tests {
                 config.max_block_range, 5000,
                 "max_block_range should be parsed from config file"
             );
+        });
+    }
+
+    #[test]
+    fn test_expected_block_time_ms_env_override() {
+        let _env = env_guard();
+        let mut file = tempfile::Builder::new().suffix(".toml").tempfile().unwrap();
+        writeln!(
+            file,
+            r#"
+            network = "anvil-localhost"
+            rpc_url = "http://localhost:8545"
+            [database]
+            type = "postgresql"
+            url = "postgres://file:5432/db"
+        "#
+        )
+        .unwrap();
+        let path = file.path().to_path_buf();
+
+        temp_env::with_var("BLOKLI_EXPECTED_BLOCK_TIME_MS", Some("2500"), || {
+            let args = Args {
+                verbose: 0,
+                config: Some(path),
+                command: None,
+            };
+
+            let config = args.load_config(false).expect("Failed to load config");
+            assert_eq!(config.expected_block_time_ms, Some(2500));
         });
     }
 

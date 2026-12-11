@@ -83,6 +83,21 @@ rpc_url = "${ANVIL_RPC_URL}"
 max_rpc_requests_per_sec = 0
 EOF
 
+# Optional override of the expected block time, in whole milliseconds (for example 2500).
+if [ -n "${BLOKLI_EXPECTED_BLOCK_TIME_MS:-}" ]; then
+	case "${BLOKLI_EXPECTED_BLOCK_TIME_MS}" in
+	*[!0-9]* | 0*)
+		echo "BLOKLI_EXPECTED_BLOCK_TIME_MS must be a positive integer without leading zeros" >&2
+		exit 1
+		;;
+	esac
+	if [ "${BLOKLI_EXPECTED_BLOCK_TIME_MS}" -lt 100 ] || [ "${BLOKLI_EXPECTED_BLOCK_TIME_MS}" -gt 60000 ]; then
+		echo "BLOKLI_EXPECTED_BLOCK_TIME_MS must be between 100 and 60000" >&2
+		exit 1
+	fi
+	echo "expected_block_time_ms = ${BLOKLI_EXPECTED_BLOCK_TIME_MS}" >>"${CONFIG_PATH}"
+fi
+
 # The deployer output contains root-level settings (such as curvy_aggregator)
 # followed by [contracts]. It must be inserted before any other TOML table so
 # those settings remain at the document root.
