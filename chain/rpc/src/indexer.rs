@@ -918,6 +918,7 @@ impl<R: HttpRequestor + 'static + Clone> HoprIndexerRpcOperations for RpcOperati
 mod tests {
     use std::{
         collections::HashSet,
+        panic::AssertUnwindSafe,
         sync::{Arc, Mutex},
         time::{Duration, Instant},
     };
@@ -925,7 +926,7 @@ mod tests {
     use anyhow::Context;
     use async_trait::async_trait;
     use blokli_chain_types::{AlloyAddressExt as _, ContractAddresses};
-    use futures::StreamExt;
+    use futures::{FutureExt, StreamExt};
     use hopr_bindings::exports::alloy::{
         primitives::{Address as AlloyAddress, B256, Log as AlloyPrimitiveLog, LogData, U256 as TestU256},
         rpc::{
@@ -1404,6 +1405,71 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_get_logs_for_block_range_splits_filters_to_the_configured_cap() -> anyhow::Result<()> {
+        let mut server = mockito::Server::new_async().await;
+        let transport_client = ReqwestTransport::new(Url::parse(&server.url())?);
+        let rpc_client = ClientBuilder::default().transport(transport_client.clone(), transport_client.guess_local());
+        let cfg = RpcOperationsConfig {
+            contract_addrs: ContractAddresses::default(),
+            gas_oracle_url: None,
+            tx_polling_interval: Duration::from_secs(1),
+            max_logs_filter_values: 2,
+            ..RpcOperationsConfig::default()
+        };
+        let rpc = RpcOperations::new(rpc_client, TestRequestor, cfg, Some(true))?;
+
+        let addresses = (0..5u8)
+            .map(|index| AlloyAddress::from([index + 1; 20]))
+            .collect::<Vec<_>>();
+        let filter = Filter::new().address(addresses.clone());
+
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let captured = requests.clone();
+        let mock = server
+            .mock("POST", "/")
+            .match_body(mockito::Matcher::PartialJson(json!({"method": "eth_getLogs"})))
+            .with_status(200)
+            .with_body_from_request(move |request| {
+                let body: serde_json::Value =
+                    serde_json::from_slice(request.body().expect("request body")).expect("valid JSON request body");
+                captured.lock().expect("request lock").push(body);
+                empty_logs_response().into_bytes()
+            })
+            .expect(3)
+            .create();
+
+        let logs = rpc.get_logs_for_block_range(vec![filter], 10, 20).await?;
+
+        mock.assert();
+        assert!(logs.is_empty());
+
+        let requests = requests.lock().expect("request lock");
+        assert_eq!(requests.len(), 3);
+        let mut requested_addresses = Vec::new();
+        for request in requests.iter() {
+            let chunk = match &request["params"][0]["address"] {
+                serde_json::Value::String(address) => vec![address.clone()],
+                serde_json::Value::Array(addresses) => addresses
+                    .iter()
+                    .map(|address| address.as_str().expect("address should be a string").to_string())
+                    .collect(),
+                other => panic!("unexpected address field: {other}"),
+            };
+            assert!(chunk.len() <= 2, "request exceeds the filter cap: {chunk:?}");
+            requested_addresses.extend(chunk);
+        }
+
+        assert_eq!(requested_addresses.len(), 5);
+        let requested_addresses = requested_addresses
+            .iter()
+            .map(|address| address.parse::<AlloyAddress>().expect("address should parse"))
+            .collect::<HashSet<_>>();
+        assert_eq!(requested_addresses, addresses.into_iter().collect::<HashSet<_>>());
+
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_stream_logs_discovers_block_range_limit_from_request_failures() -> anyhow::Result<()> {
         let mut server = mockito::Server::new_async().await;
         let rpc = create_test_rpc_operations_with_max_range(&server.url(), 8)?;
@@ -1650,6 +1716,116 @@ mod tests {
 
         Ok(())
     }
+
+    /// A single-block failure is not absorbed by the adaptive range, so it reaches the indexer's
+    /// failure handling. The retry waits one head-poll interval before the next attempt.
+    #[tokio::test]
+    async fn test_try_stream_logs_waits_head_poll_interval_before_retrying() -> anyhow::Result<()> {
+        let mut server = mockito::Server::new_async().await;
+        let mut rpc = create_test_rpc_operations_with_max_range(&server.url(), 8)?;
+        rpc.cfg.head_poll_interval = Duration::from_millis(300);
+
+        // Chain head 10 with the default depth of 3 makes block 7 the confirmed tip.
+        let block_number = mock_block_number_batch(&mut server, 10);
+
+        let request_times = Arc::new(Mutex::new(Vec::new()));
+        let recorded_times = request_times.clone();
+        let invalid_params = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "error": {
+                "code": -32602,
+                "message": "Invalid verified RPC parameters"
+            }
+        })
+        .to_string();
+        let get_logs = server
+            .mock("POST", "/")
+            .match_body(mockito::Matcher::AllOf(vec![
+                mockito::Matcher::Regex(r#""method"\s*:\s*"eth_getLogs""#.to_string()),
+                mockito::Matcher::Regex(r#""fromBlock"\s*:\s*"0x7""#.to_string()),
+                mockito::Matcher::Regex(r#""toBlock"\s*:\s*"0x7""#.to_string()),
+            ]))
+            .with_status(200)
+            .with_body_from_request(move |_| {
+                let mut times = recorded_times.lock().expect("request times lock");
+                times.push(Instant::now());
+                let first = times.len() == 1;
+                drop(times);
+
+                if first {
+                    invalid_params.clone().into_bytes()
+                } else {
+                    single_log_response(7).into_bytes()
+                }
+            })
+            .expect(2)
+            .create();
+
+        let filters = FilterSet {
+            all: vec![Filter::new()],
+            token: vec![],
+            no_token: vec![Filter::new()],
+        };
+        let blocks = rpc.try_stream_logs(7, filters, true)?.take(1).collect::<Vec<_>>().await;
+
+        block_number.assert();
+        get_logs.assert();
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].block_id, 7);
+        assert_eq!(blocks[0].logs.len(), 1);
+
+        let request_times = request_times.lock().expect("request times lock");
+        assert_eq!(request_times.len(), 2);
+        let retry_delay = request_times[1].duration_since(request_times[0]);
+        assert!(
+            retry_delay >= Duration::from_millis(300),
+            "retry after {retry_delay:?}, expected at least 300ms"
+        );
+
+        Ok(())
+    }
+
+    /// A single-block failure is not absorbed by the adaptive range. The stream gives up after
+    /// the configured number of failed passes instead of the default.
+    #[tokio::test]
+    async fn test_try_stream_logs_stops_after_configured_failure_budget() -> anyhow::Result<()> {
+        let mut server = mockito::Server::new_async().await;
+        let mut rpc = create_test_rpc_operations_with_max_range(&server.url(), 8)?;
+        rpc.cfg.max_indexer_loop_failures = 2;
+        rpc.cfg.head_poll_interval = Duration::from_millis(1);
+
+        // Chain head 10 with the default depth of 3 makes block 7 the confirmed tip.
+        let block_number = mock_block_number_batch(&mut server, 10);
+        let failing = mock_get_logs_range(&mut server, 7, 7, range_limit_error_response()).expect(2);
+
+        let filters = FilterSet {
+            all: vec![Filter::new()],
+            token: vec![],
+            no_token: vec![Filter::new()],
+        };
+
+        let panic = AssertUnwindSafe(async {
+            let mut stream = rpc.try_stream_logs(7, filters, true).expect("stream should be created");
+            let _ = stream.next().await;
+        })
+        .catch_unwind()
+        .await
+        .expect_err("the stream should panic after the configured failures");
+
+        let message = panic
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| panic.downcast_ref::<&str>().copied())
+            .unwrap_or_default();
+        assert!(message.contains("Cannot advance the chain indexing"), "{message}");
+
+        block_number.assert();
+        failing.assert();
+
+        Ok(())
+    }
+
     #[test]
     fn test_split_filters_caps_request_size_and_preserves_coverage() {
         let addresses = (0..5u8)
