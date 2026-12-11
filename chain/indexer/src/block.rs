@@ -144,33 +144,41 @@ where
 
 /// Replays one atomic log batch for as long as it fails with a transient RPC error.
 ///
-/// `releasable_lock` is `Some` only for the whole-block batch of a block that needed no reorg
-/// correction. Nothing of such a block is saved or published yet, so a synchronized API read that
-/// takes the processing lock during a wait sees the previous block, exactly as it would before
-/// processing started: a failed attempt rolled back and published nothing, blocks are processed one
-/// at a time, and the indexed-block watermark only moves once the whole block is written. Holding
-/// the lock across the waits would instead stall every synchronized API read for the length of the
-/// RPC outage.
+/// `release_between_attempts` is true only for the whole-block batch of a block that needed no
+/// reorg correction. Nothing of such a block is saved or published yet, so a synchronized API read
+/// that takes the processing lock during a wait sees the previous block, exactly as it would
+/// before processing started: a failed attempt rolled back and published nothing, blocks are
+/// processed one at a time, and the indexed-block watermark only moves once the whole block is
+/// written. Holding the lock across the waits would instead stall every synchronized API read for
+/// the length of the RPC outage.
 ///
-/// The per-log fallback and a block whose reorg was corrected pass `None` and keep the lock: earlier
+/// The per-log fallback and a block whose reorg was corrected keep the lock across a wait: earlier
 /// logs of the fallback may already be committed and their events published, and a correction has
 /// already written state at this block. A read that captured the watermark in between would miss
 /// that state, because its snapshot only covers blocks up to the watermark and it subscribes to the
 /// event bus after those events were sent.
+///
+/// Post-finality verification can fail while the batch waits. Its flag is sticky and means the
+/// index is halted and must be rebuilt, so the batch must not commit once the RPC recovers. The
+/// lock is released before parking in every case, including the two that keep it across a wait:
+/// parking while holding it would stall every synchronized API read forever, and the halted index
+/// may expose a partly written block.
+#[allow(clippy::too_many_arguments)]
 async fn collect_log_batch<'a, U>(
     logs_handler: &U,
     logs: &[SerializableLog],
     is_synced: bool,
     prefetched: &PrefetchedLogData,
+    block_id: u64,
     indexer_state: &'a IndexerState,
-    releasable_lock: Option<&mut Option<RwLockWriteGuard<'a, ()>>>,
+    processing_lock: &mut Option<RwLockWriteGuard<'a, ()>>,
+    release_between_attempts: bool,
 ) -> Result<()>
 where
     U: ChainLogHandler + Sync,
 {
     let mut backoff = TRANSIENT_RPC_INITIAL_BACKOFF;
     let mut attempt = 1_u32;
-    let mut releasable_lock = releasable_lock;
 
     loop {
         match logs_handler
@@ -181,13 +189,26 @@ where
             Err(error) if !is_transient_rpc_error(&error) => return Err(error),
             Err(error) => {
                 warn!(attempt, %error, ?backoff, "transient RPC failure, replaying the log batch");
-                match releasable_lock.as_deref_mut() {
-                    Some(processing_lock) => {
-                        drop(processing_lock.take());
-                        sleep(backoff).await;
-                        *processing_lock = Some(indexer_state.acquire_processing_lock().await);
-                    }
-                    None => sleep(backoff).await,
+
+                if release_between_attempts {
+                    drop(processing_lock.take());
+                }
+                sleep(backoff).await;
+
+                // The verification flag can be set while the batch waits. Release the lock in every
+                // case, including the ones that keep it across a wait, and park: committing after
+                // the flag is set would write into an index that must be rebuilt, and parking while
+                // holding the lock would stall every synchronized API read forever. The halted
+                // index may expose the partly written block.
+                if indexer_state.verification_failed() {
+                    drop(processing_lock.take());
+                    halt_if_verification_failed(indexer_state, block_id).await;
+                }
+
+                // Take the lock again only when the wait released it: a block that keeps the lock
+                // still holds the guard, and acquiring a second write guard would deadlock.
+                if processing_lock.is_none() {
+                    *processing_lock = Some(indexer_state.acquire_processing_lock().await);
                 }
                 backoff = backoff.saturating_mul(2).min(TRANSIENT_RPC_MAX_BACKOFF);
                 attempt = attempt.saturating_add(1);
@@ -1550,19 +1571,15 @@ where
             // Only the whole-block batch may release the lock while it waits: nothing of this block
             // is visible yet. A reorg correction, or the per-log fallback below, leaves committed
             // state behind, so those keep it held.
-            let releasable_lock = if reorg_corrected {
-                None
-            } else {
-                Some(&mut processing_lock)
-            };
-
             match collect_log_batch(
                 logs_handler,
                 &logs_to_process,
                 is_synced,
                 &prefetched,
+                block_id,
                 indexer_state,
-                releasable_lock,
+                &mut processing_lock,
+                !reorg_corrected,
             )
             .await
             {
@@ -1594,8 +1611,10 @@ where
                             from_ref(&log),
                             is_synced,
                             &prefetched,
+                            block_id,
                             indexer_state,
-                            None,
+                            &mut processing_lock,
+                            false,
                         )
                         .await
                         {
@@ -3092,6 +3111,8 @@ mod tests {
         /// Notified when an attempt starts, so a test can act while the attempt holds the
         /// processing lock.
         attempt_started: Option<Arc<Notify>>,
+        /// Indexer state to mark as verification-failed when an attempt starts.
+        verification_failure: Option<IndexerState>,
     }
 
     #[async_trait]
@@ -3124,6 +3145,10 @@ mod tests {
         ) -> crate::errors::Result<()> {
             if let Some(attempt_started) = &self.attempt_started {
                 attempt_started.notify_one();
+            }
+
+            if let Some(indexer_state) = &self.verification_failure {
+                indexer_state.mark_verification_failed();
             }
 
             if self.batch_calls.fetch_add(1, StdOrdering::SeqCst) < self.transient_failures {
@@ -3719,6 +3744,7 @@ mod tests {
             batch_calls: Arc::new(StdAtomicUsize::new(0)),
             transient_failures: 2,
             attempt_started: None,
+            verification_failure: None,
         };
 
         let (processed, logs) = process_block_with(&db, &handler, &IndexerState::default()).await?;
@@ -3749,6 +3775,7 @@ mod tests {
             batch_calls: Arc::new(StdAtomicUsize::new(0)),
             transient_failures: 2,
             attempt_started: Some(attempt_started.clone()),
+            verification_failure: None,
         };
 
         // The read waits for the first attempt, so the processing lock is held when it queues
@@ -3831,6 +3858,7 @@ mod tests {
             batch_calls: Arc::new(StdAtomicUsize::new(0)),
             transient_failures: 1,
             attempt_started: Some(attempt_started.clone()),
+            verification_failure: None,
         };
 
         let removed_log = SerializableLog {
@@ -3892,6 +3920,86 @@ mod tests {
             Some(true),
             "the read must only observe the block once every log of it is processed"
         );
+
+        Ok(())
+    }
+
+    /// Verification can fail while a batch waits to retry. The index is halted and flagged for
+    /// rebuild, so the batch must not commit after the RPC recovers, and the halt must release the
+    /// processing lock even where a wait normally keeps it.
+    #[tokio::test]
+    async fn test_process_block_parks_and_releases_the_lock_when_verification_fails_during_a_retry()
+    -> anyhow::Result<()> {
+        let db = BlokliDb::new_in_memory().await?;
+        let indexer_state = IndexerState::default();
+        let attempt_started = Arc::new(Notify::new());
+        let handler = TransientBatchLogHandler {
+            batch_calls: Arc::new(StdAtomicUsize::new(0)),
+            // Never recover on its own: only the verification check can stop the retries.
+            transient_failures: usize::MAX,
+            attempt_started: Some(attempt_started.clone()),
+            verification_failure: Some(indexer_state.clone()),
+        };
+
+        let removed_log = SerializableLog {
+            address: Address::new(b"my address 123456789"),
+            topics: vec![Hash::create(&[b"my topic"]).into()],
+            data: vec![1, 2, 3],
+            tx_hash: Hash::create(&[b"my removed tx hash"]).into(),
+            block_hash: Hash::create(&[b"my block hash"]).into(),
+            tx_index: 1,
+            block_number: 100,
+            log_index: 2,
+            removed: true,
+            ..Default::default()
+        };
+        let canonical_log = SerializableLog {
+            tx_hash: Hash::create(&[b"my canonical tx hash"]).into(),
+            tx_index: 2,
+            log_index: 3,
+            removed: false,
+            ..removed_log.clone()
+        };
+        db.store_logs(vec![removed_log.clone(), canonical_log.clone()]).await?;
+        let block = BlockWithLogs {
+            block_id: canonical_log.block_number,
+            logs: BTreeSet::from([removed_log, canonical_log]),
+        };
+
+        // The removed log makes `detect_reorg` fire, so the batch normally keeps the lock across
+        // its waits; the halt must release it anyway.
+        let indexer = tokio::spawn({
+            let db = db.clone();
+            let handler = handler.clone();
+            let indexer_state = indexer_state.clone();
+            async move {
+                Indexer::<MockHoprIndexerOps, TransientBatchLogHandler, BlokliDb>::process_block(
+                    &db,
+                    &handler,
+                    block,
+                    false,
+                    false,
+                    &indexer_state,
+                    false,
+                    PrefetchedLogData::default(),
+                )
+                .await
+            }
+        });
+
+        // The first attempt holds the lock and marks verification failed.
+        attempt_started.notified().await;
+
+        let read = tokio::time::timeout(
+            Duration::from_secs(5),
+            indexer_state.read_synchronized(Duration::from_secs(1), async { 42 }),
+        )
+        .await
+        .expect("the halted batch must release the processing lock");
+        assert_eq!(read.expect("the watermark read must not time out"), 42);
+
+        assert_eq!(handler.batch_calls.load(StdOrdering::SeqCst), 1);
+        assert!(!indexer.is_finished(), "a halted block must park instead of completing");
 
         Ok(())
     }
