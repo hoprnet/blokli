@@ -160,10 +160,11 @@ where
 ///
 /// Post-finality verification can fail while the batch waits. Its flag is sticky and means the
 /// index is halted and must be rebuilt, so the batch must not be replayed once the RPC recovers.
-/// The failure ends the retry with [`CoreEthereumIndexerError::VerificationHalted`] instead of
-/// parking here: the callers' halt paths signal startup in historical sync and stop the Safe owner
-/// refresh in continuous sync, and `process_block` returns without touching any state, which drops
-/// the lock.
+/// The flag is checked after the lock has been taken again, so a failure set while the retry waits
+/// for synchronized readers is caught too. The failure ends the retry with
+/// [`CoreEthereumIndexerError::VerificationHalted`] instead of parking here: the callers' halt paths
+/// signal startup in historical sync and stop the Safe owner refresh in continuous sync, and
+/// `process_block` returns without touching any state, which drops the lock.
 #[allow(clippy::too_many_arguments)]
 async fn collect_log_batch<'a, U>(
     logs_handler: &U,
@@ -195,17 +196,18 @@ where
                 }
                 sleep(backoff).await;
 
-                // Committing after the flag is set would write into an index that must be rebuilt.
-                // Report it to the caller, which returns without marking, checksumming or
-                // advancing the block and drops the lock.
-                if indexer_state.verification_failed() {
-                    return Err(CoreEthereumIndexerError::VerificationHalted);
-                }
-
                 // Take the lock again only when the wait released it: a block that keeps the lock
                 // still holds the guard, and acquiring a second write guard would deadlock.
                 if processing_lock.is_none() {
                     *processing_lock = Some(indexer_state.acquire_processing_lock().await);
+                }
+
+                // Re-acquiring can wait behind synchronized readers, so check only now, right
+                // before the next attempt: committing after the flag is set would write into an
+                // index that must be rebuilt. Report it to the caller, which returns without
+                // marking, checksumming or advancing the block and drops the lock.
+                if indexer_state.verification_failed() {
+                    return Err(CoreEthereumIndexerError::VerificationHalted);
                 }
                 backoff = backoff.saturating_mul(2).min(TRANSIENT_RPC_MAX_BACKOFF);
                 attempt = attempt.saturating_add(1);
@@ -4029,6 +4031,53 @@ mod tests {
                 "a halted block must not mark its logs processed"
             );
         }
+
+        Ok(())
+    }
+
+    /// The verification check must run after the retry has taken the lock again. A synchronized
+    /// read can hold the lock while the flag is set, and a check made before re-acquiring would
+    /// let the next attempt through once the read releases it.
+    #[tokio::test]
+    async fn test_process_block_checks_verification_after_reacquiring_the_lock() -> anyhow::Result<()> {
+        let db = BlokliDb::new_in_memory().await?;
+        let indexer_state = IndexerState::default();
+        let attempt_started = Arc::new(Notify::new());
+        let handler = TransientBatchLogHandler {
+            batch_calls: Arc::new(StdAtomicUsize::new(0)),
+            // Never recover on its own: only the verification check can stop the retries.
+            transient_failures: usize::MAX,
+            attempt_started: Some(attempt_started.clone()),
+            verification_failure: None,
+        };
+
+        let block = tokio::spawn({
+            let db = db.clone();
+            let handler = handler.clone();
+            let indexer_state = indexer_state.clone();
+            async move { process_block_with(&db, &handler, &indexer_state).await }
+        });
+
+        // The first attempt holds the processing lock. Queue a read behind it: tokio's fair lock
+        // hands the read the lock when the retry releases it for the backoff, so the retry's
+        // re-acquire then waits behind the read.
+        attempt_started.notified().await;
+        let read_guard = indexer_state.acquire_watermark_lock().await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        for _ in 0..3 {
+            tokio::task::yield_now().await;
+        }
+
+        // The flag is set while the retry waits for the lock.
+        indexer_state.mark_verification_failed();
+        drop(read_guard);
+
+        let (processed, _logs) = tokio::time::timeout(HALT_SETUP_TIMEOUT, block)
+            .await
+            .expect("the halted block must return")??;
+
+        assert!(processed.is_none());
+        assert_eq!(handler.batch_calls.load(StdOrdering::SeqCst), 1);
 
         Ok(())
     }
