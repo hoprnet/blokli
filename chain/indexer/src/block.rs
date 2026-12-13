@@ -3134,6 +3134,8 @@ mod tests {
         attempt_started: Option<Arc<Notify>>,
         /// Indexer state to mark as verification-failed when an attempt starts.
         verification_failure: Option<IndexerState>,
+        /// Logs and pre-fetched chain data of every attempt, in call order.
+        received: Arc<StdMutex<Vec<(Vec<SerializableLog>, PrefetchedLogData)>>>,
     }
 
     #[async_trait]
@@ -3160,10 +3162,15 @@ mod tests {
 
         async fn collect_log_events(
             &self,
-            _logs: Vec<SerializableLog>,
+            logs: Vec<SerializableLog>,
             _is_synced: bool,
-            _prefetched: PrefetchedLogData,
+            prefetched: PrefetchedLogData,
         ) -> crate::errors::Result<()> {
+            self.received
+                .lock()
+                .expect("received batches mutex should not be poisoned")
+                .push((logs.clone(), prefetched));
+
             if let Some(attempt_started) = &self.attempt_started {
                 attempt_started.notify_one();
             }
@@ -3756,6 +3763,7 @@ mod tests {
         db: &BlokliDb,
         handler: &U,
         indexer_state: &IndexerState,
+        prefetched: PrefetchedLogData,
     ) -> anyhow::Result<(Option<()>, Vec<SerializableLog>)>
     where
         U: ChainLogHandler + Send + Sync + 'static,
@@ -3790,7 +3798,7 @@ mod tests {
             false,
             indexer_state,
             false,
-            PrefetchedLogData::default(),
+            prefetched,
         )
         .await;
 
@@ -3806,7 +3814,8 @@ mod tests {
             error: || CoreEthereumIndexerError::ProcessError("log cannot be decoded".into()),
         };
 
-        let (processed, _logs) = process_block_with(&db, &handler, &IndexerState::default()).await?;
+        let (processed, _logs) =
+            process_block_with(&db, &handler, &IndexerState::default(), PrefetchedLogData::default()).await?;
 
         assert!(processed.is_some());
         assert_eq!(handler.single_log_calls.load(StdOrdering::SeqCst), 2);
@@ -3817,25 +3826,47 @@ mod tests {
     #[tokio::test]
     async fn test_process_block_replays_a_batch_that_failed_with_a_transient_rpc_error() -> anyhow::Result<()> {
         let db = BlokliDb::new_in_memory().await?;
+        let received = Arc::new(StdMutex::new(Vec::new()));
         let handler = TransientBatchLogHandler {
             batch_calls: Arc::new(StdAtomicUsize::new(0)),
             transient_failures: 2,
             attempt_started: None,
             verification_failure: None,
+            received: received.clone(),
         };
+        // Non-empty pre-fetched chain data: every replay must get the same data as the original
+        // batch instead of fetching or dropping it.
+        let prefetched = PrefetchedLogData::from(PrefetchedTransactions::from([(
+            Hash::create(&[b"my first tx hash"]),
+            vec![1, 2, 3],
+        )]));
 
-        let (processed, logs) = process_block_with(&db, &handler, &IndexerState::default()).await?;
+        let (processed, logs) = process_block_with(&db, &handler, &IndexerState::default(), prefetched.clone()).await?;
 
         assert!(processed.is_some());
         // Both failed batches were replayed instead of falling back to per-log processing.
         assert_eq!(handler.batch_calls.load(StdOrdering::SeqCst), 3);
-        for log in logs {
+        for log in logs.clone() {
             assert_eq!(
                 db.get_log(log.block_number, log.tx_index, log.log_index)
                     .await?
                     .processed,
                 Some(true)
             );
+        }
+
+        // Every attempt received the same ordered logs and the same pre-fetched data.
+        let attempts = received.lock().expect("received batches mutex should not be poisoned");
+        assert_eq!(attempts.len(), 3);
+        let original_logs = &attempts[0].0;
+        assert_eq!(
+            original_logs.iter().cloned().collect::<BTreeSet<_>>(),
+            logs.into_iter().collect::<BTreeSet<_>>()
+        );
+        for (attempt_logs, attempt_prefetched) in attempts.iter() {
+            assert_eq!(attempt_logs, original_logs);
+            assert_eq!(attempt_prefetched.transactions, prefetched.transactions);
+            assert_eq!(attempt_prefetched.safe_discovery_logs, prefetched.safe_discovery_logs);
         }
 
         Ok(())
@@ -3853,20 +3884,24 @@ mod tests {
             transient_failures: 2,
             attempt_started: Some(attempt_started.clone()),
             verification_failure: None,
+            received: Arc::new(StdMutex::new(Vec::new())),
         };
 
         // The read waits for the first attempt, so the processing lock is held when it queues
         // behind it. Tokio's fair RwLock then hands the read the lock during a backoff, before the
         // next attempt takes it again.
         let (block_result, calls_when_read) = tokio::time::timeout(Duration::from_secs(5), async {
-            tokio::join!(process_block_with(&db, &handler, &indexer_state), async {
-                attempt_started.notified().await;
-                indexer_state
-                    .read_synchronized(Duration::from_secs(1), async {
-                        handler.batch_calls.load(StdOrdering::SeqCst)
-                    })
-                    .await
-            })
+            tokio::join!(
+                process_block_with(&db, &handler, &indexer_state, PrefetchedLogData::default()),
+                async {
+                    attempt_started.notified().await;
+                    indexer_state
+                        .read_synchronized(Duration::from_secs(1), async {
+                            handler.batch_calls.load(StdOrdering::SeqCst)
+                        })
+                        .await
+                }
+            )
         })
         .await
         .expect("the batch must release the processing lock while it waits to retry");
@@ -3899,14 +3934,17 @@ mod tests {
         // The read queues while the first log is replayed and can only run once the block is
         // complete, because the fallback keeps the processing lock across its retry.
         let (block_result, second_log_processed_when_read) = tokio::time::timeout(Duration::from_secs(5), async {
-            tokio::join!(process_block_with(&db, &handler, &indexer_state), async {
-                attempt_started.notified().await;
-                indexer_state
-                    .read_synchronized(Duration::from_secs(1), async {
-                        db.get_log(100, 2, 3).await.ok().and_then(|log| log.processed)
-                    })
-                    .await
-            })
+            tokio::join!(
+                process_block_with(&db, &handler, &indexer_state, PrefetchedLogData::default()),
+                async {
+                    attempt_started.notified().await;
+                    indexer_state
+                        .read_synchronized(Duration::from_secs(1), async {
+                            db.get_log(100, 2, 3).await.ok().and_then(|log| log.processed)
+                        })
+                        .await
+                }
+            )
         })
         .await
         .expect("the block must complete while the read waits for it");
@@ -3936,6 +3974,7 @@ mod tests {
             transient_failures: 1,
             attempt_started: Some(attempt_started.clone()),
             verification_failure: None,
+            received: Arc::new(StdMutex::new(Vec::new())),
         };
 
         let removed_log = SerializableLog {
@@ -4013,12 +4052,15 @@ mod tests {
             transient_failures: usize::MAX,
             attempt_started: None,
             verification_failure: Some(indexer_state.clone()),
+            received: Arc::new(StdMutex::new(Vec::new())),
         };
 
-        let (processed, logs) =
-            tokio::time::timeout(HALT_SETUP_TIMEOUT, process_block_with(&db, &handler, &indexer_state))
-                .await
-                .expect("a halted block must return instead of parking")?;
+        let (processed, logs) = tokio::time::timeout(
+            HALT_SETUP_TIMEOUT,
+            process_block_with(&db, &handler, &indexer_state, PrefetchedLogData::default()),
+        )
+        .await
+        .expect("a halted block must return instead of parking")?;
 
         assert!(processed.is_none());
         assert_eq!(handler.batch_calls.load(StdOrdering::SeqCst), 1);
@@ -4049,13 +4091,14 @@ mod tests {
             transient_failures: usize::MAX,
             attempt_started: Some(attempt_started.clone()),
             verification_failure: None,
+            received: Arc::new(StdMutex::new(Vec::new())),
         };
 
         let block = tokio::spawn({
             let db = db.clone();
             let handler = handler.clone();
             let indexer_state = indexer_state.clone();
-            async move { process_block_with(&db, &handler, &indexer_state).await }
+            async move { process_block_with(&db, &handler, &indexer_state, PrefetchedLogData::default()).await }
         });
 
         // The first attempt holds the processing lock. Queue a read behind it: tokio's fair lock
@@ -4093,7 +4136,7 @@ mod tests {
             error: || CoreEthereumIndexerError::DbApiError(DbSqlError::Construction("commit failed".into())),
         };
 
-        let _ = process_block_with(&db, &handler, &IndexerState::default()).await;
+        let _ = process_block_with(&db, &handler, &IndexerState::default(), PrefetchedLogData::default()).await;
     }
 
     #[tokio::test]
@@ -4113,7 +4156,7 @@ mod tests {
             },
         };
 
-        let _ = process_block_with(&db, &handler, &IndexerState::default()).await;
+        let _ = process_block_with(&db, &handler, &IndexerState::default(), PrefetchedLogData::default()).await;
     }
 
     #[tokio::test]

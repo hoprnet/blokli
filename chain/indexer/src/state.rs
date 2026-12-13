@@ -31,6 +31,19 @@ use tracing::error;
 
 use crate::verification::VerificationStatus;
 
+/// Longest a synchronized read waits for the watermark lock.
+///
+/// Block processing normally holds the lock for a few seconds at most, but a transient RPC retry
+/// in a block that keeps the lock - a reorg-corrected block, or the per-log fallback - can hold it
+/// for the whole outage. A read that cannot take the lock within this deadline gives up instead of
+/// hanging until the indexer resumes; the deadline is well above what normal processing needs.
+#[cfg(not(test))]
+const WATERMARK_LOCK_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Test builds use a short wait so the lock-timeout test finishes quickly.
+#[cfg(test)]
+const WATERMARK_LOCK_TIMEOUT: Duration = Duration::from_secs(1);
+
 #[cfg(all(feature = "telemetry", not(test)))]
 lazy_static::lazy_static! {
     static ref METRIC_EVENT_BUS_FILL_RATIO: Option<SimpleGauge> =
@@ -335,16 +348,20 @@ impl IndexerState {
     /// indexer with it. Bounding the read keeps that wait short: on timeout the read is dropped
     /// and the lock is released.
     ///
-    /// The time spent waiting for the lock itself is not counted.
+    /// Waiting for the lock is bounded too, with a much longer deadline: normal block processing
+    /// can hold it for a few seconds, and a transient RPC retry in a block that keeps the lock can
+    /// hold it for the whole outage. Without that bound the read would hang until the indexer
+    /// resumes.
     ///
     /// # Errors
     ///
-    /// Returns [`Elapsed`] if `read` did not complete within `timeout`
+    /// Returns [`Elapsed`] if the lock could not be taken within the lock deadline or if `read`
+    /// did not complete within `timeout`
     pub async fn read_synchronized<F>(&self, timeout: Duration, read: F) -> Result<F::Output, Elapsed>
     where
         F: Future,
     {
-        let _lock = self.acquire_watermark_lock().await;
+        let _lock = tokio::time::timeout(WATERMARK_LOCK_TIMEOUT, self.acquire_watermark_lock()).await?;
         tokio::time::timeout(timeout, read).await
     }
 
@@ -594,6 +611,8 @@ impl Default for IndexerState {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicBool;
+
     use super::*;
 
     #[tokio::test]
@@ -631,6 +650,31 @@ mod tests {
         // Block processing must be able to continue right away
         let processing = tokio::time::timeout(Duration::from_millis(100), state.acquire_processing_lock()).await;
         assert!(processing.is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_read_synchronized_gives_up_when_the_processing_lock_is_held() {
+        let state = IndexerState::default();
+        let processing = state.acquire_processing_lock().await;
+        let read_ran = Arc::new(AtomicBool::new(false));
+        let read_ran_in_read = read_ran.clone();
+
+        let result = tokio::time::timeout(
+            WATERMARK_LOCK_TIMEOUT * 2,
+            state.read_synchronized(Duration::from_secs(1), async move {
+                read_ran_in_read.store(true, Ordering::SeqCst);
+            }),
+        )
+        .await
+        .expect("the read must give up on the lock within its deadline");
+
+        assert!(result.is_err(), "a held processing lock must time the read out");
+        assert!(
+            !read_ran.load(Ordering::SeqCst),
+            "the read must not run without the watermark lock"
+        );
+
+        drop(processing);
     }
 
     #[tokio::test]
