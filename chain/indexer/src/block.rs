@@ -3121,6 +3121,9 @@ mod tests {
         }
     }
 
+    /// Logs and pre-fetched chain data handed to one batch attempt.
+    type BatchAttempt = (Vec<SerializableLog>, PrefetchedLogData);
+
     /// Handler whose multi-log atomic batch fails with a transient transport RPC error a fixed
     /// number of times before it succeeds, to exercise the batch replay in `process_block`.
     #[derive(Clone)]
@@ -3135,7 +3138,7 @@ mod tests {
         /// Indexer state to mark as verification-failed when an attempt starts.
         verification_failure: Option<IndexerState>,
         /// Logs and pre-fetched chain data of every attempt, in call order.
-        received: Arc<StdMutex<Vec<(Vec<SerializableLog>, PrefetchedLogData)>>>,
+        received: Arc<StdMutex<Vec<BatchAttempt>>>,
     }
 
     #[async_trait]

@@ -25,6 +25,7 @@ use blokli_api_types::{
 use hopr_types::primitive::prelude::{Address, HoprBalance};
 #[cfg(all(feature = "telemetry", not(test)))]
 use hopr_types::telemetry::SimpleGauge;
+use thiserror::Error;
 use tokio::sync::RwLock;
 #[cfg(all(feature = "telemetry", not(test)))]
 use tracing::error;
@@ -48,7 +49,7 @@ const WATERMARK_LOCK_TIMEOUT: Duration = Duration::from_secs(1);
 ///
 /// The two cases carry their own deadline so callers can report which one elapsed: a busy indexer
 /// is not the same as a slow read.
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Error)]
 pub enum SynchronizedReadError {
     /// The watermark lock could not be taken within its deadline, so the read never ran.
     #[error("the watermark lock was not available within {0:?}")]
