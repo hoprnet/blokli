@@ -3786,14 +3786,17 @@ mod tests {
             ..first_log.clone()
         };
         db.store_logs(vec![first_log.clone(), second_log.clone()]).await?;
+        let block = BlockWithLogs {
+            block_id: first_log.block_number,
+            logs: BTreeSet::from([first_log, second_log]),
+        };
+        // The order `process_block` hands the block's logs to the handler.
+        let ordered_logs = block.logs.iter().cloned().collect::<Vec<_>>();
 
         let result = Indexer::<MockHoprIndexerOps, U, BlokliDb>::process_block(
             db,
             handler,
-            BlockWithLogs {
-                block_id: first_log.block_number,
-                logs: BTreeSet::from([first_log.clone(), second_log.clone()]),
-            },
+            block,
             false,
             false,
             indexer_state,
@@ -3802,7 +3805,7 @@ mod tests {
         )
         .await;
 
-        Ok((result, vec![first_log, second_log]))
+        Ok((result, ordered_logs))
     }
 
     #[tokio::test]
@@ -3836,10 +3839,18 @@ mod tests {
         };
         // Non-empty pre-fetched chain data: every replay must get the same data as the original
         // batch instead of fetching or dropping it.
-        let prefetched = PrefetchedLogData::from(PrefetchedTransactions::from([(
+        let mut prefetched = PrefetchedLogData::from(PrefetchedTransactions::from([(
             Hash::create(&[b"my first tx hash"]),
             vec![1, 2, 3],
         )]));
+        prefetched.safe_discovery_logs.insert(
+            (Address::from([0x22; 20]), 100),
+            vec![SerializableLog {
+                address: Address::from([0x22; 20]),
+                block_number: 100,
+                ..Default::default()
+            }],
+        );
 
         let (processed, logs) = process_block_with(&db, &handler, &IndexerState::default(), prefetched.clone()).await?;
 
@@ -3855,16 +3866,12 @@ mod tests {
             );
         }
 
-        // Every attempt received the same ordered logs and the same pre-fetched data.
+        // Every attempt received the expected logs in the same order and the same pre-fetched data.
         let attempts = received.lock().expect("received batches mutex should not be poisoned");
         assert_eq!(attempts.len(), 3);
-        let original_logs = &attempts[0].0;
-        assert_eq!(
-            original_logs.iter().cloned().collect::<BTreeSet<_>>(),
-            logs.into_iter().collect::<BTreeSet<_>>()
-        );
+        assert_eq!(attempts[0].0, logs);
         for (attempt_logs, attempt_prefetched) in attempts.iter() {
-            assert_eq!(attempt_logs, original_logs);
+            assert_eq!(attempt_logs, &logs);
             assert_eq!(attempt_prefetched.transactions, prefetched.transactions);
             assert_eq!(attempt_prefetched.safe_discovery_logs, prefetched.safe_discovery_logs);
         }

@@ -25,7 +25,7 @@ use blokli_api_types::{
 use hopr_types::primitive::prelude::{Address, HoprBalance};
 #[cfg(all(feature = "telemetry", not(test)))]
 use hopr_types::telemetry::SimpleGauge;
-use tokio::{sync::RwLock, time::error::Elapsed};
+use tokio::sync::RwLock;
 #[cfg(all(feature = "telemetry", not(test)))]
 use tracing::error;
 
@@ -43,6 +43,21 @@ const WATERMARK_LOCK_TIMEOUT: Duration = Duration::from_secs(30);
 /// Test builds use a short wait so the lock-timeout test finishes quickly.
 #[cfg(test)]
 const WATERMARK_LOCK_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// Why a synchronized read gave up.
+///
+/// The two cases carry their own deadline so callers can report which one elapsed: a busy indexer
+/// is not the same as a slow read.
+#[derive(Debug, thiserror::Error)]
+pub enum SynchronizedReadError {
+    /// The watermark lock could not be taken within its deadline, so the read never ran.
+    #[error("the watermark lock was not available within {0:?}")]
+    LockTimeout(Duration),
+
+    /// The read held the watermark lock but did not complete within its deadline.
+    #[error("the read did not complete within {0:?}")]
+    ReadTimeout(Duration),
+}
 
 #[cfg(all(feature = "telemetry", not(test)))]
 lazy_static::lazy_static! {
@@ -355,14 +370,19 @@ impl IndexerState {
     ///
     /// # Errors
     ///
-    /// Returns [`Elapsed`] if the lock could not be taken within the lock deadline or if `read`
+    /// Returns [`SynchronizedReadError::LockTimeout`] if the lock could not be taken within the
+    /// lock deadline, so the read never ran, or [`SynchronizedReadError::ReadTimeout`] if `read`
     /// did not complete within `timeout`
-    pub async fn read_synchronized<F>(&self, timeout: Duration, read: F) -> Result<F::Output, Elapsed>
+    pub async fn read_synchronized<F>(&self, timeout: Duration, read: F) -> Result<F::Output, SynchronizedReadError>
     where
         F: Future,
     {
-        let _lock = tokio::time::timeout(WATERMARK_LOCK_TIMEOUT, self.acquire_watermark_lock()).await?;
-        tokio::time::timeout(timeout, read).await
+        let _lock = tokio::time::timeout(WATERMARK_LOCK_TIMEOUT, self.acquire_watermark_lock())
+            .await
+            .map_err(|_| SynchronizedReadError::LockTimeout(WATERMARK_LOCK_TIMEOUT))?;
+        tokio::time::timeout(timeout, read)
+            .await
+            .map_err(|_| SynchronizedReadError::ReadTimeout(timeout))
     }
 
     /// Publishes an indexer event to the event bus

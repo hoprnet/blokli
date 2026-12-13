@@ -368,7 +368,7 @@ pub async fn load_checkpoint_synchronized(
     indexer_state
         .read_synchronized(SYNCHRONIZED_READ_TIMEOUT, load_checkpoint(db, block_hash))
         .await
-        .map_err(|_| errors::synchronized_read_timed_out("fetch Curvy sync checkpoint", SYNCHRONIZED_READ_TIMEOUT))?
+        .map_err(|error| errors::synchronized_read_failed("fetch Curvy sync checkpoint", error))?
 }
 
 pub fn pending_precedes_commit(pending: &DbCurvyPendingNote, committed: &DbCurvyCommittedNote) -> bool {

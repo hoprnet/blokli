@@ -16,7 +16,7 @@ use blokli_chain_api::transaction_store::{
 };
 use blokli_chain_indexer::{
     IndexerState,
-    state::{IndexerEvent, PublishedEvent, RedeemTicketDetailsInfo},
+    state::{IndexerEvent, PublishedEvent, RedeemTicketDetailsInfo, SynchronizedReadError},
 };
 use blokli_chain_rpc::{HoprIndexerRpcOperations, ReqwestClient, rpc::RpcOperations};
 use blokli_chain_types::ContractAddresses;
@@ -112,12 +112,9 @@ fn safe_allowance_stream(
     }
 }
 
-/// Builds the error for a read that held the indexer's watermark lock for too long
-fn synchronized_read_timed_out(operation: &str) -> async_graphql::Error {
-    async_graphql::Error::new(errors::messages::synchronized_read_timed_out(
-        operation,
-        SYNCHRONIZED_READ_TIMEOUT,
-    ))
+/// Builds the error for a synchronized read that gave up, keeping a busy indexer apart from a slow read
+fn synchronized_read_timed_out(operation: &str, error: SynchronizedReadError) -> async_graphql::Error {
+    errors::graphql_error(errors::synchronized_read_failed(operation, error))
 }
 
 /// Runs the database load of a snapshot once the limiter admits it
@@ -220,7 +217,7 @@ async fn capture_service_registry_config_synchronized(
             Ok((config, event_receiver, shutdown_receiver))
         })
         .await
-        .map_err(|_| synchronized_read_timed_out("service registry config query"))?
+        .map_err(|error| synchronized_read_timed_out("service registry config query", error))?
 }
 
 async fn query_service_entries_at_watermark(
@@ -283,7 +280,7 @@ async fn capture_service_types_synchronized(
             ))
         })
         .await
-        .map_err(|_| synchronized_read_timed_out("service type snapshot"))?
+        .map_err(|error| synchronized_read_timed_out("service type snapshot", error))?
 }
 
 /// Watermark representing the last fully processed blockchain position
@@ -378,7 +375,7 @@ async fn capture_snapshot_point_synchronized(
             Ok((watermark, point, event_receiver, shutdown_receiver))
         })
         .await
-        .map_err(|_| synchronized_read_timed_out("chain_info query"))?
+        .map_err(|error| synchronized_read_timed_out("chain_info query", error))?
 }
 
 /// Queries all non-closed channels at a specific watermark
@@ -1016,14 +1013,18 @@ impl SubscriptionRoot {
             return Err(errors::graphql_error(errors::not_found("Safe", &address)));
         }
 
-        // Under the coordination lock, so the stream starts at a block boundary and cannot miss a reorg signal.
-        let (events, shutdown) = {
-            let _lock = indexer_state.acquire_watermark_lock().await;
-            (
-                indexer_state.subscribe_to_events(),
-                indexer_state.subscribe_to_shutdown(),
-            )
-        };
+        // Under the coordination lock, so the stream starts at a block boundary and cannot miss a reorg
+        // signal. Bounded like the other synchronized reads, so a busy indexer fails the subscription
+        // instead of hanging it.
+        let (events, shutdown) = indexer_state
+            .read_synchronized(SYNCHRONIZED_READ_TIMEOUT, async {
+                (
+                    indexer_state.subscribe_to_events(),
+                    indexer_state.subscribe_to_shutdown(),
+                )
+            })
+            .await
+            .map_err(|error| synchronized_read_timed_out("subscribe to HOPR allowance updates", error))?;
         let initial = async move {
             rpc.get_hopr_allowance(safe, channels)
                 .await
