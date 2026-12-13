@@ -328,6 +328,12 @@ pub struct Config {
     #[serde(default = "default_network")]
     pub network: Network,
 
+    /// Overrides the expected block time of the network, in whole milliseconds (for example 2500 for 2.5 s).
+    /// When unset, the block time of the selected network is used.
+    #[serde(default)]
+    #[validate(custom(function = "validate_expected_block_time_ms"))]
+    pub expected_block_time_ms: Option<u64>,
+
     #[default(_code = "default_rpc_url()")]
     #[serde(default = "default_rpc_url")]
     pub rpc_url: String,
@@ -406,6 +412,25 @@ fn validate_api(api: &ApiConfig) -> Result<(), validator::ValidationError> {
     Ok(())
 }
 
+/// Smallest accepted value of `expected_block_time_ms`, in milliseconds.
+pub const MIN_EXPECTED_BLOCK_TIME_MS: u64 = 100;
+/// Largest accepted value of `expected_block_time_ms`, in milliseconds.
+pub const MAX_EXPECTED_BLOCK_TIME_MS: u64 = 60_000;
+
+/// Makes sure that `expected_block_time_ms` is within `MIN_EXPECTED_BLOCK_TIME_MS..=MAX_EXPECTED_BLOCK_TIME_MS`.
+fn validate_expected_block_time_ms(value: u64) -> Result<(), ValidationError> {
+    if !(MIN_EXPECTED_BLOCK_TIME_MS..=MAX_EXPECTED_BLOCK_TIME_MS).contains(&value) {
+        return Err(ValidationError::new("expected_block_time_ms").with_message(
+            format!(
+                "expected_block_time_ms must be between {MIN_EXPECTED_BLOCK_TIME_MS} and {MAX_EXPECTED_BLOCK_TIME_MS} \
+                 milliseconds, got {value}"
+            )
+            .into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Parses a value of `rpc_ws_url`.
 ///
 /// The parser ignores white space at the start and at the end. A blank value gives `None`.
@@ -434,6 +459,41 @@ fn validate_rpc_ws_url(value: &str) -> Result<(), ValidationError> {
 }
 
 impl Config {
+    /// Logs a warning when `expected_block_time_ms` overrides the block time of a network other than Anvil.
+    ///
+    /// The override exists to follow the block time of a local Anvil node. On a public network it hides the real
+    /// block time from clients.
+    pub fn warn_on_block_time_override(&self) {
+        if let Some(value) = self.expected_block_time_ms
+            && self.network != Network::AnvilLocalhost
+        {
+            warn!(
+                network = %self.network,
+                expected_block_time_ms = value,
+                "expected_block_time_ms overrides the block time of a non-anvil network"
+            );
+        }
+    }
+
+    /// Returns the expected block time: `expected_block_time_ms` when set, else the one of the network.
+    pub fn expected_block_time(&self) -> Duration {
+        self.expected_block_time_ms.map_or_else(
+            || Duration::from_secs(self.network.expected_block_time()),
+            Duration::from_millis,
+        )
+    }
+
+    /// Returns the expected block time in whole seconds, rounded up, for the GraphQL `expectedBlockTime` field.
+    ///
+    /// The field is an integer number of seconds, so a fractional block time is rounded up to stay an upper bound.
+    pub fn expected_block_time_secs(&self) -> u64 {
+        self.expected_block_time()
+            .as_millis()
+            .div_ceil(1000)
+            .try_into()
+            .unwrap_or(u64::MAX)
+    }
+
     /// Returns `rpc_ws_url` as a parsed URL.
     ///
     /// The value is `None` when `rpc_ws_url` is not set or is blank.
@@ -1686,6 +1746,82 @@ mod tests {
 
         cfg.rpc_ws_url = Some("http://rpc.example.com".to_string());
         assert!(cfg.validate().is_err(), "http must not be accepted as a WebSocket URL");
+    }
+
+    #[test]
+    fn test_expected_block_time_defaults_to_network() {
+        let cfg: Config = toml::from_str(r#"network = "anvil-localhost""#).expect("config should parse");
+        assert_eq!(cfg.expected_block_time_ms, None);
+        cfg.validate().expect("an unset expected_block_time_ms should validate");
+        assert_eq!(cfg.expected_block_time(), Duration::from_secs(1));
+        assert_eq!(cfg.expected_block_time_secs(), 1);
+    }
+
+    #[test]
+    fn test_expected_block_time_ms_overrides_network() {
+        let cfg: Config = toml::from_str(
+            r#"
+            network = "anvil-localhost"
+            expected_block_time_ms = 2500
+        "#,
+        )
+        .expect("config should parse");
+        cfg.validate()
+            .expect("a positive expected_block_time_ms should validate");
+        assert_eq!(cfg.expected_block_time(), Duration::from_millis(2500));
+        assert_eq!(cfg.expected_block_time_secs(), 3);
+    }
+
+    #[test]
+    fn test_expected_block_time_ms_whole_seconds_are_not_rounded() {
+        let cfg: Config = toml::from_str("expected_block_time_ms = 2000").expect("config should parse");
+        assert_eq!(cfg.expected_block_time_secs(), 2);
+    }
+
+    #[test]
+    fn test_expected_block_time_ms_rejects_values_below_the_minimum() {
+        for value in [0, MIN_EXPECTED_BLOCK_TIME_MS - 1] {
+            let cfg: Config =
+                toml::from_str(&format!("expected_block_time_ms = {value}")).expect("config should parse");
+            let error = cfg
+                .validate()
+                .expect_err("a too small value must be rejected")
+                .to_string();
+            assert!(
+                error.contains("expected_block_time_ms must be between 100 and 60000 milliseconds"),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_expected_block_time_ms_rejects_values_above_the_maximum() {
+        let cfg: Config = toml::from_str(&format!("expected_block_time_ms = {}", MAX_EXPECTED_BLOCK_TIME_MS + 1))
+            .expect("config should parse");
+        let error = cfg
+            .validate()
+            .expect_err("a too large value must be rejected")
+            .to_string();
+        assert!(
+            error.contains("expected_block_time_ms must be between 100 and 60000 milliseconds"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn test_expected_block_time_ms_accepts_the_bounds() {
+        for value in [MIN_EXPECTED_BLOCK_TIME_MS, 2500, MAX_EXPECTED_BLOCK_TIME_MS] {
+            let cfg: Config =
+                toml::from_str(&format!("expected_block_time_ms = {value}")).expect("config should parse");
+            cfg.validate().expect("a value in the accepted range should validate");
+        }
+    }
+
+    #[test]
+    fn test_expected_block_time_ms_rejects_invalid_values() {
+        assert!(toml::from_str::<Config>("expected_block_time_ms = 2.5").is_err());
+        assert!(toml::from_str::<Config>("expected_block_time_ms = -1").is_err());
+        assert!(toml::from_str::<Config>(r#"expected_block_time_ms = "fast""#).is_err());
     }
 
     #[test]

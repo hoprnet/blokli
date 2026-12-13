@@ -331,7 +331,7 @@ async fn run(args: Args, initial_config: Option<Config>) -> errors::Result<()> {
             safe_inspection_timeout: api_config.transactions.safe_inspection_timeout,
             revert_reason_timeout: api_config.transactions.revert_reason_timeout,
             max_concurrent_checks: api_config.transactions.max_concurrent_checks,
-            expected_block_time: Duration::from_secs(chain_network.expected_block_time),
+            expected_block_time: Duration::from_millis(chain_network.expected_block_time_ms),
             gas_multiplier: api_config.gas_multiplier,
             gas_fee_policy: GasFeePolicy {
                 min_priority_fee_per_gas: u128::from(api_config.min_priority_fee_per_gas),
@@ -385,7 +385,7 @@ async fn run(args: Args, initial_config: Option<Config>) -> errors::Result<()> {
                 (
                     cfg.rpc_url.clone(),
                     cfg.contracts,
-                    cfg.network.expected_block_time(),
+                    cfg.expected_block_time_secs(),
                     cfg.indexer
                         .confirmation
                         .depth

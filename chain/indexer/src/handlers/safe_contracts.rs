@@ -229,7 +229,7 @@ mod tests {
             ClonableMockOperations, MockIndexerRpcOperations, init_handlers, init_handlers_with_events, try_recv_event,
         },
         safe_owner_refresh::{SafeSnapshotRead, store_safe_owner_snapshot},
-        state::{IndexerEvent, IndexerState},
+        state::{IndexerEvent, IndexerState, PublishedEvent},
     };
 
     fn address_with_byte(byte: u8) -> Address {
@@ -537,7 +537,7 @@ mod tests {
         }
     }
 
-    fn deployed_announcements(events: &mut async_broadcast::Receiver<Arc<IndexerEvent>>) -> Vec<Address> {
+    fn deployed_announcements(events: &mut async_broadcast::Receiver<Arc<PublishedEvent>>) -> Vec<Address> {
         from_fn(|| try_recv_event(events))
             .filter_map(|event| match event {
                 IndexerEvent::SafeDeployed(address) => Some(address),

@@ -162,7 +162,7 @@ mod tests {
             .collect_log_event(event_to_log(approval(*CHANNELS_ADDR), *TOKEN_ADDR), true)
             .await?;
         assert!(matches!(
-            *events.try_recv()?,
+            *events.try_recv()?.event(),
             IndexerEvent::SafeHoprAllowanceUpdated { safe, allowance }
                 if safe == *SAFE_INSTANCE_ADDR && allowance == HoprBalance::from_be_bytes([0xff; 32])
         ));
