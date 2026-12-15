@@ -25,6 +25,14 @@ pub struct Meta {
     pub hold_blocks_down: u64,
     /// Blocks spent at the floor, with no probes, before the scenario starts
     pub warmup_blocks: u64,
+    /// Speed of the ramps, in percent of the protocol limit
+    pub ramp_speed_percent: u64,
+    /// Standard deviation of the noise on the base fee, in percent
+    pub noise_percent: u64,
+    /// Seed of the noise
+    pub seed: u64,
+    /// Whether probes are sent, with the last known fees, when blokli has no estimate
+    pub send_without_estimate: bool,
     /// A probe is sent every this many blocks
     pub probe_every_blocks: u64,
     /// Gas limit of a probe
@@ -85,6 +93,8 @@ pub struct ProbeRow {
     pub reject_code: Option<String>,
     /// Error message when blokli or the node rejected it
     pub reject_message: Option<String>,
+    /// Whether blokli had no estimate and the probe was signed with the last known one
+    pub sent_without_estimate: bool,
     /// Last status blokli reported
     pub status: Option<String>,
     /// Why the transaction was not mined, when blokli diagnosed it

@@ -13,7 +13,11 @@ use hopr_bindings::exports::alloy::{
     primitives::{Address, B256, Bytes, TxKind, U256},
     signers::{SignerSync, local::PrivateKeySigner},
 };
-use tokio::{sync::watch, task::JoinSet, time};
+use tokio::{
+    sync::{Mutex, watch},
+    task::JoinSet,
+    time,
+};
 
 use crate::{
     blokli::{Blokli, Fees, SendOutcome},
@@ -62,6 +66,10 @@ pub struct ProbeContext {
     pub drain: Duration,
     /// Interval between status checks of a probe
     pub poll: Duration,
+    /// Sign with the last known fees, and send, when blokli has no estimate
+    pub send_without_estimate: bool,
+    /// The last fees blokli recommended
+    pub last_fees: Mutex<Option<Fees>>,
 }
 
 impl ProbeContext {
@@ -141,9 +149,24 @@ async fn probe(ctx: Arc<ProbeContext>, id: u64, view: ChainView, stop: watch::Re
 }
 
 async fn execute(ctx: &ProbeContext, row: &mut ProbeRow, sent_at: Instant, stop: watch::Receiver<bool>) -> Result<()> {
-    let Some(fees) = ctx.blokli.recommended_fees().await? else {
-        row.outcome = "no_estimate".to_string();
-        return Ok(());
+    let fees = match ctx.blokli.recommended_fees().await? {
+        Some(fees) => {
+            *ctx.last_fees.lock().await = Some(fees);
+            fees
+        }
+        None => {
+            let last_known = if ctx.send_without_estimate {
+                *ctx.last_fees.lock().await
+            } else {
+                None
+            };
+            let Some(fees) = last_known else {
+                row.outcome = "no_estimate".to_string();
+                return Ok(());
+            };
+            row.sent_without_estimate = true;
+            fees
+        }
     };
     row.max_fee = Some(fees.max_fee_per_gas);
     row.tip = Some(fees.max_priority_fee_per_gas);

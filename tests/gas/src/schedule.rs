@@ -61,11 +61,80 @@ pub fn min_next_base_fee(parent: u64) -> u64 {
 }
 
 /// Move from `parent` towards `target` by at most the protocol limit.
-pub fn next_base_fee(parent: u64, target: u64) -> u64 {
+#[cfg(test)]
+fn next_base_fee(parent: u64, target: u64) -> u64 {
+    next_base_fee_at(parent, target, 100)
+}
+
+/// Move from `parent` towards `target` by at most `speed_percent` percent of the protocol limit.
+pub fn next_base_fee_at(parent: u64, target: u64, speed_percent: u64) -> u64 {
+    let limit = parent / 8;
+    let step = (limit.saturating_mul(speed_percent.min(100)) / 100).max(1);
     if target > parent {
-        target.min(max_next_base_fee(parent))
+        target.min(parent.saturating_add(step))
     } else {
-        target.max(min_next_base_fee(parent))
+        target.max(parent - step.min(limit))
+    }
+}
+
+/// Correlated multiplicative noise on the base fee, bounded by the protocol limit.
+///
+/// The scenario follows a clean trajectory. The base fee actually set is that trajectory times `1 + e`, where `e`
+/// is a first-order autoregressive process with a standard deviation of about the requested percentage, so the base
+/// fee wanders around the trajectory the way a real one does. Everything is integer arithmetic on a seeded generator,
+/// so a run can be reproduced.
+#[derive(Debug)]
+pub struct Noise {
+    state: u64,
+    /// Half-width of the innovation, in parts per million
+    amplitude_ppm: i64,
+    /// Current deviation from the clean trajectory, in parts per million
+    deviation_ppm: i64,
+}
+
+/// Persistence of the deviation from one block to the next, in percent.
+const PERSISTENCE_PERCENT: i64 = 60;
+/// Largest deviation from the clean trajectory, in parts per million (50%).
+const MAX_DEVIATION_PPM: i64 = 500_000;
+
+impl Noise {
+    /// Create noise with a standard deviation of about `percent` percent, from `seed`.
+    pub fn new(seed: u64, percent: u64) -> Self {
+        // The sum of four uniform draws in [-a, a] has a standard deviation of about 1.15 a, and the autoregression
+        // widens it by 1 / sqrt(1 - 0.6^2) = 1.25, so a = percent / 1.44 (in parts per million, percent x 6944).
+        let amplitude_ppm = i64::try_from(percent.saturating_mul(6_944)).unwrap_or(i64::MAX / 8);
+        Self {
+            state: seed.max(1),
+            amplitude_ppm,
+            deviation_ppm: 0,
+        }
+    }
+
+    /// xorshift64*
+    fn next_u64(&mut self) -> u64 {
+        self.state ^= self.state >> 12;
+        self.state ^= self.state << 25;
+        self.state ^= self.state >> 27;
+        self.state.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+
+    fn draw(&mut self) -> i64 {
+        if self.amplitude_ppm == 0 {
+            return 0;
+        }
+        let span = u64::try_from(2 * self.amplitude_ppm + 1).unwrap_or(1);
+        let uniform = i64::try_from(self.next_u64() % span).unwrap_or(0);
+        uniform - self.amplitude_ppm
+    }
+
+    /// The base fee for the block after one with base fee `parent`, given the clean trajectory's next value.
+    pub fn apply(&mut self, parent: u64, clean_next: u64) -> u64 {
+        let innovation: i64 = (0..4).map(|_| self.draw()).sum::<i64>() / 2;
+        self.deviation_ppm =
+            (self.deviation_ppm * PERSISTENCE_PERCENT / 100 + innovation).clamp(-MAX_DEVIATION_PPM, MAX_DEVIATION_PPM);
+        let factor = u128::try_from(1_000_000 + self.deviation_ppm).unwrap_or(1_000_000);
+        let noisy = u64::try_from(u128::from(clean_next) * factor / 1_000_000).unwrap_or(clean_next);
+        noisy.clamp(min_next_base_fee(parent), max_next_base_fee(parent)).max(1)
     }
 }
 
@@ -96,15 +165,17 @@ pub fn build_segments(levels: &[u64], floor: u64, hold_up: u64, hold_down: u64) 
 #[derive(Debug)]
 pub struct Scenario {
     segments: Vec<Segment>,
+    speed_percent: u64,
     index: usize,
     held: u64,
 }
 
 impl Scenario {
-    /// Create a scenario over `segments`.
-    pub fn new(segments: Vec<Segment>) -> Self {
+    /// Create a scenario over `segments`, moving at `speed_percent` percent of the protocol limit between levels.
+    pub fn new(segments: Vec<Segment>, speed_percent: u64) -> Self {
         Self {
             segments,
+            speed_percent,
             index: 0,
             held: 0,
         }
@@ -136,7 +207,7 @@ impl Scenario {
                 Phase::Down
             };
             return Some(Step {
-                next_base_fee: next_base_fee(observed, segment.target),
+                next_base_fee: next_base_fee_at(observed, segment.target, self.speed_percent),
                 target: segment.target,
                 phase,
                 segment: self.index,
@@ -176,6 +247,44 @@ mod tests {
     }
 
     #[test]
+    fn no_noise_leaves_the_trajectory_alone() {
+        let mut noise = Noise::new(1, 0);
+        assert_eq!(noise.apply(1_000, 1_100), 1_100);
+        assert_eq!(noise.apply(1_100, 1_200), 1_200);
+    }
+
+    #[test]
+    fn noise_never_leaves_the_protocol_bounds_and_is_reproducible() {
+        let run = |seed: u64| -> Vec<u64> {
+            let mut noise = Noise::new(seed, 10);
+            let mut parent: u64 = 10_000_000;
+            let mut fees = Vec::new();
+            for _ in 0..2_000 {
+                let next = noise.apply(parent, max_next_base_fee(parent));
+                assert!(next <= max_next_base_fee(parent));
+                assert!(next >= min_next_base_fee(parent));
+                fees.push(next);
+                parent = next.clamp(1_000_000, 1_000_000_000);
+            }
+            fees
+        };
+        assert_eq!(run(7), run(7));
+        assert_ne!(run(7), run(8));
+    }
+
+    #[test]
+    fn noise_wanders_around_the_trajectory() {
+        let mut noise = Noise::new(3, 10);
+        let ratios: Vec<f64> = (0..5_000)
+            .map(|_| noise.apply(1_000_000, 1_000_000) as f64 / 1_000_000.0)
+            .collect();
+        let mean = ratios.iter().sum::<f64>() / ratios.len() as f64;
+        let spread = ratios.iter().map(|r| (r - mean).abs()).fold(0.0, f64::max);
+        assert!((mean - 1.0).abs() < 0.03, "mean {mean}");
+        assert!(spread > 0.1, "spread {spread}");
+    }
+
+    #[test]
     fn segments_go_up_through_the_levels_and_back_to_the_floor() {
         let segments = build_segments(&[10, 20, 30], 1, 5, 0);
         let targets: Vec<u64> = segments.iter().map(|s| s.target).collect();
@@ -186,7 +295,7 @@ mod tests {
 
     #[test]
     fn scenario_holds_each_level_for_the_requested_blocks() {
-        let mut scenario = Scenario::new(build_segments(&[16, 32], 8, 3, 0));
+        let mut scenario = Scenario::new(build_segments(&[16, 32], 8, 3, 0), 100);
         let mut observed: u64 = 8;
         let mut trace: Vec<(Phase, u64)> = Vec::new();
         while let Some(step) = scenario.step(observed) {

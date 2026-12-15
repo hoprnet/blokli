@@ -74,6 +74,10 @@ const OUTCOMES = [
   ["failed", "--failed", "failed, reverted or error"],
 ];
 function laneKey(p) {
+  const name = laneName(p);
+  return p.sent_without_estimate ? `${name} · no estimate` : name;
+}
+function laneName(p) {
   const k = outcomeKey(p.outcome);
   if (k === "rejected") return `rejected: ${p.reject_code || "unknown"}`;
   if (k === "timeout") return `timeout: ${p.unmined_reason || "no diagnosis"}`;
@@ -226,12 +230,6 @@ function chart({ meta, blocks, probes }) {
     svg.append(el("path", { d: `M${top.join("L")}L${low.join("L")}Z`, fill: css("--paid"), "fill-opacity": 0.28, stroke: "none" }));
   }
   path(paid.map((q) => [q.t, q.v]), "--paid", 1.4);
-  const marker = paid.length > 400 ? paid.filter((_, i) => i % Math.ceil(paid.length / 400) === 0) : paid;
-  for (const q of marker) {
-    const x = X(q.t), y = Y(q.v);
-    svg.append(el("path", { d: `M${x} ${y - 4.5}L${x + 4.5} ${y}L${x} ${y + 4.5}L${x - 4.5} ${y}Z`, fill: css("--paid"), stroke: css("--bg"), "stroke-width": 0.8 }));
-  }
-
   for (const p of probes) {
     const k = outcomeKey(p.outcome);
     if ((k !== "rejected" && k !== "timeout") || !(p.max_fee > 0)) continue;

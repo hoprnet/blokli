@@ -17,14 +17,17 @@ use std::{
 
 use anyhow::{Result, bail};
 use clap::Parser;
-use tokio::{sync::watch, time};
+use tokio::{
+    sync::{Mutex, watch},
+    time,
+};
 
 use crate::{
     blokli::Blokli,
     output::{BlockRow, Meta, Output, Row},
     probe::{ChainView, ProbeContext, elapsed_ms},
     rpc::Rpc,
-    schedule::{Phase, Scenario, build_segments},
+    schedule::{Noise, Phase, Scenario, build_segments},
 };
 
 /// Drive the base fee of an anvil node through a ramp and record how blokli handles transactions.
@@ -65,6 +68,20 @@ struct Args {
     /// 10 blocks, so this must be above 10 for transactions sent before the run to drop out of it
     #[arg(long, default_value_t = 12)]
     warmup_blocks: u64,
+    /// When blokli has no estimate, sign with the last known one and send anyway, to see what the chain does with it
+    #[arg(long)]
+    send_without_estimate: bool,
+    /// Speed of the ramps between levels, in percent of the 12.5% per block limit. Below 100 the noise can make the
+    /// base fee fall during a climb
+    #[arg(long, default_value_t = 70)]
+    ramp_speed_percent: u64,
+    /// Noise on the base fee, as a standard deviation in percent around the clean ramp. The change between two blocks
+    /// stays within the 12.5% limit. 0 gives a smooth ramp
+    #[arg(long, default_value_t = 12)]
+    noise_percent: u64,
+    /// Seed of the noise, to repeat a run
+    #[arg(long, default_value_t = 1)]
+    seed: u64,
     /// Send a probe every this many blocks
     #[arg(long, default_value_t = 2)]
     probe_every_blocks: u64,
@@ -102,6 +119,12 @@ impl Args {
         if self.floor == 0 {
             bail!("the floor must be positive");
         }
+        if self.ramp_speed_percent == 0 || self.ramp_speed_percent > 100 {
+            bail!("ramp-speed-percent must be between 1 and 100");
+        }
+        if self.noise_percent > 40 {
+            bail!("noise-percent must be at most 40");
+        }
         if self.probe_every_blocks == 0 {
             bail!("probe-every-blocks must be at least 1");
         }
@@ -131,16 +154,17 @@ async fn drive_base_fee(
     start: Instant,
     views: watch::Sender<Option<ChainView>>,
 ) -> Result<()> {
-    let mut scenario = Scenario::new(build_segments(
-        &args.levels,
-        args.floor,
-        args.hold_blocks,
-        args.hold_blocks_down,
-    ));
+    let mut scenario = Scenario::new(
+        build_segments(&args.levels, args.floor, args.hold_blocks, args.hold_blocks_down),
+        args.ramp_speed_percent,
+    );
     let mut last_block: Option<u64> = None;
     let mut last_segment: Option<usize> = None;
     let mut first_block = true;
     let mut warmup_left = args.warmup_blocks;
+    let mut noise = Noise::new(args.seed, args.noise_percent);
+    // The trajectory the scenario follows. The base fee set on the chain is this one with noise on top.
+    let mut clean = args.floor;
     let poll = Duration::from_millis(args.poll_ms);
 
     loop {
@@ -160,8 +184,12 @@ async fn drive_base_fee(
             warmup_left -= 1;
             (args.floor, args.floor, Phase::Warmup, 0)
         } else {
-            match scenario.step(block.base_fee) {
-                Some(step) => (step.next_base_fee, step.target, step.phase, step.segment),
+            match scenario.step(clean) {
+                Some(step) => {
+                    clean = step.next_base_fee;
+                    let noisy = noise.apply(block.base_fee, clean);
+                    (noisy, step.target, step.phase, step.segment)
+                }
                 None => return Ok(()),
             }
         };
@@ -225,6 +253,10 @@ async fn main() -> Result<()> {
         hold_blocks: args.hold_blocks,
         hold_blocks_down: args.hold_blocks_down,
         warmup_blocks: args.warmup_blocks,
+        ramp_speed_percent: args.ramp_speed_percent,
+        noise_percent: args.noise_percent,
+        seed: args.seed,
+        send_without_estimate: args.send_without_estimate,
         probe_every_blocks: args.probe_every_blocks,
         gas_limit: args.gas_limit,
         fee_budget_wei: args.fee_budget_wei,
@@ -245,6 +277,8 @@ async fn main() -> Result<()> {
             every_blocks: args.probe_every_blocks,
             drain: Duration::from_secs(args.drain_secs),
             poll: Duration::from_secs(1),
+            send_without_estimate: args.send_without_estimate,
+            last_fees: Mutex::new(None),
         }),
         views_rx,
     ));

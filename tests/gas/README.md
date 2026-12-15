@@ -6,6 +6,10 @@ Shows what blokli's fee estimator recommends, and which transactions are include
 
 1. Starts the `bloklid-anvil` image with a chosen gas fee policy (`config/api-<name>.toml`) and a fixed block time.
 2. Drives the base fee of the node with `anvil_setNextBlockBaseFeePerGas`. On every block the next base fee is set at most 12.5% away from the one just mined, as the protocol allows. The run starts at a floor of 20 wei, climbs through the levels, holds each one, and falls back to the floor.
+
+The base fee is not smooth. The scenario follows a clean ramp at `--ramp-speed-percent` of the 12.5% limit (70 by default), and the base fee actually set is that ramp times a correlated random factor with a standard deviation of `--noise-percent` (12 by default). Each step is still clamped to the protocol limit, so the base fee can fall during a climb and wanders around the level during a hold. The generator is seeded (`--seed`), so a run can be repeated. Use `--noise-percent 0 --ramp-speed-percent 100` for the smooth ramp.
+
+At 70% speed the climb from 20 wei to 10M wei takes about 165 blocks instead of 111, and the later climbs are longer in the same proportion. Before the scenario, the harness waits `--warmup-blocks` (12) blocks at the floor without probes, because blokli's tip estimate looks at the last 10 blocks and would otherwise still contain transactions from the image's contract deployment.
 3. Sends a probe (a native transfer of 1 wei) through blokli every few blocks. A probe is signed with the fees from blokli's own `chainInfo` estimate and submitted with `sendTransactionAsync`. Each probe uses its own funded account, so a stuck probe never blocks the nonces of the next one.
 4. Follows every probe until blokli reports a final status, and writes one JSON line per block and per probe.
 
@@ -27,6 +31,8 @@ Holds and ramps are counted in blocks, so a shorter block time shortens the run 
 The image is published for amd64 only, so on an arm64 host it runs under emulation. Set `BLOKLI_ANVIL_IMAGE` to use another image.
 
 Run `cargo run -p blokli-gas-soak -- --help` for all options of the driver (levels, floor, hold length, probe cadence, fee budget).
+
+`--send-without-estimate` signs probes with the last known estimate, and sends them, when blokli has none. It shows what the chain does with a transaction priced below the base fee (`FEE_TOO_LOW`), and from which base fee on.
 
 ## Gas policy configurations
 
