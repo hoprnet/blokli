@@ -128,7 +128,7 @@ function render(data) {
   cards(data); chart(data); levels(data); checks(data);
 }
 
-function cards({ probes }) {
+function cards({ probes, summary }) {
   const counts = {};
   for (const p of probes) counts[outcomeKey(p.outcome)] = (counts[outcomeKey(p.outcome)] || 0) + 1;
   const box = document.getElementById("cards");
@@ -139,7 +139,8 @@ function cards({ probes }) {
     d.innerHTML = `<b${color ? ` style="color:var(${color})"` : ""}>${value}</b><span>${label}</span>`;
     box.append(d);
   };
-  add(probes.length, "probes");
+  add(summary ? summary.probes_sent : probes.length, "transactions through blokli's estimate");
+  if (summary) add(summary.traffic_sent, `outside blokli's estimate (${summary.traffic_per_probe.toFixed(1)} per probe)`);
   for (const [key, color, label] of OUTCOMES) if (counts[key]) add(counts[key], label, color);
 }
 
