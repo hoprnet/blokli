@@ -9,14 +9,14 @@
     --bg: #ffffff; --fg: #1c1f24; --muted: #667085; --grid: #e4e7ec; --panel: #f7f8fa;
     --base: #1f2933; --est: #2563eb; --tip: #93a4bd; --target: #98a2b3;
     --confirmed: #1b9e77; --rejected: #d95f02; --timeout: #7570b3; --pending: #e6ab02;
-    --noestimate: #667085; --failed: #e7298a;
+    --noestimate: #667085; --failed: #e7298a; --paid: #c026d3;
   }
   @media (prefers-color-scheme: dark) {
     :root {
       --bg: #14171c; --fg: #e6e9ee; --muted: #98a2b3; --grid: #2a303a; --panel: #1b1f26;
       --base: #e6e9ee; --est: #6ea0ff; --tip: #66758f; --target: #566074;
       --confirmed: #35c79a; --rejected: #ff8a3d; --timeout: #a39bd9; --pending: #f2c94c;
-      --noestimate: #98a2b3; --failed: #ff6bb0;
+      --noestimate: #98a2b3; --failed: #ff6bb0; --paid: #e879f9;
     }
   }
   body { margin: 0; padding: 24px; background: var(--bg); color: var(--fg);
@@ -130,97 +130,139 @@ function cards({ probes }) {
 }
 
 function chart({ meta, blocks, probes }) {
-  const W = 1100, H = 460, m = { l: 74, r: 16, t: 12, b: 38 };
+  const W = 1100, L = 80, R = 16;
+  const mainTop = 28, mainH = 340, laneH = 20;
+  const present = new Set(probes.map((p) => outcomeKey(p.outcome)));
+  const lanes = OUTCOMES.filter(([k]) => present.has(k) || k === "confirmed");
+  const lanesTop = mainTop + mainH + 34;
+  const H = lanesTop + lanes.length * laneH + 34;
   const svg = document.getElementById("svg");
   svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
   svg.replaceChildren();
+
   const xs = blocks.map((b) => b.t_ms / 60000);
   const xMax = Math.max(...xs, 1);
+  const paid = probes.filter((p) => p.effective_gas_price > 0 && p.included_after_ms != null)
+    .map((p) => ({ p, t: (p.t_send_ms + p.included_after_ms) / 60000, v: p.effective_gas_price }))
+    .sort((a, b) => a.t - b.t);
   const vals = [];
   for (const b of blocks) for (const v of [b.base_fee, b.est_max_fee, b.est_tip]) if (v > 0) vals.push(v);
-  for (const p of probes) if (p.max_fee > 0) vals.push(p.max_fee);
+  for (const q of paid) vals.push(q.v);
   const lo = Math.pow(10, Math.floor(Math.log10(Math.min(...vals, 1e6))));
   const hi = Math.pow(10, Math.ceil(Math.log10(Math.max(...vals, 1e7))));
-  const X = (t) => m.l + (t / xMax) * (W - m.l - m.r);
-  const Y = (v) => m.t + (1 - (Math.log10(Math.max(v, lo)) - Math.log10(lo)) / (Math.log10(hi) - Math.log10(lo))) * (H - m.t - m.b);
+  const X = (t) => L + (t / xMax) * (W - L - R);
+  const Y = (v) => mainTop + (1 - (Math.log10(Math.max(v, lo)) - Math.log10(lo)) / (Math.log10(hi) - Math.log10(lo))) * mainH;
+  const bottom = mainTop + mainH;
+  const blockW = (W - L - R) / Math.max(blocks.length, 1);
 
+  // Background: spans where blokli had no estimate, and held levels.
+  const spans = (test) => {
+    const out = []; let start = null;
+    blocks.forEach((b, i) => {
+      if (test(b)) { if (start === null) start = i; } else if (start !== null) { out.push([start, i - 1]); start = null; }
+    });
+    if (start !== null) out.push([start, blocks.length - 1]);
+    return out;
+  };
+  for (const [a, z] of spans((b) => !(b.est_max_fee > 0))) {
+    const x = X(xs[a]) - blockW / 2, w = X(xs[z]) - X(xs[a]) + blockW;
+    svg.append(el("rect", { x, y: mainTop, width: w, height: mainH, fill: css("--rejected"), "fill-opacity": 0.12 }));
+  }
+  for (const [a, z] of spans((b) => b.phase === "hold")) {
+    const x = X(xs[a]) - blockW / 2, w = X(xs[z]) - X(xs[a]) + blockW;
+    svg.append(el("rect", { x, y: mainTop, width: w, height: mainH, fill: css("--fg"), "fill-opacity": 0.05 }));
+    if (w > 46) svg.append(el("text", { x: x + w / 2, y: mainTop - 9, "text-anchor": "middle" }, `hold ${fmtWei(blocks[a].target)}`));
+  }
+
+  // Axes.
   for (let e = Math.log10(lo); e <= Math.log10(hi); e++) {
     const y = Y(Math.pow(10, e));
-    svg.append(el("line", { x1: m.l, x2: W - m.r, y1: y, y2: y, stroke: css("--grid") }));
-    svg.append(el("text", { x: m.l - 8, y: y + 4, "text-anchor": "end" }, fmtWei(Math.pow(10, e))));
+    svg.append(el("line", { x1: L, x2: W - R, y1: y, y2: y, stroke: css("--grid") }));
+    svg.append(el("text", { x: L - 8, y: y + 4, "text-anchor": "end" }, fmtWei(Math.pow(10, e))));
   }
   const step = xMax > 120 ? 30 : xMax > 40 ? 10 : xMax > 10 ? 5 : 1;
   for (let t = 0; t <= xMax; t += step) {
-    svg.append(el("line", { x1: X(t), x2: X(t), y1: m.t, y2: H - m.b, stroke: css("--grid") }));
-    svg.append(el("text", { x: X(t), y: H - m.b + 16, "text-anchor": "middle" }, `${t} min`));
+    svg.append(el("line", { x1: X(t), x2: X(t), y1: mainTop, y2: lanesTop + lanes.length * laneH, stroke: css("--grid"), "stroke-opacity": 0.6 }));
+    svg.append(el("text", { x: X(t), y: H - 10, "text-anchor": "middle" }, `${t} min`));
+  }
+  svg.append(el("text", { x: 14, y: mainTop + mainH / 2, transform: `rotate(-90 14 ${mainTop + mainH / 2})`, "text-anchor": "middle" }, "fee per gas (log scale)"));
+
+  // Lines.
+  const path = (pts, color, width, dash) => {
+    let d = "", pen = false;
+    for (const pt of pts) {
+      if (pt[1] > 0) { d += `${pen ? "L" : "M"}${X(pt[0]).toFixed(1)} ${Y(pt[1]).toFixed(1)}`; pen = true; } else pen = false;
+    }
+    if (d) svg.append(el("path", { d, fill: "none", stroke: css(color), "stroke-width": width, "stroke-dasharray": dash || "", "stroke-linejoin": "round" }));
+  };
+  const series = (key) => blocks.map((b, i) => [xs[i], b[key]]);
+  path(series("target"), "--target", 1.4, "6 4");
+  path(series("est_tip"), "--tip", 1.2);
+  path(series("est_max_fee"), "--est", 2.4);
+  path(series("base_fee"), "--base", 2.4);
+  path(paid.map((q) => [q.t, q.v]), "--paid", 1.4);
+  const marker = paid.length > 400 ? paid.filter((_, i) => i % Math.ceil(paid.length / 400) === 0) : paid;
+  for (const q of marker) {
+    const x = X(q.t), y = Y(q.v);
+    svg.append(el("path", { d: `M${x} ${y - 4.5}L${x + 4.5} ${y}L${x} ${y + 4.5}L${x - 4.5} ${y}Z`, fill: css("--paid"), stroke: css("--bg"), "stroke-width": 0.8 }));
   }
 
-  const line = (key, color, width, dash) => {
-    let d = "", pen = false;
-    blocks.forEach((b, i) => {
-      const v = b[key];
-      if (v > 0) { d += `${pen ? "L" : "M"}${X(xs[i]).toFixed(1)} ${Y(v).toFixed(1)}`; pen = true; } else pen = false;
-    });
-    if (d) svg.append(el("path", { d, fill: "none", stroke: css(color), "stroke-width": width, "stroke-dasharray": dash || "" }));
-  };
-  line("target", "--target", 1.2, "5 4");
-  line("est_tip", "--tip", 1.2);
-  line("est_max_fee", "--est", 2);
-  line("base_fee", "--base", 2);
-
-  const bottom = H - m.b;
-  const probeXY = probes.map((p) => {
-    const x = X(p.t_send_ms / 60000);
-    return p.outcome === "no_estimate" ? [x, bottom - 6] : [x, Y(p.max_fee || lo)];
-  });
-  probes.forEach((p, i) => {
-    const [x, y] = probeXY[i];
-    const color = css(OUTCOMES.find((o) => o[0] === outcomeKey(p.outcome))[1]);
-    if (p.outcome === "no_estimate") {
-      svg.append(el("path", { d: `M${x - 3} ${y - 3}L${x + 3} ${y + 3}M${x + 3} ${y - 3}L${x - 3} ${y + 3}`, stroke: color, "stroke-width": 1.5 }));
-    } else {
-      svg.append(el("circle", { cx: x, cy: y, r: 3.6, fill: color, "fill-opacity": 0.85, stroke: css("--bg"), "stroke-width": 0.8 }));
+  // Outcome lanes.
+  svg.append(el("text", { x: L, y: lanesTop - 10 }, "Probes by outcome, at the time they were sent"));
+  lanes.forEach(([key, color, label], i) => {
+    const y = lanesTop + i * laneH + laneH / 2;
+    svg.append(el("line", { x1: L, x2: W - R, y1: y, y2: y, stroke: css("--grid") }));
+    svg.append(el("text", { x: L - 8, y: y + 4, "text-anchor": "end" }, key.replaceAll("_", " ")));
+    for (const p of probes) {
+      if (outcomeKey(p.outcome) !== key) continue;
+      svg.append(el("circle", { cx: X(p.t_send_ms / 60000), cy: y, r: 3.8, fill: css(color), "fill-opacity": 0.9 }));
     }
   });
 
+  // Legend.
   const legend = document.getElementById("legend");
-  legend.replaceChildren();
-  const lines = [["--base", "base fee"], ["--est", "blokli max fee estimate"], ["--tip", "blokli tip estimate"], ["--target", "target base fee"]];
-  legend.innerHTML = lines.map(([c, t]) => `<span><i style="border-color:var(${c})"></i>${t}</span>`).join("") +
-    OUTCOMES.map(([, c, t]) => `<span><em style="background:var(${c})"></em>${t}</span>`).join("");
+  const swatch = (color, text, dash) => `<span><i style="border-color:var(${color});${dash ? "border-top-style:dashed" : ""}"></i>${text}</span>`;
+  legend.innerHTML = swatch("--base", "base fee") + swatch("--est", "blokli max fee estimate") + swatch("--tip", "blokli tip estimate") +
+    swatch("--paid", "price paid per gas (confirmed probes)") + swatch("--target", "target base fee", true) +
+    `<span><em style="background:var(--rejected);opacity:.35;border-radius:2px"></em>no blokli estimate</span>` +
+    OUTCOMES.filter(([k]) => present.has(k)).map(([, c, t]) => `<span><em style="background:var(${c})"></em>${t}</span>`).join("");
 
-  const tip = document.getElementById("tip");
-  const holder = document.getElementById("chart");
+  // Hover: a guide line, the block under it and the probe sent closest to it.
+  const guide = el("line", { y1: mainTop, y2: lanesTop + lanes.length * laneH, stroke: css("--fg"), "stroke-opacity": 0.4, visibility: "hidden" });
+  svg.append(guide);
+  const tip = document.getElementById("tip"), holder = document.getElementById("chart");
   svg.onmousemove = (ev) => {
     const r = svg.getBoundingClientRect();
-    const sx = ((ev.clientX - r.left) / r.width) * W, sy = ((ev.clientY - r.top) / r.height) * H;
-    let best = -1, bd = 10;
-    probeXY.forEach(([x, y], i) => { const d = Math.hypot(x - sx, y - sy); if (d < bd) { bd = d; best = i; } });
-    let text;
-    if (best >= 0) {
-      const p = probes[best];
-      text = `probe ${p.id}: ${p.outcome}${p.reject_code ? ` (${p.reject_code})` : ""}\n` +
-        `sent at block ${p.block_at_send}, base fee ${fmtWei(p.base_fee_at_send)}\n` +
-        `max fee ${p.max_fee ? fmtWei(p.max_fee) : "none"}, tip ${p.tip != null ? fmtWei(p.tip) : "none"}\n` +
-        (p.block_included != null ? `included in block ${p.block_included} (+${p.block_included - p.block_at_send}), ` +
-          `paid ${fmtXdai(p.fee_paid_wei)}${p.exceeds_fee_budget ? " (over budget)" : ""}\n` : "") +
-        (p.unmined_reason ? `unmined: ${p.unmined_reason}\n` : "") +
-        (p.reject_message ? `${p.reject_message.slice(0, 90)}` : "");
-    } else {
-      const t = ((sx - m.l) / (W - m.l - m.r)) * xMax;
-      let i = xs.findIndex((x) => x >= t); if (i < 0) i = xs.length - 1;
-      const b = blocks[i];
-      if (!b) return;
-      text = `block ${b.block} (${b.phase}, ${(b.t_ms / 60000).toFixed(1)} min)\nbase fee ${fmtWei(b.base_fee)}\n` +
-        `estimate ${b.est_max_fee ? fmtWei(b.est_max_fee) : "none"}, tip ${b.est_tip != null ? fmtWei(b.est_tip) : "none"}\ntarget ${fmtWei(b.target)}`;
+    const sx = ((ev.clientX - r.left) / r.width) * W;
+    if (sx < L || sx > W - R) { svg.onmouseleave(); return; }
+    const t = ((sx - L) / (W - L - R)) * xMax;
+    let bi = xs.findIndex((x) => x >= t); if (bi < 0) bi = xs.length - 1;
+    if (bi > 0 && t - xs[bi - 1] < xs[bi] - t) bi--;
+    const b = blocks[bi];
+    let pi = -1, pd = Infinity;
+    probes.forEach((p, i) => { const d = Math.abs(p.t_send_ms / 60000 - t); if (d < pd) { pd = d; pi = i; } });
+    const p = pi >= 0 && pd * 60000 < Math.max(2.5 * (meta.block_time_ms || 1000), 2000) ? probes[pi] : null;
+    let text = `block ${b.block}  ${b.phase}  ${(b.t_ms / 60000).toFixed(1)} min\nbase fee   ${fmtWei(b.base_fee)}\n` +
+      `estimate   ${b.est_max_fee ? fmtWei(b.est_max_fee) : "none"}   tip ${b.est_tip != null ? fmtWei(b.est_tip) : "none"}\ntarget     ${fmtWei(b.target)}`;
+    if (p) {
+      text += `\n\nprobe ${p.id} (block ${p.block_at_send}): ${p.outcome}${p.reject_code ? ` (${p.reject_code})` : ""}\n` +
+        `signed with max fee ${p.max_fee ? fmtWei(p.max_fee) : "none"}, tip ${p.tip != null ? fmtWei(p.tip) : "none"}`;
+      if (p.block_included != null) {
+        text += `\nincluded in block ${p.block_included} (+${p.block_included - p.block_at_send})\n` +
+          `paid ${fmtWei(p.effective_gas_price)} per gas = ${fmtXdai(p.fee_paid_wei)}${p.exceeds_fee_budget ? " (over budget)" : ""}`;
+      }
+      if (p.unmined_reason) text += `\nunmined: ${p.unmined_reason}`;
+      if (p.reject_message) text += `\n${p.reject_message.slice(0, 80)}`;
     }
+    guide.setAttribute("x1", X(xs[bi])); guide.setAttribute("x2", X(xs[bi])); guide.setAttribute("visibility", "visible");
     tip.textContent = text;
     tip.style.display = "block";
     const hr = holder.getBoundingClientRect();
-    tip.style.left = `${Math.min(ev.clientX - hr.left + 14, hr.width - 280)}px`;
-    tip.style.top = `${ev.clientY - hr.top + 14}px`;
+    const left = ev.clientX - hr.left + 16;
+    tip.style.left = `${left > hr.width - 330 ? left - 350 : left}px`;
+    tip.style.top = `${Math.max(ev.clientY - hr.top - 20, 0)}px`;
   };
-  svg.onmouseleave = () => { tip.style.display = "none"; };
+  svg.onmouseleave = () => { tip.style.display = "none"; guide.setAttribute("visibility", "hidden"); };
 }
 
 function levels({ meta, blocks, probes }) {
