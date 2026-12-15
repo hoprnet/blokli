@@ -152,16 +152,18 @@ function chart({ meta, blocks, probes }) {
     .sort((a, b) => order.indexOf(a[1]) - order.indexOf(b[1]) || a[0].localeCompare(b[0]))
     .map(([name, key]) => [name, key, OUTCOMES.find((o) => o[0] === key)[1]]);
   const lanesTop = mainTop + mainH + 34;
-  const H = lanesTop + lanes.length * laneH + 34;
+  const H = lanesTop + lanes.length * laneH + 48;
   const svg = document.getElementById("svg");
   svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
   svg.replaceChildren();
 
-  const xs = blocks.map((b) => b.t_ms / 60000);
+  // The x axis counts blocks since the first block of the run.
+  const b0 = blocks.length ? blocks[0].block : 0;
+  const xs = blocks.map((b) => b.block - b0);
   const xMax = Math.max(...xs, 1);
   const baseAt = new Map(blocks.map((b) => [b.block, b.base_fee]));
   const paid = probes.filter((p) => p.effective_gas_price > 0 && p.included_after_ms != null)
-    .map((p) => ({ p, t: (p.t_send_ms + p.included_after_ms) / 60000, v: p.effective_gas_price, base: baseAt.get(p.block_included) }))
+    .map((p) => ({ p, t: p.block_included - b0, v: p.effective_gas_price, base: baseAt.get(p.block_included) }))
     .sort((a, b) => a.t - b.t);
   const vals = [];
   for (const b of blocks) for (const v of [b.base_fee, b.est_max_fee, b.est_tip]) if (v > 0) vals.push(v);
@@ -203,11 +205,12 @@ function chart({ meta, blocks, probes }) {
     svg.append(el("line", { x1: L, x2: W - R, y1: y, y2: y, stroke: css("--grid") }));
     svg.append(el("text", { x: L - 8, y: y + 4, "text-anchor": "end" }, fmtWei(Math.pow(10, e))));
   }
-  const step = xMax > 120 ? 30 : xMax > 40 ? 10 : xMax > 10 ? 5 : 1;
+  const step = [1, 2, 5, 10, 20, 50, 100, 200, 250, 500, 1000, 2000, 5000].find((n) => xMax / n <= 12) || 10000;
   for (let t = 0; t <= xMax; t += step) {
     svg.append(el("line", { x1: X(t), x2: X(t), y1: mainTop, y2: lanesTop + lanes.length * laneH, stroke: css("--grid"), "stroke-opacity": 0.6 }));
-    svg.append(el("text", { x: X(t), y: H - 10, "text-anchor": "middle" }, `${t} min`));
+    svg.append(el("text", { x: X(t), y: H - 10, "text-anchor": "middle" }, `${t}`));
   }
+  svg.append(el("text", { x: (L + W - R) / 2, y: H - 2, "text-anchor": "middle" }, "blocks since the start of the run"));
   svg.append(el("text", { x: 10, y: mainTop + mainH / 2, transform: `rotate(-90 10 ${mainTop + mainH / 2})`, "text-anchor": "middle" }, "fee per gas (log scale)"));
 
   // Lines.
@@ -233,7 +236,7 @@ function chart({ meta, blocks, probes }) {
   for (const p of probes) {
     const k = outcomeKey(p.outcome);
     if ((k !== "rejected" && k !== "timeout") || !(p.max_fee > 0)) continue;
-    const x = X(p.t_send_ms / 60000), y = Y(p.max_fee), c = css(k === "rejected" ? "--rejected" : "--timeout");
+    const x = X(p.block_at_send - b0), y = Y(p.max_fee), c = css(k === "rejected" ? "--rejected" : "--timeout");
     svg.append(el("path", { d: `M${x - 4} ${y - 4}L${x + 4} ${y + 4}M${x + 4} ${y - 4}L${x - 4} ${y + 4}`, stroke: c, "stroke-width": 2 }));
   }
 
@@ -245,7 +248,7 @@ function chart({ meta, blocks, probes }) {
     svg.append(el("text", { x: L + 4, y: lanesTop + i * laneH + 10 }, name));
     for (const p of probes) {
       if (laneKey(p) !== name) continue;
-      svg.append(el("circle", { cx: X(p.t_send_ms / 60000), cy: y, r: 3.8, fill: css(color), "fill-opacity": 0.9 }));
+      svg.append(el("circle", { cx: X(p.block_at_send - b0), cy: y, r: 3.8, fill: css(color), "fill-opacity": 0.9 }));
     }
   });
 
@@ -271,9 +274,9 @@ function chart({ meta, blocks, probes }) {
     if (bi > 0 && t - xs[bi - 1] < xs[bi] - t) bi--;
     const b = blocks[bi];
     let pi = -1, pd = Infinity;
-    probes.forEach((p, i) => { const d = Math.abs(p.t_send_ms / 60000 - t); if (d < pd) { pd = d; pi = i; } });
-    const p = pi >= 0 && pd * 60000 < Math.max(2.5 * (meta.block_time_ms || 1000), 2000) ? probes[pi] : null;
-    let text = `block ${b.block}  ${b.phase}  ${(b.t_ms / 60000).toFixed(1)} min\nbase fee   ${fmtWei(b.base_fee)}\n` +
+    probes.forEach((p, i) => { const d = Math.abs(p.block_at_send - b0 - t); if (d < pd) { pd = d; pi = i; } });
+    const p = pi >= 0 && pd <= 1.5 ? probes[pi] : null;
+    let text = `block ${b.block}  (${b.block - b0} since start)  ${b.phase}\nbase fee   ${fmtWei(b.base_fee)}\n` +
       `estimate   ${b.est_max_fee ? fmtWei(b.est_max_fee) : "none"}   tip ${b.est_tip != null ? fmtWei(b.est_tip) : "none"}\ntarget     ${fmtWei(b.target)}`;
     if (p) {
       text += `\n\nprobe ${p.id} (block ${p.block_at_send}): ${p.outcome}${p.reject_code ? ` (${p.reject_code})` : ""}\n` +
