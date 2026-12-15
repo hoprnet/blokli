@@ -73,6 +73,14 @@ const OUTCOMES = [
   ["no_estimate", "--noestimate", "no fee estimate, nothing sent"],
   ["failed", "--failed", "failed, reverted or error"],
 ];
+function laneKey(p) {
+  const k = outcomeKey(p.outcome);
+  if (k === "rejected") return `rejected: ${p.reject_code || "unknown"}`;
+  if (k === "timeout") return `timeout: ${p.unmined_reason || "no diagnosis"}`;
+  if (k === "failed") return `${p.outcome}${p.reject_code ? `: ${p.reject_code}` : ""}`;
+  if (k === "no_estimate") return "no estimate (fee ceiling below base fee)";
+  return k.replaceAll("_", " ");
+}
 const css = (name) => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
 const outcomeKey = (o) => (OUTCOMES.some((x) => x[0] === o) ? o : "failed");
 
@@ -130,10 +138,15 @@ function cards({ probes }) {
 }
 
 function chart({ meta, blocks, probes }) {
-  const W = 1100, L = 80, R = 16;
+  const W = 1100, L = 230, R = 16;
   const mainTop = 28, mainH = 340, laneH = 20;
   const present = new Set(probes.map((p) => outcomeKey(p.outcome)));
-  const lanes = OUTCOMES.filter(([k]) => present.has(k) || k === "confirmed");
+  const order = OUTCOMES.map((o) => o[0]);
+  const laneMap = new Map([["confirmed", "confirmed"]]);
+  for (const p of probes) laneMap.set(laneKey(p), outcomeKey(p.outcome));
+  const lanes = [...laneMap.entries()]
+    .sort((a, b) => order.indexOf(a[1]) - order.indexOf(b[1]) || a[0].localeCompare(b[0]))
+    .map(([name, key]) => [name, key, OUTCOMES.find((o) => o[0] === key)[1]]);
   const lanesTop = mainTop + mainH + 34;
   const H = lanesTop + lanes.length * laneH + 34;
   const svg = document.getElementById("svg");
@@ -207,14 +220,21 @@ function chart({ meta, blocks, probes }) {
     svg.append(el("path", { d: `M${x} ${y - 4.5}L${x + 4.5} ${y}L${x} ${y + 4.5}L${x - 4.5} ${y}Z`, fill: css("--paid"), stroke: css("--bg"), "stroke-width": 0.8 }));
   }
 
+  for (const p of probes) {
+    const k = outcomeKey(p.outcome);
+    if ((k !== "rejected" && k !== "timeout") || !(p.max_fee > 0)) continue;
+    const x = X(p.t_send_ms / 60000), y = Y(p.max_fee), c = css(k === "rejected" ? "--rejected" : "--timeout");
+    svg.append(el("path", { d: `M${x - 4} ${y - 4}L${x + 4} ${y + 4}M${x + 4} ${y - 4}L${x - 4} ${y + 4}`, stroke: c, "stroke-width": 2 }));
+  }
+
   // Outcome lanes.
-  svg.append(el("text", { x: L, y: lanesTop - 10 }, "Probes by outcome, at the time they were sent"));
-  lanes.forEach(([key, color, label], i) => {
+  svg.append(el("text", { x: L, y: lanesTop - 10 }, "Probes by outcome and reason, at the time they were sent"));
+  lanes.forEach(([name, , color], i) => {
     const y = lanesTop + i * laneH + laneH / 2;
     svg.append(el("line", { x1: L, x2: W - R, y1: y, y2: y, stroke: css("--grid") }));
-    svg.append(el("text", { x: L - 8, y: y + 4, "text-anchor": "end" }, key.replaceAll("_", " ")));
+    svg.append(el("text", { x: L - 8, y: y + 4, "text-anchor": "end" }, name));
     for (const p of probes) {
-      if (outcomeKey(p.outcome) !== key) continue;
+      if (laneKey(p) !== name) continue;
       svg.append(el("circle", { cx: X(p.t_send_ms / 60000), cy: y, r: 3.8, fill: css(color), "fill-opacity": 0.9 }));
     }
   });
@@ -225,6 +245,7 @@ function chart({ meta, blocks, probes }) {
   legend.innerHTML = swatch("--base", "base fee") + swatch("--est", "blokli max fee estimate") + swatch("--tip", "blokli tip estimate") +
     swatch("--paid", "price paid per gas (confirmed probes)") + swatch("--target", "target base fee", true) +
     `<span><em style="background:var(--rejected);opacity:.35;border-radius:2px"></em>no blokli estimate</span>` +
+    `<span><b style="color:var(--rejected)">×</b> refused or unmined, at the max fee it was signed with</span>` +
     OUTCOMES.filter(([k]) => present.has(k)).map(([, c, t]) => `<span><em style="background:var(${c})"></em>${t}</span>`).join("");
 
   // Hover: a guide line, the block under it and the probe sent closest to it.
@@ -273,12 +294,13 @@ function levels({ meta, blocks, probes }) {
   const rows = [...segs.values()].sort((a, b) => a.segment - b.segment).map((s) => {
     const ps = probes.filter((p) => p.segment === s.segment);
     const n = (o) => ps.filter((p) => outcomeKey(p.outcome) === o).length;
-    const codes = {};
+    const codes = {}, unmined = {};
     ps.filter((p) => p.outcome === "rejected").forEach((p) => { codes[p.reject_code] = (codes[p.reject_code] || 0) + 1; });
+    ps.filter((p) => p.outcome === "timeout").forEach((p) => { const k = p.unmined_reason || "no diagnosis"; unmined[k] = (unmined[k] || 0) + 1; });
     const lat = ps.filter((p) => p.block_included != null).map((p) => p.block_included - p.block_at_send);
     const paid = ps.map((p) => p.fee_paid_wei).filter((v) => v != null);
     const over = ps.filter((p) => p.exceeds_fee_budget).length;
-    return { s, ps, n, codes, lat, paid, over, up: s.segment < nLevels };
+    return { s, ps, n, codes, unmined, lat, paid, over, up: s.segment < nLevels };
   });
   const t = document.getElementById("levels");
   t.innerHTML = "<tr><th>Segment</th><th>Probes</th><th>Confirmed</th><th>Rejected</th><th>Timeout</th><th>Pending at end</th>" +
@@ -286,10 +308,12 @@ function levels({ meta, blocks, probes }) {
     rows.map((r) => {
       const label = `${r.up ? "↑" : "↓"} ${fmtWei(r.s.target)}${r.up ? " (climb and hold)" : r.s.target <= (meta.floor_wei || 0) ? " (floor)" : ""}`;
       const rej = r.n("rejected");
-      const codes = Object.entries(r.codes).map(([c, k]) => `${c} ×${k}`).join(", ");
+      const list = (o) => Object.entries(o).map(([c, k]) => `${c} ×${k}`).join("<br>");
+      const codes = list(r.codes), why = list(r.unmined);
+      const detail = (txt) => (txt ? `<br><small>${txt}</small>` : "");
       const med = median(r.lat);
       return `<tr><td>${label}</td><td>${r.ps.length}</td><td class="${r.n("confirmed") ? "ok" : ""}">${r.n("confirmed")}</td>` +
-        `<td class="${rej ? "bad" : ""}" title="${codes}">${rej}</td><td>${r.n("timeout")}</td><td>${r.n("pending_at_end")}</td>` +
+        `<td class="${rej ? "bad" : ""}">${rej}${detail(codes)}</td><td>${r.n("timeout")}${detail(why)}</td><td>${r.n("pending_at_end")}</td>` +
         `<td>${r.n("no_estimate")}</td><td>${r.n("failed")}</td><td>${med == null ? "–" : med}</td>` +
         `<td>${r.lat.length ? Math.max(...r.lat) : "–"}</td><td>${r.paid.length ? fmtXdai(Math.max(...r.paid)) : "–"}</td>` +
         `<td class="${r.over ? "bad" : ""}">${r.over}</td></tr>`;
