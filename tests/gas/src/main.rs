@@ -27,7 +27,7 @@ use crate::{
     output::{BlockRow, Meta, Output, Row},
     probe::{ChainView, ProbeContext, elapsed_ms},
     rpc::Rpc,
-    schedule::{Noise, Phase, Scenario, build_segments},
+    schedule::{Noise, Phase, Scenario, Stalls, Step, build_segments},
 };
 
 /// Drive the base fee of an anvil node through a ramp and record how blokli handles transactions.
@@ -73,8 +73,12 @@ struct Args {
     send_without_estimate: bool,
     /// Speed of the ramps between levels, in percent of the 12.5% per block limit. Below 100 the noise can make the
     /// base fee fall during a climb
-    #[arg(long, default_value_t = 70)]
+    #[arg(long, default_value_t = 85)]
     ramp_speed_percent: u64,
+    /// Chance, in percent, that a block of a ramp starts a pause of 2 to 6 blocks during which the base fee stays
+    /// about flat. 0 for ramps without pauses
+    #[arg(long, default_value_t = 8)]
+    stall_percent: u64,
     /// Noise on the base fee, as a standard deviation in percent around the clean ramp. The change between two blocks
     /// stays within the 12.5% limit. 0 gives a smooth ramp
     #[arg(long, default_value_t = 12)]
@@ -122,6 +126,9 @@ impl Args {
         if self.ramp_speed_percent == 0 || self.ramp_speed_percent > 100 {
             bail!("ramp-speed-percent must be between 1 and 100");
         }
+        if self.stall_percent > 50 {
+            bail!("stall-percent must be at most 50");
+        }
         if self.noise_percent > 40 {
             bail!("noise-percent must be at most 40");
         }
@@ -165,6 +172,8 @@ async fn drive_base_fee(
     let mut noise = Noise::new(args.seed, args.noise_percent);
     // The trajectory the scenario follows. The base fee set on the chain is this one with noise on top.
     let mut clean = args.floor;
+    let mut stalls = Stalls::new(args.seed, args.stall_percent);
+    let mut last_step: Option<Step> = None;
     let poll = Duration::from_millis(args.poll_ms);
 
     loop {
@@ -184,14 +193,23 @@ async fn drive_base_fee(
             warmup_left -= 1;
             (args.floor, args.floor, Phase::Warmup, 0)
         } else {
-            match scenario.step(clean) {
-                Some(step) => {
-                    clean = step.next_base_fee;
-                    let noisy = noise.apply(block.base_fee, clean);
-                    (noisy, step.target, step.phase, step.segment)
-                }
-                None => return Ok(()),
-            }
+            // On a ramp the clean trajectory sometimes pauses for a few blocks.
+            let ramping = last_step.is_some_and(|step| matches!(step.phase, Phase::Up | Phase::Down));
+            let paused = ramping && stalls.pause();
+            let step = match last_step {
+                Some(previous) if paused => Step {
+                    next_base_fee: clean,
+                    ..previous
+                },
+                _ => match scenario.step(clean) {
+                    Some(step) => step,
+                    None => return Ok(()),
+                },
+            };
+            clean = step.next_base_fee;
+            last_step = Some(step);
+            let noisy = noise.apply(block.base_fee, clean, paused);
+            (noisy, step.target, step.phase, step.segment)
         };
         rpc.set_next_base_fee(next_base_fee).await?;
         if !matches!(phase, Phase::Reset | Phase::Warmup) {
@@ -253,6 +271,7 @@ async fn main() -> Result<()> {
         hold_blocks: args.hold_blocks,
         hold_blocks_down: args.hold_blocks_down,
         warmup_blocks: args.warmup_blocks,
+        stall_percent: args.stall_percent,
         ramp_speed_percent: args.ramp_speed_percent,
         noise_percent: args.noise_percent,
         seed: args.seed,

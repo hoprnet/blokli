@@ -128,13 +128,70 @@ impl Noise {
     }
 
     /// The base fee for the block after one with base fee `parent`, given the clean trajectory's next value.
-    pub fn apply(&mut self, parent: u64, clean_next: u64) -> u64 {
-        let innovation: i64 = (0..4).map(|_| self.draw()).sum::<i64>() / 2;
+    ///
+    /// When `calm` the noise is a quarter as strong, so the base fee settles near the trajectory.
+    pub fn apply(&mut self, parent: u64, clean_next: u64, calm: bool) -> u64 {
+        let mut innovation: i64 = (0..4).map(|_| self.draw()).sum::<i64>() / 2;
+        if calm {
+            innovation /= 4;
+        }
         self.deviation_ppm =
             (self.deviation_ppm * PERSISTENCE_PERCENT / 100 + innovation).clamp(-MAX_DEVIATION_PPM, MAX_DEVIATION_PPM);
         let factor = u128::try_from(1_000_000 + self.deviation_ppm).unwrap_or(1_000_000);
         let noisy = u64::try_from(u128::from(clean_next) * factor / 1_000_000).unwrap_or(clean_next);
         noisy.clamp(min_next_base_fee(parent), max_next_base_fee(parent)).max(1)
+    }
+}
+
+/// Pauses of a ramp: now and then the clean ramp stops for a few blocks, as the base fee does when demand is flat.
+#[derive(Debug)]
+pub struct Stalls {
+    state: u64,
+    /// Chance, in percent, that a ramp block starts a pause
+    percent: u64,
+    /// Blocks left in the current pause
+    remaining: u64,
+    /// Whether the block after a pause is still to come, which never starts a pause
+    cooling: bool,
+}
+
+/// Longest pause, in blocks. A pause is between 2 and this many blocks.
+const MAX_STALL_BLOCKS: u64 = 6;
+
+impl Stalls {
+    /// Create pauses that start with `percent` percent chance on a ramp block, from `seed`.
+    pub fn new(seed: u64, percent: u64) -> Self {
+        Self {
+            state: seed.wrapping_mul(0x9E37_79B9_7F4A_7C15).max(1),
+            percent,
+            remaining: 0,
+            cooling: false,
+        }
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        self.state ^= self.state >> 12;
+        self.state ^= self.state << 25;
+        self.state ^= self.state >> 27;
+        self.state.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+
+    /// Whether the ramp pauses on this block. Call it once per ramp block.
+    pub fn pause(&mut self) -> bool {
+        if self.remaining > 0 {
+            self.remaining -= 1;
+            self.cooling = self.remaining == 0;
+            return true;
+        }
+        if self.cooling {
+            self.cooling = false;
+            return false;
+        }
+        if self.percent > 0 && self.next_u64() % 100 < self.percent {
+            self.remaining = self.next_u64() % (MAX_STALL_BLOCKS - 1) + 1;
+            return true;
+        }
+        false
     }
 }
 
@@ -249,8 +306,8 @@ mod tests {
     #[test]
     fn no_noise_leaves_the_trajectory_alone() {
         let mut noise = Noise::new(1, 0);
-        assert_eq!(noise.apply(1_000, 1_100), 1_100);
-        assert_eq!(noise.apply(1_100, 1_200), 1_200);
+        assert_eq!(noise.apply(1_000, 1_100, false), 1_100);
+        assert_eq!(noise.apply(1_100, 1_200, true), 1_200);
     }
 
     #[test]
@@ -260,7 +317,7 @@ mod tests {
             let mut parent: u64 = 10_000_000;
             let mut fees = Vec::new();
             for _ in 0..2_000 {
-                let next = noise.apply(parent, max_next_base_fee(parent));
+                let next = noise.apply(parent, max_next_base_fee(parent), false);
                 assert!(next <= max_next_base_fee(parent));
                 assert!(next >= min_next_base_fee(parent));
                 fees.push(next);
@@ -276,12 +333,46 @@ mod tests {
     fn noise_wanders_around_the_trajectory() {
         let mut noise = Noise::new(3, 10);
         let ratios: Vec<f64> = (0..5_000)
-            .map(|_| noise.apply(1_000_000, 1_000_000) as f64 / 1_000_000.0)
+            .map(|_| noise.apply(1_000_000, 1_000_000, false) as f64 / 1_000_000.0)
             .collect();
         let mean = ratios.iter().sum::<f64>() / ratios.len() as f64;
         let spread = ratios.iter().map(|r| (r - mean).abs()).fold(0.0, f64::max);
         assert!((mean - 1.0).abs() < 0.03, "mean {mean}");
         assert!(spread > 0.1, "spread {spread}");
+    }
+
+    #[test]
+    fn calm_noise_stays_closer_to_the_trajectory() {
+        let spread = |calm: bool| -> f64 {
+            let mut noise = Noise::new(5, 12);
+            (0..3_000)
+                .map(|_| (noise.apply(1_000_000, 1_000_000, calm) as f64 / 1_000_000.0 - 1.0).abs())
+                .sum::<f64>()
+        };
+        assert!(spread(true) < spread(false) / 2.0);
+    }
+
+    #[test]
+    fn pauses_last_between_two_and_six_blocks() {
+        let mut stalls = Stalls::new(9, 10);
+        let mut runs: Vec<u64> = Vec::new();
+        let mut current: u64 = 0;
+        for _ in 0..5_000 {
+            if stalls.pause() {
+                current += 1;
+            } else if current > 0 {
+                runs.push(current);
+                current = 0;
+            }
+        }
+        assert!(runs.len() > 20);
+        assert!(runs.iter().all(|&run| (2..=MAX_STALL_BLOCKS).contains(&run)));
+    }
+
+    #[test]
+    fn no_pauses_without_a_chance() {
+        let mut stalls = Stalls::new(9, 0);
+        assert!((0..1_000).all(|_| !stalls.pause()));
     }
 
     #[test]

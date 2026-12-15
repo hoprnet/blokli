@@ -25,6 +25,8 @@ pub struct Meta {
     pub hold_blocks_down: u64,
     /// Blocks spent at the floor, with no probes, before the scenario starts
     pub warmup_blocks: u64,
+    /// Chance, in percent, that a ramp block starts a pause of a few blocks
+    pub stall_percent: u64,
     /// Speed of the ramps, in percent of the protocol limit
     pub ramp_speed_percent: u64,
     /// Standard deviation of the noise on the base fee, in percent
