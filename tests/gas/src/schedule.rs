@@ -199,7 +199,7 @@ impl Stalls {
 ///
 /// The way up holds each level for `hold_up` blocks. The way down passes through the levels below the top one, holds
 /// each for `hold_down` blocks (zero by default, so the fall is continuous), and ends at the floor.
-pub fn build_segments(levels: &[u64], floor: u64, hold_up: u64, hold_down: u64) -> Vec<Segment> {
+pub fn build_segments(levels: &[u64], floor: u64, hold_up: u64, hold_down: u64, tail: u64) -> Vec<Segment> {
     let mut segments: Vec<Segment> = levels
         .iter()
         .map(|&target| Segment {
@@ -213,7 +213,7 @@ pub fn build_segments(levels: &[u64], floor: u64, hold_up: u64, hold_down: u64) 
     }));
     segments.push(Segment {
         target: floor,
-        hold_blocks: 0,
+        hold_blocks: tail,
     });
     segments
 }
@@ -377,7 +377,7 @@ mod tests {
 
     #[test]
     fn segments_go_up_through_the_levels_and_back_to_the_floor() {
-        let segments = build_segments(&[10, 20, 30], 1, 5, 0);
+        let segments = build_segments(&[10, 20, 30], 1, 5, 0, 0);
         let targets: Vec<u64> = segments.iter().map(|s| s.target).collect();
         let holds: Vec<u64> = segments.iter().map(|s| s.hold_blocks).collect();
         assert_eq!(targets, vec![10, 20, 30, 20, 10, 1]);
@@ -385,8 +385,22 @@ mod tests {
     }
 
     #[test]
+    fn the_tail_is_held_at_the_floor() {
+        let mut scenario = Scenario::new(build_segments(&[16, 32], 8, 3, 0, 4), 100);
+        let mut observed: u64 = 8;
+        let mut at_floor = 0;
+        while let Some(step) = scenario.step(observed) {
+            if step.phase == Phase::Hold && step.target == 8 {
+                at_floor += 1;
+            }
+            observed = step.next_base_fee;
+        }
+        assert_eq!(at_floor, 4);
+    }
+
+    #[test]
     fn scenario_holds_each_level_for_the_requested_blocks() {
-        let mut scenario = Scenario::new(build_segments(&[16, 32], 8, 3, 0), 100);
+        let mut scenario = Scenario::new(build_segments(&[16, 32], 8, 3, 0, 0), 100);
         let mut observed: u64 = 8;
         let mut trace: Vec<(Phase, u64)> = Vec::new();
         while let Some(step) = scenario.step(observed) {

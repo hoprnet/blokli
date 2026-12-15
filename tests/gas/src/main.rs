@@ -61,6 +61,9 @@ struct Args {
     /// Blocks to hold each level on the way down
     #[arg(long, default_value_t = 0)]
     hold_blocks_down: u64,
+    /// Blocks to keep going at the floor once the way down is done
+    #[arg(long, default_value_t = 50)]
+    tail_blocks: u64,
     /// Blocks to wait at the floor, with no probes, before the scenario starts. Blokli's tip estimate looks at the last
     /// 10 blocks, so this must be above 10 for transactions sent before the run to drop out of it
     #[arg(long, default_value_t = 12)]
@@ -166,7 +169,13 @@ async fn drive_base_fee(
     views: watch::Sender<Option<ChainView>>,
 ) -> Result<()> {
     let mut scenario = Scenario::new(
-        build_segments(&args.levels, args.floor, args.hold_blocks, args.hold_blocks_down),
+        build_segments(
+            &args.levels,
+            args.floor,
+            args.hold_blocks,
+            args.hold_blocks_down,
+            args.tail_blocks,
+        ),
         args.ramp_speed_percent,
     );
     let mut last_block: Option<u64> = None;
