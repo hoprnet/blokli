@@ -1,0 +1,75 @@
+# Gas fee soak test
+
+Shows what blokli's fee estimator recommends, and which transactions are included, refused or left pending, while the chain base fee climbs and falls. It is run by hand and is not part of CI or `just test`.
+
+## What it does
+
+1. Starts the `bloklid-anvil` image with a chosen gas fee policy (`config/api-<name>.toml`) and a fixed block time.
+2. Drives the base fee of the node with `anvil_setNextBlockBaseFeePerGas`. On every block the next base fee is set at most 12.5% away from the one just mined, as the protocol allows. The run starts at a floor of 20 wei, climbs through the levels, holds each one, and falls back to the floor.
+3. Sends a probe (a native transfer of 1 wei) through blokli every few blocks. A probe is signed with the fees from blokli's own `chainInfo` estimate and submitted with `sendTransactionAsync`. Each probe uses its own funded account, so a stuck probe never blocks the nonces of the next one.
+4. Follows every probe until blokli reports a final status, and writes one JSON line per block and per probe.
+
+Default levels: 10 Mwei, 25 Mwei, 50 Mwei, 200 Mwei, 1 gwei, 5 gwei, 10 gwei and 20 gwei, each held for 120 blocks (10 minutes at 5 s per block). The way down is continuous, with no holds.
+
+## Run
+
+Requires Docker and a Rust toolchain (`nix develop`).
+
+```sh
+tests/gas/run.sh prod                       # production gas policy, 5 s blocks
+tests/gas/run.sh raised                     # same, with the max fee ceiling raised to 50 gwei
+BLOCK_TIME_SECS=1 tests/gas/run.sh prod     # faster: 1 s blocks
+tests/gas/run.sh prod --levels 10000000,50000000 --hold-blocks 20   # a shorter scenario
+```
+
+Holds and ramps are counted in blocks, so a shorter block time shortens the run without changing the scenario. Anvil takes whole seconds. At 5 s per block a full run takes about two hours.
+
+The image is published for amd64 only, so on an arm64 host it runs under emulation. Set `BLOKLI_ANVIL_IMAGE` to use another image.
+
+Run `cargo run -p blokli-gas-soak -- --help` for all options of the driver (levels, floor, hold length, probe cadence, fee budget).
+
+## Gas policy configurations
+
+| File | `max_max_fee_per_gas` | Purpose |
+|---|---|---|
+| `config/api-prod.toml` | 0.05 gwei | production values |
+| `config/api-raised.toml` | 50 gwei | everything else as in production, so the levels above 0.05 gwei can still be estimated |
+
+The entrypoint of the image inserts the file into the `[api]` section when `BLOKLI_API_EXTRA_CONFIG` points to it.
+
+## Output
+
+`results/<timestamp>-<config>-<block time>s.jsonl` has three kinds of rows:
+
+- `meta`: parameters of the run (once).
+- `block`: block number, base fee, scenario target and phase, the base fee set for the next block, and the estimate blokli gave during that block (`null` when it had none).
+- `probe`: fees it was signed with, base fee when sent, outcome, included block, latency, fee paid, and whether the fee paid is above the budget (default 0.0001 xDAI).
+
+Probe outcomes:
+
+| Outcome | Meaning |
+|---|---|
+| `confirmed` | included and confirmed |
+| `rejected` | refused on submission, with the error code (for example `FEE_TOO_LOW`) |
+| `timeout` | blokli gave up waiting for it to be mined, with its diagnosis |
+| `pending_at_end` | still pending when the run ended |
+| `no_estimate` | blokli had no fee estimate, so nothing was sent |
+| `reverted`, `failed`, `error` | on-chain revert, blokli failure, or harness error |
+
+## Report
+
+Open `report.html` in a browser and drop a result file on it, or serve the directory and pass the file in the URL:
+
+```sh
+cd tests/gas && python3 -m http.server 8000
+# http://localhost:8000/report.html?file=results/<name>.jsonl
+```
+
+It shows the base fee, blokli's estimate and every probe on one timeline (log scale), a table by level, and checks on the run itself (largest base fee step, missed blocks, blocks without an estimate).
+
+## Things to keep in mind
+
+- When the fee ceiling is below the scaled next-block base fee, blokli has no estimate (`chainInfo` fees are `null`). The harness records this and sends no probe.
+- Anvil refuses a transaction whose max fee is below the current base fee as soon as it is submitted (`FEE_TOO_LOW`). A real node would keep it pending. A transaction accepted at a lower base fee and overtaken by a later block stays pending, as it would on a real node.
+- Blokli has no field for fee bumps yet, so the output has no column for them.
+- The harness has to see each block before the next one is mined. If it misses one, `missed_blocks` is non-zero in the block row and the report flags it.

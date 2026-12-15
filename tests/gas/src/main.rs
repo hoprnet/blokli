@@ -1,0 +1,254 @@
+//! Gas fee soak test: drives the base fee of an anvil node through a ramp and sends probe transactions through
+//! blokli, recording what its fee estimator recommends and what happens to each transaction.
+//!
+//! See `tests/gas/README.md`.
+
+mod blokli;
+mod output;
+mod probe;
+mod rpc;
+mod schedule;
+
+use std::{
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+use anyhow::{Result, bail};
+use clap::Parser;
+use tokio::{sync::watch, time};
+
+use crate::{
+    blokli::Blokli,
+    output::{BlockRow, Meta, Output, Row},
+    probe::{ChainView, ProbeContext, elapsed_ms},
+    rpc::Rpc,
+    schedule::{Phase, Scenario, build_segments},
+};
+
+/// Drive the base fee of an anvil node through a ramp and record how blokli handles transactions.
+#[derive(Debug, Parser)]
+struct Args {
+    /// JSON-RPC endpoint of the anvil node
+    #[arg(long, default_value = "http://127.0.0.1:8545")]
+    rpc_url: String,
+    /// GraphQL endpoint of blokli
+    #[arg(long, default_value = "http://127.0.0.1:8080/graphql")]
+    blokli_url: String,
+    /// JSONL file to write
+    #[arg(long)]
+    output: PathBuf,
+    /// Label of the run, for example the gas configuration used
+    #[arg(long, default_value = "run")]
+    label: String,
+    /// Block time of the chain in milliseconds, as set on anvil
+    #[arg(long, default_value_t = 5_000)]
+    block_time_ms: u64,
+    /// Base fee levels to visit in wei, ascending
+    #[arg(
+        long,
+        value_delimiter = ',',
+        default_values_t = [10_000_000u64, 25_000_000, 50_000_000, 200_000_000, 1_000_000_000, 5_000_000_000, 10_000_000_000, 20_000_000_000]
+    )]
+    levels: Vec<u64>,
+    /// Base fee the run starts and ends at, in wei
+    #[arg(long, default_value_t = 20)]
+    floor: u64,
+    /// Blocks to hold each level on the way up (120 blocks are 10 minutes at 5 s per block)
+    #[arg(long, default_value_t = 120)]
+    hold_blocks: u64,
+    /// Blocks to hold each level on the way down
+    #[arg(long, default_value_t = 0)]
+    hold_blocks_down: u64,
+    /// Send a probe every this many blocks
+    #[arg(long, default_value_t = 2)]
+    probe_every_blocks: u64,
+    /// How often to poll the chain for a new block, in milliseconds
+    #[arg(long, default_value_t = 100)]
+    poll_ms: u64,
+    /// Gas limit of a probe
+    #[arg(long, default_value_t = 21_000)]
+    gas_limit: u64,
+    /// Chain id of the node
+    #[arg(long, default_value_t = 31_337)]
+    chain_id: u64,
+    /// Fee, in wei, above which a probe is flagged (0.0001 xDAI)
+    #[arg(long, default_value_t = 100_000_000_000_000)]
+    fee_budget_wei: u64,
+    /// Seconds probes still in flight get to conclude after the scenario ends
+    #[arg(long, default_value_t = 90)]
+    drain_secs: u64,
+    /// Seconds to wait for anvil and blokli to be ready
+    #[arg(long, default_value_t = 600)]
+    ready_timeout_secs: u64,
+}
+
+impl Args {
+    fn validate(&self) -> Result<()> {
+        if self.levels.is_empty() {
+            bail!("at least one level is required");
+        }
+        if self.levels.windows(2).any(|pair| pair[0] >= pair[1]) {
+            bail!("levels must be strictly ascending");
+        }
+        if self.levels.first().is_some_and(|&first| first <= self.floor) {
+            bail!("the first level must be above the floor");
+        }
+        if self.floor == 0 {
+            bail!("the floor must be positive");
+        }
+        if self.probe_every_blocks == 0 {
+            bail!("probe-every-blocks must be at least 1");
+        }
+        Ok(())
+    }
+}
+
+async fn wait_until_ready(rpc: &Rpc, blokli: &Blokli, timeout: Duration) -> Result<()> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if rpc.latest_block().await.is_ok() && blokli.is_ready().await {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            bail!("anvil and blokli were not ready within {} s", timeout.as_secs());
+        }
+        time::sleep(Duration::from_secs(2)).await;
+    }
+}
+
+/// Follow the chain and set the next base fee on every block until the scenario is over.
+async fn drive_base_fee(
+    args: &Args,
+    rpc: &Rpc,
+    blokli: &Blokli,
+    out: &Output,
+    start: Instant,
+    views: watch::Sender<Option<ChainView>>,
+) -> Result<()> {
+    let mut scenario = Scenario::new(build_segments(
+        &args.levels,
+        args.floor,
+        args.hold_blocks,
+        args.hold_blocks_down,
+    ));
+    let mut last_block: Option<u64> = None;
+    let mut last_segment: Option<usize> = None;
+    let mut first_block = true;
+    let poll = Duration::from_millis(args.poll_ms);
+
+    loop {
+        let block = rpc.latest_block().await?;
+        if last_block == Some(block.number) {
+            time::sleep(poll).await;
+            continue;
+        }
+        let missed_blocks = last_block.map_or(0, |last| block.number.saturating_sub(last + 1));
+        last_block = Some(block.number);
+
+        let (next_base_fee, target, phase, segment) = if first_block {
+            // Jump to the floor: the only step not bounded by the protocol limit.
+            first_block = false;
+            (args.floor, args.floor, Phase::Reset, 0)
+        } else {
+            match scenario.step(block.base_fee) {
+                Some(step) => (step.next_base_fee, step.target, step.phase, step.segment),
+                None => return Ok(()),
+            }
+        };
+        rpc.set_next_base_fee(next_base_fee).await?;
+        let _ = views.send(Some(ChainView {
+            block: block.number,
+            base_fee: block.base_fee,
+            next_base_fee,
+            target,
+            segment,
+        }));
+        if phase != Phase::Reset && last_segment != Some(segment) {
+            last_segment = Some(segment);
+            eprintln!(
+                "t={:>6}s block {} base fee {} wei: segment {} ({}) towards {} wei",
+                elapsed_ms(start) / 1000,
+                block.number,
+                block.base_fee,
+                segment,
+                phase.as_str(),
+                target
+            );
+        }
+
+        let estimate = blokli.recommended_fees().await.ok().flatten();
+        out.write(&Row::Block(BlockRow {
+            t_ms: elapsed_ms(start),
+            block: block.number,
+            base_fee: block.base_fee,
+            target,
+            phase: phase.as_str(),
+            segment,
+            next_base_fee,
+            missed_blocks,
+            est_max_fee: estimate.map(|fees| fees.max_fee_per_gas),
+            est_tip: estimate.map(|fees| fees.max_priority_fee_per_gas),
+        }))
+        .await?;
+    }
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let args = Args::parse();
+    args.validate()?;
+
+    let rpc = Rpc::new(&args.rpc_url);
+    let blokli = Blokli::new(&args.blokli_url);
+    eprintln!("waiting for anvil and blokli");
+    wait_until_ready(&rpc, &blokli, Duration::from_secs(args.ready_timeout_secs)).await?;
+
+    let out = Arc::new(Output::create(&args.output).await?);
+    out.write(&Row::Meta(Meta {
+        label: args.label.clone(),
+        started_unix_ms: u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis()).unwrap_or(0),
+        block_time_ms: args.block_time_ms,
+        levels_wei: args.levels.clone(),
+        floor_wei: args.floor,
+        hold_blocks: args.hold_blocks,
+        hold_blocks_down: args.hold_blocks_down,
+        probe_every_blocks: args.probe_every_blocks,
+        gas_limit: args.gas_limit,
+        fee_budget_wei: args.fee_budget_wei,
+    }))
+    .await?;
+
+    let start = Instant::now();
+    let (views_tx, views_rx) = watch::channel(None);
+    let probes = tokio::spawn(probe::run(
+        Arc::new(ProbeContext {
+            rpc: rpc.clone(),
+            blokli: blokli.clone(),
+            out: out.clone(),
+            start,
+            chain_id: args.chain_id,
+            gas_limit: args.gas_limit,
+            fee_budget_wei: args.fee_budget_wei,
+            every_blocks: args.probe_every_blocks,
+            drain: Duration::from_secs(args.drain_secs),
+            poll: Duration::from_secs(1),
+        }),
+        views_rx,
+    ));
+
+    eprintln!("running, writing {}", args.output.display());
+    let scenario = tokio::select! {
+        result = drive_base_fee(&args, &rpc, &blokli, &out, start, views_tx) => result,
+        _ = tokio::signal::ctrl_c() => {
+            eprintln!("interrupted, letting probes in flight conclude");
+            Ok(())
+        }
+    };
+
+    // Dropping the sender (moved into the select above) ends the probe loop, which then drains.
+    let outcomes = probes.await?;
+    eprintln!("probes by outcome: {outcomes:?}");
+    scenario
+}

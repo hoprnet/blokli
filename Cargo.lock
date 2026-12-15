@@ -2346,6 +2346,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "blokli-gas-soak"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "hex",
+ "hopr-bindings",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "blokli-helper"
 version = "0.1.1"
 dependencies = [
