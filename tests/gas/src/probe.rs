@@ -155,11 +155,7 @@ async fn execute(ctx: &ProbeContext, row: &mut ProbeRow, sent_at: Instant, stop:
             fees
         }
     };
-    // The connector never signs a tip above the max fee.
-    let fees = Fees {
-        max_priority_fee_per_gas: fees.max_priority_fee_per_gas.min(fees.max_fee_per_gas),
-        ..fees
-    };
+    let fees = clamp_tip(fees);
     row.max_fee = Some(fees.max_fee_per_gas);
     row.tip = Some(fees.max_priority_fee_per_gas);
 
@@ -169,7 +165,33 @@ async fn execute(ctx: &ProbeContext, row: &mut ProbeRow, sent_at: Instant, stop:
     let nonce = ctx.rpc.nonce(&address).await?;
     let raw = sign_transfer(&signer, ctx.chain_id, nonce, ctx.gas_limit, fees)?;
 
-    match ctx.blokli.send_async(&raw).await? {
+    let mut sent = ctx.blokli.send_async(&raw).await?;
+    // The connector corrects a `FEE_TOO_LOW` refusal once: it reads the fees again and signs at the same nonce, but
+    // only when they are higher than the refused ones (`submit_with_retry` in its `sequencer.rs`).
+    if let SendOutcome::Rejected { code, .. } = &sent {
+        if code == "FEE_TOO_LOW" {
+            let fresh = match ctx.blokli.recommended_fees().await? {
+                Some(fees) => Some(fees),
+                None => ctx.fallback,
+            }
+            .map(clamp_tip);
+            match fresh.and_then(|fresh| higher_fees(fees, fresh)) {
+                Some(higher) => {
+                    row.first_max_fee = row.max_fee;
+                    row.first_tip = row.tip;
+                    row.first_reject_code = Some(code.clone());
+                    row.fee_correction = Some("resent with higher fees".to_string());
+                    row.max_fee = Some(higher.max_fee_per_gas);
+                    row.tip = Some(higher.max_priority_fee_per_gas);
+                    let raw = sign_transfer(&signer, ctx.chain_id, nonce, ctx.gas_limit, higher)?;
+                    sent = ctx.blokli.send_async(&raw).await?;
+                }
+                None => row.fee_correction = Some("estimate not higher".to_string()),
+            }
+        }
+    }
+
+    match sent {
         SendOutcome::Rejected { code, message } => {
             row.outcome = "rejected".to_string();
             row.connector_reaction = Some(connector_reaction(&code).to_string());
@@ -179,8 +201,37 @@ async fn execute(ctx: &ProbeContext, row: &mut ProbeRow, sent_at: Instant, stop:
         }
         SendOutcome::Accepted { id, hash } => {
             row.tx_hash = Some(hash.clone());
-            follow(ctx, row, sent_at, stop, &id, &hash).await
+            follow(ctx, row, sent_at, stop, &id, &hash).await?;
+            if row.outcome == "timeout" {
+                row.connector_reaction = Some(timeout_reaction(row.unmined_reason.as_deref()).to_string());
+            }
+            Ok(())
         }
+    }
+}
+
+/// The connector never signs a tip above the max fee.
+fn clamp_tip(fees: Fees) -> Fees {
+    Fees {
+        max_priority_fee_per_gas: fees.max_priority_fee_per_gas.min(fees.max_fee_per_gas),
+        ..fees
+    }
+}
+
+/// The fees to sign again with: `fresh` only when one of its fees is above the refused ones, as blokli caches its
+/// estimate for a block and an unchanged one would be refused again.
+fn higher_fees(refused: Fees, fresh: Fees) -> Option<Fees> {
+    (fresh.max_fee_per_gas > refused.max_fee_per_gas
+        || fresh.max_priority_fee_per_gas > refused.max_priority_fee_per_gas)
+        .then_some(fresh)
+}
+
+/// What the connector does with a timed out transaction. It never sends the operation again: it only re-reads its
+/// nonce from the chain when blokli diagnosed the nonce as free (`nonce_is_free` in its `sequencer.rs`).
+fn timeout_reaction(reason: Option<&str>) -> &'static str {
+    match reason {
+        Some("DROPPED" | "NONCE_GAP") => "nonce re-read from chain, not resent",
+        _ => "nonce kept, not resent",
     }
 }
 
@@ -228,14 +279,15 @@ async fn follow(
     }
 }
 
-/// What the connector's sequencer does with a refusal code (`nonce_consumed` in its `sequencer.rs`).
+/// What the connector's sequencer concludes from a refusal code that is returned (`nonce_consumed` in its
+/// `sequencer.rs`, connector 0.38.0).
 ///
-/// The sequencer does not retry: it keeps or advances its nonce, or re-reads it from the chain, and hands the error
-/// to the caller.
+/// It keeps its nonce, treats it as consumed, or re-reads it from the chain, and hands the error to the caller. The
+/// corrections it makes before returning one are done in `execute`.
 fn connector_reaction(code: &str) -> &'static str {
     match code {
         "FEE_TOO_LOW" | "INSUFFICIENT_FUNDS" => "not submitted, nonce kept",
-        "NONCE_TOO_LOW" | "REPLACEMENT_UNDERPRICED" => "nonce consumed",
+        "REPLACEMENT_UNDERPRICED" => "nonce consumed",
         _ => "unknown, nonce re-read from chain",
     }
 }
@@ -271,16 +323,62 @@ fn sign_transfer(signer: &PrivateKeySigner, chain_id: u64, nonce: u64, gas_limit
 
 #[cfg(test)]
 mod tests {
-    use super::{connector_reaction, probe_signer, sign_transfer};
+    use super::{connector_reaction, higher_fees, probe_signer, sign_transfer, timeout_reaction};
     use crate::blokli::Fees;
 
     #[test]
     fn refusals_are_classified_like_the_connector() {
         assert_eq!(connector_reaction("FEE_TOO_LOW"), "not submitted, nonce kept");
         assert_eq!(connector_reaction("INSUFFICIENT_FUNDS"), "not submitted, nonce kept");
-        assert_eq!(connector_reaction("NONCE_TOO_LOW"), "nonce consumed");
+        assert_eq!(connector_reaction("NONCE_TOO_LOW"), "unknown, nonce re-read from chain");
         assert_eq!(connector_reaction("REPLACEMENT_UNDERPRICED"), "nonce consumed");
         assert_eq!(connector_reaction("RPC_ERROR"), "unknown, nonce re-read from chain");
+    }
+
+    #[test]
+    fn fees_are_corrected_only_when_higher() {
+        let refused = Fees {
+            max_fee_per_gas: 100,
+            max_priority_fee_per_gas: 10,
+        };
+        let same = refused;
+        let higher_fee = Fees {
+            max_fee_per_gas: 101,
+            ..refused
+        };
+        let higher_tip = Fees {
+            max_priority_fee_per_gas: 11,
+            ..refused
+        };
+        let lower = Fees {
+            max_fee_per_gas: 99,
+            max_priority_fee_per_gas: 9,
+        };
+        assert_eq!(higher_fees(refused, same), None);
+        assert_eq!(higher_fees(refused, lower), None);
+        assert_eq!(higher_fees(refused, higher_fee), Some(higher_fee));
+        assert_eq!(higher_fees(refused, higher_tip), Some(higher_tip));
+    }
+
+    #[test]
+    fn a_timeout_frees_the_nonce_only_when_dropped_or_gapped() {
+        assert_eq!(
+            timeout_reaction(Some("DROPPED")),
+            "nonce re-read from chain, not resent"
+        );
+        assert_eq!(
+            timeout_reaction(Some("NONCE_GAP")),
+            "nonce re-read from chain, not resent"
+        );
+        for reason in [
+            Some("UNDERPRICED"),
+            Some("QUEUED"),
+            Some("REPLACED"),
+            Some("UNKNOWN"),
+            None,
+        ] {
+            assert_eq!(timeout_reaction(reason), "nonce kept, not resent");
+        }
     }
 
     #[test]

@@ -34,12 +34,15 @@ Run `cargo run -p blokli-gas-soak -- --help` for all options of the driver (leve
 
 ## Mimicking the connector
 
-The probes follow what `hopr-chain-connector` does when it submits a transaction (read in connector 0.34.0 and `hopr-types` 6.0.1, `connector/src/connector/sequencer.rs` and `connector/src/utils.rs` in `hoprnet/hopr-impls`; the versions hoprd runs may differ):
+The probes follow what `hopr-chain-connector` does when it submits a transaction (read in connector 0.38.0 on `main` of `hoprnet/hopr-impls`, `connector/src/connector/sequencer.rs`, and `hopr-types` 6.0.1 for the defaults; the version hoprd runs may differ):
 
 - It reads `chainInfo` for every transaction and signs with its fees, with the tip clamped to the max fee.
 - When a fee is missing from `chainInfo` (blokli has no estimate), it signs with its own defaults from `GasEstimation::default()`: max fee 10 gwei and tip 2 gwei. `--send-without-estimate` does the same (`--fallback-max-fee-wei` and `--fallback-tip-wei` change the values). Without the flag nothing is sent when there is no estimate.
 - It signs with a gas limit of 10M (`--gas-limit`), so the balance reserved at submission is gas limit x max fee, 0.1 xDAI at the fallback fees. A native transfer uses 21,000 of it.
-- A refusal is not retried by the sequencer: `FEE_TOO_LOW` and `INSUFFICIENT_FUNDS` mean not submitted, nonce kept; `NONCE_TOO_LOW` and `REPLACEMENT_UNDERPRICED` mean the nonce was consumed; anything else makes it re-read the nonce from the chain. The report shows this reaction next to the refusal reason.
+- After a `FEE_TOO_LOW` refusal it corrects once: it reads the fees again and signs at the same nonce, but only when one of them is higher than the refused ones, as blokli caches its estimate for a block. Otherwise the refusal is returned. The report shows the first attempt, the corrected fees and the result.
+- The nonce corrections for `NONCE_TOO_LOW` and `NONCE_TOO_HIGH` are not exercised: each probe has a fresh account, so its nonce is always right.
+- After a timeout it never sends the operation again. When blokli diagnosed the nonce as free (`DROPPED` or `NONCE_GAP`) it re-reads the nonce from the chain for the next transactions; for `UNDERPRICED`, `QUEUED` and `REPLACED` it keeps it. The report shows this reaction next to the diagnosis.
+- Any other refusal is returned as is and the nonce is re-read from the chain, except `REPLACEMENT_UNDERPRICED`, which means the nonce was consumed.
 
 Not mimicked: the connector signs every transaction of a node with one account, in order, so a transaction that stays pending holds back the next ones. Each probe here has its own account.
 

@@ -79,8 +79,9 @@ function laneKey(p) {
 }
 function laneName(p) {
   const k = outcomeKey(p.outcome);
-  if (k === "rejected") return `rejected: ${p.reject_code || "unknown"}${p.connector_reaction ? ` → ${p.connector_reaction}` : ""}`;
-  if (k === "timeout") return `timeout: ${p.unmined_reason || "no diagnosis"}`;
+  if (k === "rejected") return `rejected: ${p.reject_code || "unknown"}${p.fee_correction ? ` (${p.fee_correction})` : ""}${p.connector_reaction ? ` → ${p.connector_reaction}` : ""}`;
+  if (k === "confirmed" && p.fee_correction === "resent with higher fees") return "confirmed after a fee correction";
+  if (k === "timeout") return `timeout: ${p.unmined_reason || "no diagnosis"}${p.connector_reaction ? ` → ${p.connector_reaction}` : ""}`;
   if (k === "failed") return `${p.outcome}${p.reject_code ? `: ${p.reject_code}` : ""}`;
   if (k === "no_estimate") return "no estimate (fee ceiling below base fee)";
   return k.replaceAll("_", " ");
@@ -288,6 +289,8 @@ function chart({ meta, blocks, probes }) {
         if (inc > 0) text += `\n  base fee ${fmtWei(inc)} + tip ${fmtWei(p.effective_gas_price - inc)}`;
       }
       if (p.unmined_reason) text += `\nunmined: ${p.unmined_reason}`;
+      if (p.first_reject_code) text += `\nfirst attempt: ${p.first_reject_code} at ${p.first_max_fee} wei, corrected to ${p.max_fee} wei`;
+      else if (p.fee_correction) text += `\nfee correction: ${p.fee_correction}`;
       if (p.connector_reaction) text += `\nconnector: ${p.connector_reaction}`;
       if (p.sent_without_estimate) text += `\nno estimate: signed with the connector's default fees`;
       if (p.reject_message) text += `\n${p.reject_message.slice(0, 80)}`;
