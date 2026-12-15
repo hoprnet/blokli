@@ -13,7 +13,7 @@ On a ramp the clean trajectory also pauses now and then (`--stall-percent`, 8 by
 3. Sends a probe (a native transfer of 1 wei) through blokli every few blocks. A probe is signed with the fees from blokli's own `chainInfo` estimate and submitted with `sendTransactionAsync`. Each probe uses its own funded account, so a stuck probe never blocks the nonces of the next one.
 4. Follows every probe until blokli reports a final status, and writes one JSON line per block and per probe.
 
-Default levels: 10 Mwei, 25 Mwei, 50 Mwei, 200 Mwei, 1 gwei, 5 gwei, 10 gwei and 20 gwei, each held for 120 blocks (10 minutes at 5 s per block). The way down is continuous, with no holds.
+Default levels: 10 Mwei, 25 Mwei, 50 Mwei, 200 Mwei, 1 gwei, 5 gwei, 10 gwei and 20 gwei, each held for 100 blocks (about 8 minutes at 5 s per block, 100 s at 1 s). The way down is continuous, with no holds.
 
 ## Run
 

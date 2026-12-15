@@ -55,8 +55,8 @@ struct Args {
     /// Base fee the run starts and ends at, in wei
     #[arg(long, default_value_t = 20)]
     floor: u64,
-    /// Blocks to hold each level on the way up (120 blocks are 10 minutes at 5 s per block)
-    #[arg(long, default_value_t = 120)]
+    /// Blocks to hold each level on the way up (100 blocks are 100 s at 1 s per block)
+    #[arg(long, default_value_t = 100)]
     hold_blocks: u64,
     /// Blocks to hold each level on the way down
     #[arg(long, default_value_t = 0)]
