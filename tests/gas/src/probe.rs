@@ -13,11 +13,7 @@ use hopr_bindings::exports::alloy::{
     primitives::{Address, B256, Bytes, TxKind, U256},
     signers::{SignerSync, local::PrivateKeySigner},
 };
-use tokio::{
-    sync::{Mutex, watch},
-    task::JoinSet,
-    time,
-};
+use tokio::{sync::watch, task::JoinSet, time};
 
 use crate::{
     blokli::{Blokli, Fees, SendOutcome},
@@ -66,10 +62,8 @@ pub struct ProbeContext {
     pub drain: Duration,
     /// Interval between status checks of a probe
     pub poll: Duration,
-    /// Sign with the last known fees, and send, when blokli has no estimate
-    pub send_without_estimate: bool,
-    /// The last fees blokli recommended
-    pub last_fees: Mutex<Option<Fees>>,
+    /// What the connector signs with when blokli has no estimate. `None` sends nothing in that case
+    pub fallback: Option<Fees>,
 }
 
 impl ProbeContext {
@@ -150,23 +144,21 @@ async fn probe(ctx: Arc<ProbeContext>, id: u64, view: ChainView, stop: watch::Re
 
 async fn execute(ctx: &ProbeContext, row: &mut ProbeRow, sent_at: Instant, stop: watch::Receiver<bool>) -> Result<()> {
     let fees = match ctx.blokli.recommended_fees().await? {
-        Some(fees) => {
-            *ctx.last_fees.lock().await = Some(fees);
-            fees
-        }
+        Some(fees) => fees,
         None => {
-            let last_known = if ctx.send_without_estimate {
-                *ctx.last_fees.lock().await
-            } else {
-                None
-            };
-            let Some(fees) = last_known else {
+            // The connector signs with its own defaults when a fee is missing from `chainInfo`.
+            let Some(fees) = ctx.fallback else {
                 row.outcome = "no_estimate".to_string();
                 return Ok(());
             };
             row.sent_without_estimate = true;
             fees
         }
+    };
+    // The connector never signs a tip above the max fee.
+    let fees = Fees {
+        max_priority_fee_per_gas: fees.max_priority_fee_per_gas.min(fees.max_fee_per_gas),
+        ..fees
     };
     row.max_fee = Some(fees.max_fee_per_gas);
     row.tip = Some(fees.max_priority_fee_per_gas);
@@ -180,6 +172,7 @@ async fn execute(ctx: &ProbeContext, row: &mut ProbeRow, sent_at: Instant, stop:
     match ctx.blokli.send_async(&raw).await? {
         SendOutcome::Rejected { code, message } => {
             row.outcome = "rejected".to_string();
+            row.connector_reaction = Some(connector_reaction(&code).to_string());
             row.reject_code = Some(code);
             row.reject_message = message;
             Ok(())
@@ -235,6 +228,18 @@ async fn follow(
     }
 }
 
+/// What the connector's sequencer does with a refusal code (`nonce_consumed` in its `sequencer.rs`).
+///
+/// The sequencer does not retry: it keeps or advances its nonce, or re-reads it from the chain, and hands the error
+/// to the caller.
+fn connector_reaction(code: &str) -> &'static str {
+    match code {
+        "FEE_TOO_LOW" | "INSUFFICIENT_FUNDS" => "not submitted, nonce kept",
+        "NONCE_TOO_LOW" | "REPLACEMENT_UNDERPRICED" => "nonce consumed",
+        _ => "unknown, nonce re-read from chain",
+    }
+}
+
 /// The account of probe `id`. Each probe has its own, so a stuck one cannot block the nonces of the next.
 fn probe_signer(id: u64) -> Result<PrivateKeySigner> {
     let mut key = [0u8; 32];
@@ -266,8 +271,17 @@ fn sign_transfer(signer: &PrivateKeySigner, chain_id: u64, nonce: u64, gas_limit
 
 #[cfg(test)]
 mod tests {
-    use super::{probe_signer, sign_transfer};
+    use super::{connector_reaction, probe_signer, sign_transfer};
     use crate::blokli::Fees;
+
+    #[test]
+    fn refusals_are_classified_like_the_connector() {
+        assert_eq!(connector_reaction("FEE_TOO_LOW"), "not submitted, nonce kept");
+        assert_eq!(connector_reaction("INSUFFICIENT_FUNDS"), "not submitted, nonce kept");
+        assert_eq!(connector_reaction("NONCE_TOO_LOW"), "nonce consumed");
+        assert_eq!(connector_reaction("REPLACEMENT_UNDERPRICED"), "nonce consumed");
+        assert_eq!(connector_reaction("RPC_ERROR"), "unknown, nonce re-read from chain");
+    }
 
     #[test]
     fn probes_have_distinct_accounts() {

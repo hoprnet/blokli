@@ -32,7 +32,16 @@ The image is published for amd64 only, so on an arm64 host it runs under emulati
 
 Run `cargo run -p blokli-gas-soak -- --help` for all options of the driver (levels, floor, hold length, probe cadence, fee budget).
 
-`--send-without-estimate` signs probes with the last known estimate, and sends them, when blokli has none. It shows what the chain does with a transaction priced below the base fee (`FEE_TOO_LOW`), and from which base fee on.
+## Mimicking the connector
+
+The probes follow what `hopr-chain-connector` does when it submits a transaction (read in connector 0.34.0 and `hopr-types` 6.0.1, `connector/src/connector/sequencer.rs` and `connector/src/utils.rs` in `hoprnet/hopr-impls`; the versions hoprd runs may differ):
+
+- It reads `chainInfo` for every transaction and signs with its fees, with the tip clamped to the max fee.
+- When a fee is missing from `chainInfo` (blokli has no estimate), it signs with its own defaults from `GasEstimation::default()`: max fee 10 gwei and tip 2 gwei. `--send-without-estimate` does the same (`--fallback-max-fee-wei` and `--fallback-tip-wei` change the values). Without the flag nothing is sent when there is no estimate.
+- It signs with a gas limit of 10M (`--gas-limit`), so the balance reserved at submission is gas limit x max fee, 0.1 xDAI at the fallback fees. A native transfer uses 21,000 of it.
+- A refusal is not retried by the sequencer: `FEE_TOO_LOW` and `INSUFFICIENT_FUNDS` mean not submitted, nonce kept; `NONCE_TOO_LOW` and `REPLACEMENT_UNDERPRICED` mean the nonce was consumed; anything else makes it re-read the nonce from the chain. The report shows this reaction next to the refusal reason.
+
+Not mimicked: the connector signs every transaction of a node with one account, in order, so a transaction that stays pending holds back the next ones. Each probe here has its own account.
 
 ## Gas policy configurations
 

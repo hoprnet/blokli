@@ -33,8 +33,12 @@ pub struct Meta {
     pub noise_percent: u64,
     /// Seed of the noise
     pub seed: u64,
-    /// Whether probes are sent, with the last known fees, when blokli has no estimate
+    /// Whether probes are sent, with the connector's default fees, when blokli has no estimate
     pub send_without_estimate: bool,
+    /// Default `maxFeePerGas` of the connector, in wei
+    pub fallback_max_fee_wei: u64,
+    /// Default `maxPriorityFeePerGas` of the connector, in wei
+    pub fallback_tip_wei: u64,
     /// A probe is sent every this many blocks
     pub probe_every_blocks: u64,
     /// Gas limit of a probe
@@ -95,7 +99,9 @@ pub struct ProbeRow {
     pub reject_code: Option<String>,
     /// Error message when blokli or the node rejected it
     pub reject_message: Option<String>,
-    /// Whether blokli had no estimate and the probe was signed with the last known one
+    /// What the connector does with the refusal: keeps its nonce, consumes it, or re-reads it from the chain
+    pub connector_reaction: Option<String>,
+    /// Whether blokli had no estimate and the probe was signed with the connector's default fees
     pub sent_without_estimate: bool,
     /// Last status blokli reported
     pub status: Option<String>,

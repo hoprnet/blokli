@@ -17,13 +17,10 @@ use std::{
 
 use anyhow::{Result, bail};
 use clap::Parser;
-use tokio::{
-    sync::{Mutex, watch},
-    time,
-};
+use tokio::{sync::watch, time};
 
 use crate::{
-    blokli::Blokli,
+    blokli::{Blokli, Fees},
     output::{BlockRow, Meta, Output, Row},
     probe::{ChainView, ProbeContext, elapsed_ms},
     rpc::Rpc,
@@ -68,9 +65,15 @@ struct Args {
     /// 10 blocks, so this must be above 10 for transactions sent before the run to drop out of it
     #[arg(long, default_value_t = 12)]
     warmup_blocks: u64,
-    /// When blokli has no estimate, sign with the last known one and send anyway, to see what the chain does with it
+    /// When blokli has no estimate, sign with the connector's default fees and send anyway, as the connector does
     #[arg(long)]
     send_without_estimate: bool,
+    /// `maxFeePerGas` the connector falls back to (`GasEstimation::default()` in `hopr-types`: 10 gwei)
+    #[arg(long, default_value_t = 10_000_000_000)]
+    fallback_max_fee_wei: u64,
+    /// `maxPriorityFeePerGas` the connector falls back to (`GasEstimation::default()` in `hopr-types`: 2 gwei)
+    #[arg(long, default_value_t = 2_000_000_000)]
+    fallback_tip_wei: u64,
     /// Speed of the ramps between levels, in percent of the 12.5% per block limit. Below 100 the noise can make the
     /// base fee fall during a climb
     #[arg(long, default_value_t = 85)]
@@ -92,8 +95,9 @@ struct Args {
     /// How often to poll the chain for a new block, in milliseconds
     #[arg(long, default_value_t = 100)]
     poll_ms: u64,
-    /// Gas limit of a probe
-    #[arg(long, default_value_t = 21_000)]
+    /// Gas limit of a probe. The connector signs with 10M (`GasEstimation::default()` in `hopr-types`), which sets the
+    /// balance reserved at submission. A native transfer uses 21,000 of it
+    #[arg(long, default_value_t = 10_000_000)]
     gas_limit: u64,
     /// Chain id of the node
     #[arg(long, default_value_t = 31_337)]
@@ -276,6 +280,8 @@ async fn main() -> Result<()> {
         noise_percent: args.noise_percent,
         seed: args.seed,
         send_without_estimate: args.send_without_estimate,
+        fallback_max_fee_wei: args.fallback_max_fee_wei,
+        fallback_tip_wei: args.fallback_tip_wei,
         probe_every_blocks: args.probe_every_blocks,
         gas_limit: args.gas_limit,
         fee_budget_wei: args.fee_budget_wei,
@@ -296,8 +302,10 @@ async fn main() -> Result<()> {
             every_blocks: args.probe_every_blocks,
             drain: Duration::from_secs(args.drain_secs),
             poll: Duration::from_secs(1),
-            send_without_estimate: args.send_without_estimate,
-            last_fees: Mutex::new(None),
+            fallback: args.send_without_estimate.then_some(Fees {
+                max_fee_per_gas: args.fallback_max_fee_wei,
+                max_priority_fee_per_gas: args.fallback_tip_wei,
+            }),
         }),
         views_rx,
     ));
