@@ -23,8 +23,10 @@ pub struct Meta {
     pub hold_blocks: u64,
     /// Blocks each level is held on the way down
     pub hold_blocks_down: u64,
-    /// Transactions of other users sent per block on average
-    pub traffic_per_block: u64,
+    /// Fewest transactions of other users sent per block
+    pub traffic_min_per_block: u64,
+    /// Most transactions of other users sent per block
+    pub traffic_max_per_block: u64,
     /// Blocks spent at the floor, with no probes, before the scenario starts
     pub warmup_blocks: u64,
     /// Chance, in percent, that a ramp block starts a pause of a few blocks
@@ -41,8 +43,8 @@ pub struct Meta {
     pub fallback_max_fee_wei: u64,
     /// Default `maxPriorityFeePerGas` of the connector, in wei
     pub fallback_tip_wei: u64,
-    /// A probe is sent every this many blocks
-    pub probe_every_blocks: u64,
+    /// Probes sent per block
+    pub probes_per_block: u64,
     /// Gas limit of a probe
     pub gas_limit: u64,
     /// Fee budget of a transaction in wei, above which a probe is flagged
@@ -145,6 +147,21 @@ pub enum Row {
     Block(BlockRow),
     /// A probe
     Probe(Box<ProbeRow>),
+    /// Totals at the end of the run
+    Summary(Summary),
+}
+
+/// Totals at the end of the run.
+#[derive(Debug, Clone, Serialize)]
+pub struct Summary {
+    /// Transactions sent through blokli's fee estimate
+    pub probes_sent: u64,
+    /// Transactions of other users accepted by the node, signed without blokli
+    pub traffic_sent: u64,
+    /// Transactions of other users that were refused or not sent
+    pub traffic_failed: u64,
+    /// Transactions of other users per probe
+    pub traffic_per_probe: f64,
 }
 
 /// Appends rows to the output file, one JSON object per line.

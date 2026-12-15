@@ -4,7 +4,13 @@
 //! only transactions, they feed their own tip back into that median. These transactions set it the way a busy chain
 //! does.
 
-use std::time::Duration;
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
 
 use anyhow::{Context, Result};
 use hopr_bindings::exports::alloy::{primitives::B256, signers::local::PrivateKeySigner};
@@ -30,6 +36,15 @@ const TIP_QUANTILES: [(u64, u64); 5] = [
     (900, 1_500_000_000),
     (1000, 5_000_000_000),
 ];
+
+/// How many transactions of other users were sent.
+#[derive(Debug, Default)]
+pub struct Counts {
+    /// Accepted by the node
+    pub sent: AtomicU64,
+    /// Refused by the node or not sent
+    pub failed: AtomicU64,
+}
 
 /// Small deterministic generator (xorshift64*).
 #[derive(Debug)]
@@ -78,12 +93,11 @@ fn signer(id: u64) -> Result<PrivateKeySigner> {
     PrivateKeySigner::from_bytes(&B256::from(key)).context("invalid traffic key")
 }
 
-/// Send `per_block` transactions on average, between none and twice that, for every new block until aborted.
-pub async fn run(rpc: Rpc, chain_id: u64, per_block: u64, seed: u64, poll: Duration) {
+/// Send between `min` and `max` transactions, evenly, for every new block until aborted.
+pub async fn run(rpc: Rpc, chain_id: u64, min: u64, max: u64, seed: u64, poll: Duration, counts: Arc<Counts>) {
     let mut rng = Rng::new(seed ^ 0x7472_6166);
     let mut seen: Option<u64> = None;
     let mut id: u64 = 0;
-    let mut failed: u64 = 0;
     loop {
         time::sleep(poll).await;
         let Ok(block) = rpc.latest_block().await else {
@@ -93,7 +107,7 @@ pub async fn run(rpc: Rpc, chain_id: u64, per_block: u64, seed: u64, poll: Durat
             continue;
         }
         seen = Some(block.number);
-        for _ in 0..rng.next_u64() % (2 * per_block + 1) {
+        for _ in 0..min + rng.next_u64() % (max - min + 1) {
             let tip = tip_at(rng.next_u64() % 1001);
             // The next base fee rises by at most an eighth, so twice the current one always covers it.
             let fees = Fees {
@@ -101,11 +115,10 @@ pub async fn run(rpc: Rpc, chain_id: u64, per_block: u64, seed: u64, poll: Durat
                 max_priority_fee_per_gas: tip,
             };
             id += 1;
-            if send(&rpc, chain_id, id, fees).await.is_err() {
-                failed += 1;
-                if failed % 50 == 1 {
-                    eprintln!("traffic transaction refused or failed ({failed} so far)");
-                }
+            if send(&rpc, chain_id, id, fees).await.is_ok() {
+                counts.sent.fetch_add(1, Ordering::Relaxed);
+            } else if counts.failed.fetch_add(1, Ordering::Relaxed).is_multiple_of(50) {
+                eprintln!("traffic transaction refused or failed");
             }
         }
     }
@@ -147,11 +160,10 @@ mod tests {
     }
 
     #[test]
-    fn the_count_per_block_averages_the_mean() {
+    fn the_count_per_block_stays_in_range_and_reaches_both_ends() {
         let mut rng = Rng::new(1);
-        let mean = 3;
-        let total: u64 = (0..10_000).map(|_| rng.next_u64() % (2 * mean + 1)).sum();
-        let average = total / 10_000;
-        assert!((2..=4).contains(&average), "average {average}");
+        let counts: Vec<u64> = (0..10_000).map(|_| 8 + rng.next_u64() % 4).collect();
+        assert!(counts.iter().all(|n| (8..=11).contains(n)));
+        assert!(counts.contains(&8) && counts.contains(&11));
     }
 }

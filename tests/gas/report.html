@@ -115,6 +115,7 @@ function parse(text) {
     meta: rows.find((r) => r.kind === "meta") || {},
     blocks: rows.filter((r) => r.kind === "block"),
     probes: rows.filter((r) => r.kind === "probe").sort((a, b) => a.id - b.id),
+    summary: rows.find((r) => r.kind === "summary") || null,
   };
 }
 
@@ -340,7 +341,7 @@ function levels({ meta, blocks, probes }) {
     }).join("");
 }
 
-function checks({ blocks, probes, meta }) {
+function checks({ blocks, probes, meta, summary }) {
   let worstUp = 0, worstDown = 0, jumps = 0;
   const body = blocks.filter((b) => b.phase !== "reset");
   for (let i = 1; i < blocks.length; i++) {
@@ -357,6 +358,11 @@ function checks({ blocks, probes, meta }) {
     ["Largest base fee fall between blocks", `${(worstDown * 100).toFixed(2)}%`, worstDown >= -0.12501],
     ["Blocks the controller missed", `${missed}`, missed === 0],
     ["Blocks without a blokli fee estimate", `${noEst} of ${blocks.length}`, null],
+    ...(summary ? [[
+      "Transactions through blokli's estimate / outside it",
+      `${summary.probes_sent} / ${summary.traffic_sent} (${summary.traffic_per_probe.toFixed(1)} outside per probe${summary.traffic_failed ? `, ${summary.traffic_failed} failed` : ""})`,
+      null,
+    ]] : []),
     ["Probes over the fee budget", `${probes.filter((p) => p.exceeds_fee_budget).length} (budget ${fmtXdai(meta.fee_budget_wei || 0)})`, null],
   ];
   document.getElementById("checks").innerHTML = rows.map(([k, v, ok]) =>

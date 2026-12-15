@@ -12,7 +12,7 @@ mod traffic;
 
 use std::{
     path::PathBuf,
-    sync::Arc,
+    sync::{Arc, atomic::Ordering},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -22,7 +22,7 @@ use tokio::{sync::watch, time};
 
 use crate::{
     blokli::{Blokli, Fees},
-    output::{BlockRow, Meta, Output, Row},
+    output::{BlockRow, Meta, Output, Row, Summary},
     probe::{ChainView, ProbeContext, elapsed_ms},
     rpc::Rpc,
     schedule::{Noise, Phase, Scenario, Stalls, Step, build_segments},
@@ -62,10 +62,13 @@ struct Args {
     /// Blocks to hold each level on the way down
     #[arg(long, default_value_t = 0)]
     hold_blocks_down: u64,
-    /// Transactions from other users sent per block on average, signed without asking blokli for fees. They set the
-    /// tip history of the chain, which the probes alone would otherwise feed back into. Zero sends none
-    #[arg(long, default_value_t = 3)]
-    traffic_per_block: u64,
+    /// Fewest transactions of other users sent per block, signed without asking blokli for fees. They set the tip
+    /// history of the chain, which the probes alone would otherwise feed back into. Both limits zero sends none
+    #[arg(long, default_value_t = 8)]
+    traffic_min_per_block: u64,
+    /// Most transactions of other users sent per block
+    #[arg(long, default_value_t = 11)]
+    traffic_max_per_block: u64,
     /// Blocks to keep going at the floor once the way down is done
     #[arg(long, default_value_t = 50)]
     tail_blocks: u64,
@@ -97,9 +100,9 @@ struct Args {
     /// Seed of the noise, to repeat a run
     #[arg(long, default_value_t = 1)]
     seed: u64,
-    /// Send a probe every this many blocks
+    /// Probes sent per block, through blokli's fee estimate
     #[arg(long, default_value_t = 2)]
-    probe_every_blocks: u64,
+    probes_per_block: u64,
     /// How often to poll the chain for a new block, in milliseconds
     #[arg(long, default_value_t = 100)]
     poll_ms: u64,
@@ -144,11 +147,20 @@ impl Args {
         if self.noise_percent > 40 {
             bail!("noise-percent must be at most 40");
         }
-        if self.probe_every_blocks == 0 {
-            bail!("probe-every-blocks must be at least 1");
+        if self.probes_per_block == 0 {
+            bail!("probes-per-block must be at least 1");
+        }
+        if self.traffic_min_per_block > self.traffic_max_per_block {
+            bail!("traffic-min-per-block must not exceed traffic-max-per-block");
         }
         Ok(())
     }
+}
+
+/// `part` per `whole`, zero when there is no `whole`.
+#[allow(clippy::cast_precision_loss)]
+fn ratio(part: u64, whole: u64) -> f64 {
+    if whole == 0 { 0.0 } else { part as f64 / whole as f64 }
 }
 
 async fn wait_until_ready(rpc: &Rpc, blokli: &Blokli, timeout: Duration) -> Result<()> {
@@ -288,7 +300,8 @@ async fn main() -> Result<()> {
         floor_wei: args.floor,
         hold_blocks: args.hold_blocks,
         hold_blocks_down: args.hold_blocks_down,
-        traffic_per_block: args.traffic_per_block,
+        traffic_min_per_block: args.traffic_min_per_block,
+        traffic_max_per_block: args.traffic_max_per_block,
         warmup_blocks: args.warmup_blocks,
         stall_percent: args.stall_percent,
         ramp_speed_percent: args.ramp_speed_percent,
@@ -297,7 +310,7 @@ async fn main() -> Result<()> {
         send_without_estimate: args.send_without_estimate,
         fallback_max_fee_wei: args.fallback_max_fee_wei,
         fallback_tip_wei: args.fallback_tip_wei,
-        probe_every_blocks: args.probe_every_blocks,
+        probes_per_block: args.probes_per_block,
         gas_limit: args.gas_limit,
         fee_budget_wei: args.fee_budget_wei,
     }))
@@ -314,7 +327,7 @@ async fn main() -> Result<()> {
             chain_id: args.chain_id,
             gas_limit: args.gas_limit,
             fee_budget_wei: args.fee_budget_wei,
-            every_blocks: args.probe_every_blocks,
+            per_block: args.probes_per_block,
             drain: Duration::from_secs(args.drain_secs),
             poll: Duration::from_secs(1),
             fallback: args.send_without_estimate.then_some(Fees {
@@ -325,13 +338,16 @@ async fn main() -> Result<()> {
         views_rx,
     ));
 
-    let traffic = (args.traffic_per_block > 0).then(|| {
+    let traffic_counts = Arc::new(traffic::Counts::default());
+    let traffic = (args.traffic_max_per_block > 0).then(|| {
         tokio::spawn(traffic::run(
             rpc.clone(),
             args.chain_id,
-            args.traffic_per_block,
+            args.traffic_min_per_block,
+            args.traffic_max_per_block,
             args.seed,
             Duration::from_millis(args.poll_ms),
+            traffic_counts.clone(),
         ))
     });
 
@@ -350,5 +366,29 @@ async fn main() -> Result<()> {
         traffic.abort();
     }
     eprintln!("probes by outcome: {outcomes:?}");
+    let probes_sent: u64 = outcomes.values().sum();
+    let traffic_sent = traffic_counts.sent.load(Ordering::Relaxed);
+    let summary = Summary {
+        probes_sent,
+        traffic_sent,
+        traffic_failed: traffic_counts.failed.load(Ordering::Relaxed),
+        traffic_per_probe: ratio(traffic_sent, probes_sent),
+    };
+    eprintln!(
+        "transactions: {} through blokli's estimate, {} outside it ({:.2} per probe), {} of those failed",
+        summary.probes_sent, summary.traffic_sent, summary.traffic_per_probe, summary.traffic_failed
+    );
+    out.write(&Row::Summary(summary)).await?;
     scenario
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ratio;
+
+    #[test]
+    fn ratio_is_the_part_per_whole_and_zero_without_a_whole() {
+        assert!((ratio(9, 2) - 4.5).abs() < f64::EPSILON);
+        assert!(ratio(5, 0).abs() < f64::EPSILON);
+    }
 }

@@ -56,8 +56,8 @@ pub struct ProbeContext {
     pub gas_limit: u64,
     /// Fee above which a probe is flagged, in wei
     pub fee_budget_wei: u64,
-    /// A probe is sent every this many blocks
-    pub every_blocks: u64,
+    /// Probes sent on every block
+    pub per_block: u64,
     /// Time probes still in flight get to conclude once the scenario is over
     pub drain: Duration,
     /// Interval between status checks of a probe
@@ -78,7 +78,7 @@ pub fn elapsed_ms(since: Instant) -> u64 {
     u64::try_from(since.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
-/// Send a probe on every `every_blocks`-th block until the scenario ends, then let the probes conclude.
+/// Send `per_block` probes on every block until the scenario ends, then let the probes conclude.
 ///
 /// Returns how many probes ended with each outcome.
 pub async fn run(ctx: Arc<ProbeContext>, mut views: watch::Receiver<Option<ChainView>>) -> BTreeMap<String, u64> {
@@ -91,11 +91,10 @@ pub async fn run(ctx: Arc<ProbeContext>, mut views: watch::Receiver<Option<Chain
         let Some(view) = *views.borrow_and_update() else {
             continue;
         };
-        if view.block % ctx.every_blocks != 0 {
-            continue;
+        for _ in 0..ctx.per_block {
+            tasks.spawn(probe(ctx.clone(), next_id, view, stop_rx.clone()));
+            next_id += 1;
         }
-        tasks.spawn(probe(ctx.clone(), next_id, view, stop_rx.clone()));
-        next_id += 1;
     }
 
     let drained = time::timeout(ctx.drain, collect(&mut tasks, &mut outcomes)).await;
