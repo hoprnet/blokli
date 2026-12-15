@@ -61,6 +61,10 @@ struct Args {
     /// Blocks to hold each level on the way down
     #[arg(long, default_value_t = 0)]
     hold_blocks_down: u64,
+    /// Blocks to wait at the floor, with no probes, before the scenario starts. Blokli's tip estimate looks at the last
+    /// 10 blocks, so this must be above 10 for transactions sent before the run to drop out of it
+    #[arg(long, default_value_t = 12)]
+    warmup_blocks: u64,
     /// Send a probe every this many blocks
     #[arg(long, default_value_t = 2)]
     probe_every_blocks: u64,
@@ -136,6 +140,7 @@ async fn drive_base_fee(
     let mut last_block: Option<u64> = None;
     let mut last_segment: Option<usize> = None;
     let mut first_block = true;
+    let mut warmup_left = args.warmup_blocks;
     let poll = Duration::from_millis(args.poll_ms);
 
     loop {
@@ -151,6 +156,9 @@ async fn drive_base_fee(
             // Jump to the floor: the only step not bounded by the protocol limit.
             first_block = false;
             (args.floor, args.floor, Phase::Reset, 0)
+        } else if warmup_left > 0 {
+            warmup_left -= 1;
+            (args.floor, args.floor, Phase::Warmup, 0)
         } else {
             match scenario.step(block.base_fee) {
                 Some(step) => (step.next_base_fee, step.target, step.phase, step.segment),
@@ -158,14 +166,16 @@ async fn drive_base_fee(
             }
         };
         rpc.set_next_base_fee(next_base_fee).await?;
-        let _ = views.send(Some(ChainView {
-            block: block.number,
-            base_fee: block.base_fee,
-            next_base_fee,
-            target,
-            segment,
-        }));
-        if phase != Phase::Reset && last_segment != Some(segment) {
+        if !matches!(phase, Phase::Reset | Phase::Warmup) {
+            let _ = views.send(Some(ChainView {
+                block: block.number,
+                base_fee: block.base_fee,
+                next_base_fee,
+                target,
+                segment,
+            }));
+        }
+        if !matches!(phase, Phase::Reset | Phase::Warmup) && last_segment != Some(segment) {
             last_segment = Some(segment);
             eprintln!(
                 "t={:>6}s block {} base fee {} wei: segment {} ({}) towards {} wei",
@@ -214,6 +224,7 @@ async fn main() -> Result<()> {
         floor_wei: args.floor,
         hold_blocks: args.hold_blocks,
         hold_blocks_down: args.hold_blocks_down,
+        warmup_blocks: args.warmup_blocks,
         probe_every_blocks: args.probe_every_blocks,
         gas_limit: args.gas_limit,
         fee_budget_wei: args.fee_budget_wei,

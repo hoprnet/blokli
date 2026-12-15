@@ -5,6 +5,8 @@
 pub enum Phase {
     /// First block: the base fee is reset to the floor, the only step not bounded by the protocol limit.
     Reset,
+    /// Waiting at the floor, with no probes, for the fee history of blokli to hold nothing but this run.
+    Warmup,
     /// Climbing towards the target of the current segment.
     Up,
     /// Holding the target of the current segment.
@@ -18,6 +20,7 @@ impl Phase {
     pub fn as_str(self) -> &'static str {
         match self {
             Phase::Reset => "reset",
+            Phase::Warmup => "warmup",
             Phase::Up => "up",
             Phase::Hold => "hold",
             Phase::Down => "down",

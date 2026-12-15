@@ -23,6 +23,8 @@ pub struct Meta {
     pub hold_blocks: u64,
     /// Blocks each level is held on the way down
     pub hold_blocks_down: u64,
+    /// Blocks spent at the floor, with no probes, before the scenario starts
+    pub warmup_blocks: u64,
     /// A probe is sent every this many blocks
     pub probe_every_blocks: u64,
     /// Gas limit of a probe

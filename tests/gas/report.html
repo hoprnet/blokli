@@ -138,8 +138,8 @@ function cards({ probes }) {
 }
 
 function chart({ meta, blocks, probes }) {
-  const W = 1100, L = 230, R = 16;
-  const mainTop = 28, mainH = 340, laneH = 20;
+  const W = 1100, L = 78, R = 16;
+  const mainTop = 28, mainH = 340, laneH = 28;
   const present = new Set(probes.map((p) => outcomeKey(p.outcome)));
   const order = OUTCOMES.map((o) => o[0]);
   const laneMap = new Map([["confirmed", "confirmed"]]);
@@ -155,8 +155,9 @@ function chart({ meta, blocks, probes }) {
 
   const xs = blocks.map((b) => b.t_ms / 60000);
   const xMax = Math.max(...xs, 1);
+  const baseAt = new Map(blocks.map((b) => [b.block, b.base_fee]));
   const paid = probes.filter((p) => p.effective_gas_price > 0 && p.included_after_ms != null)
-    .map((p) => ({ p, t: (p.t_send_ms + p.included_after_ms) / 60000, v: p.effective_gas_price }))
+    .map((p) => ({ p, t: (p.t_send_ms + p.included_after_ms) / 60000, v: p.effective_gas_price, base: baseAt.get(p.block_included) }))
     .sort((a, b) => a.t - b.t);
   const vals = [];
   for (const b of blocks) for (const v of [b.base_fee, b.est_max_fee, b.est_tip]) if (v > 0) vals.push(v);
@@ -181,6 +182,11 @@ function chart({ meta, blocks, probes }) {
     const x = X(xs[a]) - blockW / 2, w = X(xs[z]) - X(xs[a]) + blockW;
     svg.append(el("rect", { x, y: mainTop, width: w, height: mainH, fill: css("--rejected"), "fill-opacity": 0.12 }));
   }
+  for (const [a, z] of spans((b) => b.phase === "warmup")) {
+    const x = X(xs[a]) - blockW / 2, w = X(xs[z]) - X(xs[a]) + blockW;
+    svg.append(el("rect", { x, y: mainTop, width: w, height: mainH, fill: css("--muted"), "fill-opacity": 0.14 }));
+    if (w > 40) svg.append(el("text", { x: x + w / 2, y: mainTop - 9, "text-anchor": "middle" }, "warm-up"));
+  }
   for (const [a, z] of spans((b) => b.phase === "hold")) {
     const x = X(xs[a]) - blockW / 2, w = X(xs[z]) - X(xs[a]) + blockW;
     svg.append(el("rect", { x, y: mainTop, width: w, height: mainH, fill: css("--fg"), "fill-opacity": 0.05 }));
@@ -198,7 +204,7 @@ function chart({ meta, blocks, probes }) {
     svg.append(el("line", { x1: X(t), x2: X(t), y1: mainTop, y2: lanesTop + lanes.length * laneH, stroke: css("--grid"), "stroke-opacity": 0.6 }));
     svg.append(el("text", { x: X(t), y: H - 10, "text-anchor": "middle" }, `${t} min`));
   }
-  svg.append(el("text", { x: 14, y: mainTop + mainH / 2, transform: `rotate(-90 14 ${mainTop + mainH / 2})`, "text-anchor": "middle" }, "fee per gas (log scale)"));
+  svg.append(el("text", { x: 10, y: mainTop + mainH / 2, transform: `rotate(-90 10 ${mainTop + mainH / 2})`, "text-anchor": "middle" }, "fee per gas (log scale)"));
 
   // Lines.
   const path = (pts, color, width, dash) => {
@@ -213,6 +219,12 @@ function chart({ meta, blocks, probes }) {
   path(series("est_tip"), "--tip", 1.2);
   path(series("est_max_fee"), "--est", 2.4);
   path(series("base_fee"), "--base", 2.4);
+  const split = paid.filter((q) => q.base > 0);
+  if (split.length > 1) {
+    const top = split.map((q) => `${X(q.t).toFixed(1)} ${Y(q.v).toFixed(1)}`);
+    const low = [...split].reverse().map((q) => `${X(q.t).toFixed(1)} ${Y(q.base).toFixed(1)}`);
+    svg.append(el("path", { d: `M${top.join("L")}L${low.join("L")}Z`, fill: css("--paid"), "fill-opacity": 0.28, stroke: "none" }));
+  }
   path(paid.map((q) => [q.t, q.v]), "--paid", 1.4);
   const marker = paid.length > 400 ? paid.filter((_, i) => i % Math.ceil(paid.length / 400) === 0) : paid;
   for (const q of marker) {
@@ -230,9 +242,9 @@ function chart({ meta, blocks, probes }) {
   // Outcome lanes.
   svg.append(el("text", { x: L, y: lanesTop - 10 }, "Probes by outcome and reason, at the time they were sent"));
   lanes.forEach(([name, , color], i) => {
-    const y = lanesTop + i * laneH + laneH / 2;
-    svg.append(el("line", { x1: L, x2: W - R, y1: y, y2: y, stroke: css("--grid") }));
-    svg.append(el("text", { x: L - 8, y: y + 4, "text-anchor": "end" }, name));
+    const y = lanesTop + i * laneH + laneH - 8;
+    svg.append(el("line", { x1: L, x2: W - R, y1: lanesTop + (i + 1) * laneH, y2: lanesTop + (i + 1) * laneH, stroke: css("--grid") }));
+    svg.append(el("text", { x: L + 4, y: lanesTop + i * laneH + 10 }, name));
     for (const p of probes) {
       if (laneKey(p) !== name) continue;
       svg.append(el("circle", { cx: X(p.t_send_ms / 60000), cy: y, r: 3.8, fill: css(color), "fill-opacity": 0.9 }));
@@ -243,7 +255,7 @@ function chart({ meta, blocks, probes }) {
   const legend = document.getElementById("legend");
   const swatch = (color, text, dash) => `<span><i style="border-color:var(${color});${dash ? "border-top-style:dashed" : ""}"></i>${text}</span>`;
   legend.innerHTML = swatch("--base", "base fee") + swatch("--est", "blokli max fee estimate") + swatch("--tip", "blokli tip estimate") +
-    swatch("--paid", "price paid per gas (confirmed probes)") + swatch("--target", "target base fee", true) +
+    swatch("--paid", "price paid per gas = base fee + tip (shaded: the tip)") + swatch("--target", "target base fee", true) +
     `<span><em style="background:var(--rejected);opacity:.35;border-radius:2px"></em>no blokli estimate</span>` +
     `<span><b style="color:var(--rejected)">×</b> refused or unmined, at the max fee it was signed with</span>` +
     OUTCOMES.filter(([k]) => present.has(k)).map(([, c, t]) => `<span><em style="background:var(${c})"></em>${t}</span>`).join("");
@@ -271,6 +283,8 @@ function chart({ meta, blocks, probes }) {
       if (p.block_included != null) {
         text += `\nincluded in block ${p.block_included} (+${p.block_included - p.block_at_send})\n` +
           `paid ${fmtWei(p.effective_gas_price)} per gas = ${fmtXdai(p.fee_paid_wei)}${p.exceeds_fee_budget ? " (over budget)" : ""}`;
+        const inc = baseAt.get(p.block_included);
+        if (inc > 0) text += `\n  base fee ${fmtWei(inc)} + tip ${fmtWei(p.effective_gas_price - inc)}`;
       }
       if (p.unmined_reason) text += `\nunmined: ${p.unmined_reason}`;
       if (p.reject_message) text += `\n${p.reject_message.slice(0, 80)}`;
@@ -289,7 +303,7 @@ function chart({ meta, blocks, probes }) {
 function levels({ meta, blocks, probes }) {
   const nLevels = (meta.levels_wei || []).length;
   const segs = new Map();
-  for (const b of blocks) if (b.phase !== "reset" && !segs.has(b.segment)) segs.set(b.segment, { target: b.target, segment: b.segment });
+  for (const b of blocks) if (b.phase !== "reset" && b.phase !== "warmup" && !segs.has(b.segment)) segs.set(b.segment, { target: b.target, segment: b.segment });
   for (const p of probes) if (!segs.has(p.segment)) segs.set(p.segment, { target: p.target, segment: p.segment });
   const rows = [...segs.values()].sort((a, b) => a.segment - b.segment).map((s) => {
     const ps = probes.filter((p) => p.segment === s.segment);
@@ -325,7 +339,7 @@ function checks({ blocks, probes, meta }) {
   const body = blocks.filter((b) => b.phase !== "reset");
   for (let i = 1; i < blocks.length; i++) {
     const a = blocks[i - 1], b = blocks[i];
-    if (a.phase === "reset" && i === 1) continue;
+    if (a.phase === "reset") continue;
     if (b.block - a.block !== 1) { jumps++; continue; }
     const r = b.base_fee / a.base_fee - 1;
     worstUp = Math.max(worstUp, r); worstDown = Math.min(worstDown, r);
