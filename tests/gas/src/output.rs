@@ -23,6 +23,8 @@ pub struct Meta {
     pub hold_blocks: u64,
     /// Blocks each level is held on the way down
     pub hold_blocks_down: u64,
+    /// Transactions of other users sent per block on average
+    pub traffic_per_block: u64,
     /// Blocks spent at the floor, with no probes, before the scenario starts
     pub warmup_blocks: u64,
     /// Chance, in percent, that a ramp block starts a pause of a few blocks

@@ -301,7 +301,13 @@ fn probe_signer(id: u64) -> Result<PrivateKeySigner> {
 }
 
 /// A signed native transfer of 1 wei, as a hex string.
-fn sign_transfer(signer: &PrivateKeySigner, chain_id: u64, nonce: u64, gas_limit: u64, fees: Fees) -> Result<String> {
+pub fn sign_transfer(
+    signer: &PrivateKeySigner,
+    chain_id: u64,
+    nonce: u64,
+    gas_limit: u64,
+    fees: Fees,
+) -> Result<String> {
     let tx = TxEip1559 {
         chain_id,
         nonce,

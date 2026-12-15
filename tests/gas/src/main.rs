@@ -8,6 +8,7 @@ mod output;
 mod probe;
 mod rpc;
 mod schedule;
+mod traffic;
 
 use std::{
     path::PathBuf,
@@ -61,6 +62,10 @@ struct Args {
     /// Blocks to hold each level on the way down
     #[arg(long, default_value_t = 0)]
     hold_blocks_down: u64,
+    /// Transactions from other users sent per block on average, signed without asking blokli for fees. They set the
+    /// tip history of the chain, which the probes alone would otherwise feed back into. Zero sends none
+    #[arg(long, default_value_t = 3)]
+    traffic_per_block: u64,
     /// Blocks to keep going at the floor once the way down is done
     #[arg(long, default_value_t = 50)]
     tail_blocks: u64,
@@ -283,6 +288,7 @@ async fn main() -> Result<()> {
         floor_wei: args.floor,
         hold_blocks: args.hold_blocks,
         hold_blocks_down: args.hold_blocks_down,
+        traffic_per_block: args.traffic_per_block,
         warmup_blocks: args.warmup_blocks,
         stall_percent: args.stall_percent,
         ramp_speed_percent: args.ramp_speed_percent,
@@ -319,6 +325,16 @@ async fn main() -> Result<()> {
         views_rx,
     ));
 
+    let traffic = (args.traffic_per_block > 0).then(|| {
+        tokio::spawn(traffic::run(
+            rpc.clone(),
+            args.chain_id,
+            args.traffic_per_block,
+            args.seed,
+            Duration::from_millis(args.poll_ms),
+        ))
+    });
+
     eprintln!("running, writing {}", args.output.display());
     let scenario = tokio::select! {
         result = drive_base_fee(&args, &rpc, &blokli, &out, start, views_tx) => result,
@@ -330,6 +346,9 @@ async fn main() -> Result<()> {
 
     // Dropping the sender (moved into the select above) ends the probe loop, which then drains.
     let outcomes = probes.await?;
+    if let Some(traffic) = traffic {
+        traffic.abort();
+    }
     eprintln!("probes by outcome: {outcomes:?}");
     scenario
 }

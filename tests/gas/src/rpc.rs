@@ -108,6 +108,11 @@ impl Rpc {
             .map(|_| ())
     }
 
+    /// Broadcast a signed transaction.
+    pub async fn send_raw(&self, raw_hex: &str) -> Result<()> {
+        self.call("eth_sendRawTransaction", json!([raw_hex])).await.map(|_| ())
+    }
+
     /// The receipt of the transaction with `hash`, once it is included.
     pub async fn receipt(&self, hash: &str) -> Result<Option<ReceiptInfo>> {
         let receipt = self.call("eth_getTransactionReceipt", json!([hash])).await?;

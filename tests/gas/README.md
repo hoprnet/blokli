@@ -32,6 +32,10 @@ The image is published for amd64 only, so on an arm64 host it runs under emulati
 
 Run `cargo run -p blokli-gas-soak -- --help` for all options of the driver (levels, floor, hold length, probe cadence, fee budget).
 
+## Traffic from other users
+
+`--traffic-per-block` (default 3, 0 turns it off) sends transactions of other users of the chain, between none and twice that many per block. They are signed without asking blokli: max fee twice the latest base fee plus the tip, from a fresh funded account each. Blokli's tip estimate is the median of the tips on the chain over the last blocks, so without them the probes are the only source and feed their own tip back into it, which keeps it up for the whole way down. The tips are drawn from a distribution taken from 1,024 Gnosis Chain blocks sampled on 2026-12-15 (per-block median of the 10th, 50th and 90th percentile tips: 1 wei, 0.05 gwei, 1.5 gwei); see `src/traffic.rs`. The amount of traffic per block is a guess, not measured.
+
 ## Mimicking the connector
 
 The probes follow what `hopr-chain-connector` does when it submits a transaction (read in connector 0.38.0 on `main` of `hoprnet/hopr-impls`, `connector/src/connector/sequencer.rs`, and `hopr-types` 6.0.1 for the defaults; the version hoprd runs may differ):
