@@ -72,8 +72,8 @@ struct Args {
     /// Blocks to keep going at the floor once the way down is done
     #[arg(long, default_value_t = 50)]
     tail_blocks: u64,
-    /// Blocks to wait at the floor, with no probes, before the scenario starts. Blokli's tip estimate looks at the last
-    /// 10 blocks, so this must be above 10 for transactions sent before the run to drop out of it
+    /// Blocks to wait at the floor, with no probes, before the scenario starts. Blokli's tip estimate looks at the
+    /// last 10 blocks, so this must be above 10 for transactions sent before the run to drop out of it
     #[arg(long, default_value_t = 12)]
     warmup_blocks: u64,
     /// When blokli has no estimate, sign with the connector's default fees and send anyway, as the connector does

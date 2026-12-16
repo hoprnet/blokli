@@ -111,7 +111,8 @@ pub struct ProbeRow {
     pub first_reject_code: Option<String>,
     /// What the connector did after a `FEE_TOO_LOW` refusal: `resent with higher fees` or `estimate not higher`
     pub fee_correction: Option<String>,
-    /// What the connector does with the refusal or the timeout: keeps its nonce, consumes it, or re-reads it from the chain
+    /// What the connector does with the refusal or the timeout: keeps its nonce, consumes it, or re-reads it from the
+    /// chain
     pub connector_reaction: Option<String>,
     /// Whether blokli had no estimate and the probe was signed with the connector's default fees
     pub sent_without_estimate: bool,

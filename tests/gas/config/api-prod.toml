@@ -1,6 +1,6 @@
-gas_multiplier = 1.0
 base_fee_headroom_factor = 1.5
-min_priority_fee_per_gas = 100
+gas_multiplier           = 1.0
+max_max_fee_per_gas      = 50000000
 max_priority_fee_per_gas = 10000000
-min_max_fee_per_gas = 50000000
-max_max_fee_per_gas = 50000000
+min_max_fee_per_gas      = 50000000
+min_priority_fee_per_gas = 100

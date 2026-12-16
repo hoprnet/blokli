@@ -3,13 +3,13 @@
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Value, json};
 
-const CHAIN_INFO_QUERY: &str = "{ chainInfo { __typename ... on ChainInfo { maxFeePerGas maxPriorityFeePerGas } \
-                                 ... on QueryFailedError { code message } } }";
+const CHAIN_INFO_QUERY: &str = "{ chainInfo { __typename ... on ChainInfo { maxFeePerGas maxPriorityFeePerGas } ... \
+                                on QueryFailedError { code message } } }";
 
 const SEND_ASYNC_MUTATION: &str = "mutation($raw: String!) { sendTransactionAsync(input: {rawTransaction: $raw}) { \
-                                   __typename ... on Transaction { id status transactionHash } \
-                                   ... on DeduplicatedTransaction { transaction { id status transactionHash } } \
-                                   ... on RpcError { code message } } }";
+                                   __typename ... on Transaction { id status transactionHash } ... on \
+                                   DeduplicatedTransaction { transaction { id status transactionHash } } ... on \
+                                   RpcError { code message } } }";
 
 const TRANSACTION_QUERY: &str = "query($id: ID!) { transaction(id: $id) { __typename ... on Transaction { status \
                                  transactionHash diagnosis { reason } } } }";
