@@ -1,7 +1,7 @@
 ---
 services:
   postgres:
-    image: postgres:18-alpine@sha256:335e19cef981ddd39e0c1509a3edaa8d708c0ea1caa91ba24c175e46f1b245d0 # pinned 2026-06-01, see https://hub.docker.com/layers/library/postgres/18-alpine/images/sha256-bbf8ecc4093dbbaacfc9d62548ca728d33d6d5a6ad236017b6c611e32b5d7cfb
+    image: postgres:18-alpine@sha256:5a7b763f3942d5a6fb42d1d966db8b86de69dfb6ebe7a95670231bc110622a9d # pinned 2026-12-16, see https://hub.docker.com/layers/library/postgres/18-alpine/images/sha256-336a162240af94ba2b45d8ce8c081bb4db7501218e1faaf5e309ad734a6a3e3c
     container_name: bloklid-postgres
     environment:
       POSTGRES_USER: bloklid
@@ -19,9 +19,9 @@ services:
       - bloklid-network
   bloklid:
     # image built locally:
-    image: bloklid:latest # Built from: nix build .#bloklid-docker && docker load < result or from
-    # image from registry (uncomment the following line and comment the previous one):
-    # image: europe-west3-docker.pkg.dev/hoprassociation/docker-images/bloklid:latest
+    image: bloklid:stable # Built from: nix build .#bloklid-docker && docker load < result or from
+    # image: europe-west3-docker.pkg.dev/hoprassociation/docker-images/bloklid:stable
+    pull_policy: always
     container_name: bloklid
     depends_on:
       postgres:
