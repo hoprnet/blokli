@@ -39,7 +39,7 @@ use hopr_bindings::{
 #[cfg(all(feature = "telemetry", not(test)))]
 use hopr_types::primitive::prelude::ToHex;
 #[cfg(all(feature = "telemetry", not(test)))]
-use hopr_types::telemetry::{MultiGauge, MultiHistogram, SimpleGauge};
+use hopr_types::telemetry::{MultiGauge, MultiHistogram, SimpleCounter, SimpleGauge};
 use hopr_types::{
     crypto::types::Hash,
     primitive::prelude::{Address, SerializableLog},
@@ -144,28 +144,17 @@ where
 
 /// Replays one atomic log batch for as long as it fails with a transient RPC error.
 ///
-/// `release_between_attempts` is true only for the whole-block batch of a block that needed no
-/// reorg correction. Nothing of such a block is saved or published yet, so a synchronized API read
-/// that takes the processing lock during a wait sees the previous block, exactly as it would
-/// before processing started: a failed attempt rolled back and published nothing, blocks are
-/// processed one at a time, and the indexed-block watermark only moves once the whole block is
-/// written. Holding the lock across the waits would instead stall every synchronized API read for
-/// the length of the RPC outage.
+/// The lock is released between attempts only when nothing of the block is committed yet
+/// (`release_between_attempts`), so a read can capture the watermark of the previous block. The
+/// per-log fallback and a reorg-corrected block keep it, because earlier logs or corrective state
+/// are already visible. A failed attempt can still have made idempotent in-memory [`IndexerState`]
+/// changes - snapshot requests, dirty filters, awaiting-announcement marks - which readers can see
+/// between attempts.
 ///
-/// The per-log fallback and a block whose reorg was corrected keep the lock across a wait: earlier
-/// logs of the fallback may already be committed and their events published, and a correction has
-/// already written state at this block. A read that captured the watermark in between would miss
-/// that state, because its snapshot only covers blocks up to the watermark and it subscribes to the
-/// event bus after those events were sent.
-///
-/// Post-finality verification can fail while the batch waits. Its flag is sticky and means the
-/// index is halted and must be rebuilt, so the batch must not be replayed once the RPC recovers.
-/// The flag is checked after the lock has been taken again, so a failure set while the retry waits
-/// for synchronized readers is caught too. The failure ends the retry with
-/// [`CoreEthereumIndexerError::VerificationHalted`] instead of parking here: the callers' halt paths
-/// signal startup in historical sync and stop the Safe owner refresh in continuous sync, and
-/// `process_block` returns without touching any state, which drops the lock.
-#[allow(clippy::too_many_arguments)]
+/// Post-finality verification is checked after the lock is taken again, right before the next
+/// attempt: its sticky flag means the index must be rebuilt, so the retry ends with
+/// [`CoreEthereumIndexerError::VerificationHalted`] rather than parking here, and the callers' halt
+/// paths run.
 async fn collect_log_batch<'a, U>(
     logs_handler: &U,
     logs: &[SerializableLog],
@@ -189,7 +178,21 @@ where
             Ok(()) => return Ok(()),
             Err(error) if !is_transient_rpc_error(&error) => return Err(error),
             Err(error) => {
-                warn!(attempt, %error, ?backoff, "transient RPC failure, replaying the log batch");
+                #[cfg(all(feature = "telemetry", not(test)))]
+                if let Some(metric) = METRIC_INDEXER_TRANSIENT_BATCH_RETRIES.as_ref() {
+                    metric.increment();
+                }
+
+                if backoff < TRANSIENT_RPC_MAX_BACKOFF {
+                    warn!(attempt, %error, ?backoff, "transient RPC failure, replaying the log batch");
+                } else {
+                    error!(
+                        attempt,
+                        %error,
+                        ?backoff,
+                        "transient RPC failure, still replaying the log batch at the backoff cap"
+                    );
+                }
 
                 if release_between_attempts {
                     drop(processing_lock.take());
@@ -391,6 +394,11 @@ lazy_static::lazy_static! {
             "blokli_indexer_head_lag_seconds",
             "Seconds from block timestamp to commit, sampled near the confirmed tip when the timestamp is cached",
     ).inspect_err(|error| error!(%error, metric = "blokli_indexer_head_lag_seconds", "failed to register telemetry metric")).ok();
+    static ref METRIC_INDEXER_TRANSIENT_BATCH_RETRIES: Option<SimpleCounter> =
+        SimpleCounter::new(
+            "blokli_indexer_transient_batch_retries_total",
+            "Atomic log batches replayed after a transient RPC failure",
+    ).inspect_err(|error| error!(%error, metric = "blokli_indexer_transient_batch_retries_total", "failed to register telemetry metric")).ok();
 
 
     /// Wall-clock time the indexer spends in each per-block step.
@@ -4116,10 +4124,16 @@ mod tests {
         // re-acquire then waits behind the read.
         attempt_started.notified().await;
         let read_guard = indexer_state.acquire_watermark_lock().await;
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        for _ in 0..3 {
-            tokio::task::yield_now().await;
-        }
+
+        // While a writer waits, a fair RwLock refuses new readers. Waiting until a read cannot be
+        // taken at once shows that the retry is queued behind the held read.
+        tokio::time::timeout(HALT_SETUP_TIMEOUT, async {
+            while indexer_state.acquire_watermark_lock().now_or_never().is_some() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the retry must queue for the processing lock");
 
         // The flag is set while the retry waits for the lock.
         indexer_state.mark_verification_failed();

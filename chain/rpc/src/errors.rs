@@ -106,10 +106,12 @@ fn is_transient_transport_kind(error: &AlloyRpcError<TransportErrorKind>) -> boo
         TransportErrorKind::Custom(_) => true,
         // A batch response lost an item; alloy asks for the batch to be sent again.
         TransportErrorKind::MissingBatchResponse(_) => true,
-        // Covers a plain HTTP error and one that carries a `Retry-After` header.
+        // Covers a plain HTTP error and one that carries a `Retry-After` header. Only statuses a
+        // provider uses for a transient condition are listed: a 500 or 501 is usually
+        // deterministic, and the indexer replays these without limit.
         kind => kind
             .as_http_error()
-            .is_some_and(|error| matches!(error.status, 408 | 429 | 500..=599)),
+            .is_some_and(|error| matches!(error.status, 408 | 429 | 502 | 503 | 504)),
     }
 }
 
@@ -196,6 +198,9 @@ mod tests {
             ),
             ("401 unauthorized", http_error(401), false),
             ("404 not found", http_error(404), false),
+            ("500 internal server error", http_error(500), false),
+            ("501 not implemented", http_error(501), false),
+            ("505 version not supported", http_error(505), false),
             (
                 "non-retryable transport error",
                 RpcError::AlloyRpcError(TransportErrorKind::non_retryable_str("method not supported")),

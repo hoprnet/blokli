@@ -148,12 +148,13 @@ lazy_static::lazy_static! {
 /// - `retryable_json_rpc_errors` and `retryable_http_errors` (plus transport errors) decide whether a failure is
 ///   retried, through [`RetryPolicy::should_retry`].
 ///
-/// The retry count, the fixed delay between retries and the compute-unit pacing come from the layer arguments
-/// (`max_rate_limit_retries`, `initial_backoff`, `compute_units_per_second`). [`RetryPolicy::backoff_hint`] currently
-/// returns `None`, so the delay is always the layer's `initial_backoff`. `min_retries`, `initial_backoff`,
-/// `backoff_coefficient`, `max_backoff`, `max_retry_queue_size` and `backoff_on_transport_errors` of this struct are
-/// kept for configuration compatibility but have no effect in this layer: there is no exponential backoff, and
-/// transport errors are retried with the same fixed delay as any other retryable error.
+/// The retry count, the delay between retries and the compute-unit pacing come from the layer arguments
+/// (`max_rate_limit_retries`, `initial_backoff`, `compute_units_per_second`). [`RetryPolicy::backoff_hint`] returns the
+/// server's `Retry-After` when the error carries one, capped at `max_backoff`, and the layer falls back to its
+/// `initial_backoff` otherwise. `min_retries`, `initial_backoff`, `backoff_coefficient`, `max_retry_queue_size` and
+/// `backoff_on_transport_errors` of this struct are kept for configuration compatibility but have no effect in this
+/// layer: there is no exponential backoff, and transport errors are retried with the same delay as any other retryable
+/// error.
 ///
 /// Batch retry semantics differ from alloy 2.5.0's `RetryBackoffLayer`, so the two layers are not interchangeable.
 /// A batch response is retried only when every item failed with a retryable error. A mixed batch (any item succeeded
@@ -200,6 +201,9 @@ pub struct DefaultRetryPolicy {
     /// Default is false.
     pub backoff_on_transport_errors: bool,
     /// List of JSON RPC errors that should be retried with backoff
+    ///
+    /// Once the client's retries run out, a listed code reaches the indexer as a transport error,
+    /// which the indexer replays without limit. Only transient codes belong here.
     ///
     /// Default is \[429, -32005, -32016\]
     #[default(_code = "vec![-32005, -32016, 429]")]
@@ -285,8 +289,14 @@ impl RetryPolicy for DefaultRetryPolicy {
 
     // TODO(#7140): original implementation requires input param of `num_retries`
     // next_backoff = initial_backoff * (1 + backoff_coefficient)^(num_retries - 1)
-    fn backoff_hint(&self, _error: &TransportError) -> Option<Duration> {
-        None
+    fn backoff_hint(&self, error: &TransportError) -> Option<Duration> {
+        let TransportError::Transport(kind) = error else {
+            return None;
+        };
+
+        // A provider that asks for a delay knows better than a fixed backoff, but never wait
+        // longer than the policy allows.
+        kind.retry_after().map(|retry_after| retry_after.min(self.max_backoff))
     }
 }
 
@@ -1446,6 +1456,33 @@ mod tests {
 
         let not_found = TransportErrorKind::http_error(404, String::new());
         assert!(!policy.should_retry(&not_found));
+    }
+
+    #[test]
+    fn test_default_retry_policy_honours_retry_after_up_to_its_max_backoff() {
+        let policy = DefaultRetryPolicy::default();
+        let retry_after = |delay| {
+            TransportError::Transport(TransportErrorKind::HttpErrorWithRetryAfter {
+                error: HttpError {
+                    status: 503,
+                    body: String::new(),
+                },
+                retry_after: delay,
+            })
+        };
+
+        assert_eq!(
+            policy.backoff_hint(&retry_after(Duration::from_secs(5))),
+            Some(Duration::from_secs(5))
+        );
+        assert_eq!(
+            policy.backoff_hint(&retry_after(policy.max_backoff * 2)),
+            Some(policy.max_backoff)
+        );
+        assert_eq!(
+            policy.backoff_hint(&TransportErrorKind::http_error(503, String::new())),
+            None
+        );
     }
 
     #[tokio::test]
