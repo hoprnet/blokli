@@ -135,6 +135,14 @@ lazy_static::lazy_static! {
     .ok();
 }
 
+/// Longest `Retry-After` delay the client honours.
+///
+/// A provider's hint is followed up to this limit, so short rate-limit delays are respected. A
+/// longer hint is cut to this limit: one RPC call can retry more than once, and a long wait inside
+/// it would hold the indexer's processing lock past the deadline of synchronized reads. A longer
+/// outage instead reaches the indexer's batch replay, which releases that lock while it waits.
+const MAX_RETRY_AFTER_HINT: Duration = Duration::from_secs(5);
+
 /// Defines a default retry policy suitable for `RpcClient`.
 /// This is a reimplementation of the legacy "retry policy suitable for `JsonRpcProviderClient`"
 ///
@@ -150,7 +158,7 @@ lazy_static::lazy_static! {
 ///
 /// The retry count, the delay between retries and the compute-unit pacing come from the layer arguments
 /// (`max_rate_limit_retries`, `initial_backoff`, `compute_units_per_second`). [`RetryPolicy::backoff_hint`] returns the
-/// server's `Retry-After` when the error carries one, capped at `max_backoff`, and the layer falls back to its
+/// server's `Retry-After` when the error carries one, capped at a few seconds, and the layer falls back to its
 /// `initial_backoff` otherwise. `min_retries`, `initial_backoff`, `backoff_coefficient`, `max_retry_queue_size` and
 /// `backoff_on_transport_errors` of this struct are kept for configuration compatibility but have no effect in this
 /// layer: there is no exponential backoff, and transport errors are retried with the same delay as any other retryable
@@ -294,9 +302,8 @@ impl RetryPolicy for DefaultRetryPolicy {
             return None;
         };
 
-        // A provider that asks for a delay knows better than a fixed backoff, but never wait
-        // longer than the policy allows.
-        kind.retry_after().map(|retry_after| retry_after.min(self.max_backoff))
+        kind.retry_after()
+            .map(|retry_after| retry_after.min(MAX_RETRY_AFTER_HINT))
     }
 }
 
@@ -1295,8 +1302,8 @@ mod tests {
     use tempfile::{NamedTempFile, tempdir};
 
     use crate::client::{
-        DefaultRetryPolicy, InstrumentedRetryBackoffLayer, RECORDED_RETRIES, SnapshotRequestor, ZeroRetryPolicy,
-        compute_retry_queue_delay_secs,
+        DefaultRetryPolicy, InstrumentedRetryBackoffLayer, MAX_RETRY_AFTER_HINT, RECORDED_RETRIES, SnapshotRequestor,
+        ZeroRetryPolicy, compute_retry_queue_delay_secs,
     };
 
     fn recorded_retries() -> Vec<(String, u32)> {
@@ -1472,12 +1479,12 @@ mod tests {
         };
 
         assert_eq!(
-            policy.backoff_hint(&retry_after(Duration::from_secs(5))),
-            Some(Duration::from_secs(5))
+            policy.backoff_hint(&retry_after(Duration::from_secs(2))),
+            Some(Duration::from_secs(2))
         );
         assert_eq!(
-            policy.backoff_hint(&retry_after(policy.max_backoff * 2)),
-            Some(policy.max_backoff)
+            policy.backoff_hint(&retry_after(Duration::from_secs(60))),
+            Some(MAX_RETRY_AFTER_HINT)
         );
         assert_eq!(
             policy.backoff_hint(&TransportErrorKind::http_error(503, String::new())),
