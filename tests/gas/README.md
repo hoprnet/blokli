@@ -1,7 +1,7 @@
 # Gas fee soak test
 
 Shows what blokli's fee estimator recommends, and which transactions are included, refused or left pending, while the chain base fee climbs
-and falls. It is run by hand and is not part of CI or `just test`.
+and falls. It is run by hand and is not part of CI. `just test` runs the unit tests of the harness, but not the soak run.
 
 ## What it does
 
@@ -10,19 +10,21 @@ and falls. It is run by hand and is not part of CI or `just test`.
    the one just mined, as the protocol allows. The run starts at a floor of 20 wei, climbs through the levels, holds each one, and falls
    back to the floor.
 
-The base fee is not smooth. The scenario follows a clean ramp at `--ramp-speed-percent` of the 12.5% limit (85 by default), and the base fee
-actually set is that ramp times a correlated random factor with a standard deviation of `--noise-percent` (12 by default). Each step is
-still clamped to the protocol limit, so the base fee can fall during a climb and wanders around the level during a hold. The generator is
-seeded (`--seed`), so a run can be repeated. Use `--noise-percent 0 --ramp-speed-percent 100 --stall-percent 0` for the smooth ramp.
+   The base fee is not smooth. The scenario follows a clean ramp at `--ramp-speed-percent` of the 12.5% limit (85 by default), and the base
+   fee actually set is that ramp times a correlated random factor with a standard deviation of `--noise-percent` (12 by default). Each step
+   is still clamped to the protocol limit, so the base fee can fall during a climb and wanders around the level during a hold. The generator
+   is seeded (`--seed`), so a run can be repeated. Use `--noise-percent 0 --ramp-speed-percent 100 --stall-percent 0` for the smooth ramp.
 
-On a ramp the clean trajectory also pauses now and then (`--stall-percent`, 8 by default): with that chance on each ramp block it stops for
-2 to 6 blocks, and the noise is calmer during the pause, so the base fee stays about flat for a few blocks before the climb resumes. With
-the defaults the climb from 20 wei to 10M wei takes about 160 blocks instead of 111, and the later climbs are longer in the same proportion.
-Before the scenario, the harness waits `--warmup-blocks` (12) blocks at the floor without probes, because blokli's tip estimate looks at the
-last 10 blocks and would otherwise still contain transactions from the image's contract deployment. 3. Sends a probe (a native transfer of 1
-wei) through blokli every few blocks. A probe is signed with the fees from blokli's own `chainInfo` estimate and submitted with
-`sendTransactionAsync`. Each probe uses its own funded account, so a stuck probe never blocks the nonces of the next one. 4. Follows every
-probe until blokli reports a final status, and writes one JSON line per block and per probe.
+   On a ramp the clean trajectory also pauses now and then (`--stall-percent`, 8 by default): with that chance on each ramp block it stops
+   for 2 to 6 blocks, and the noise is calmer during the pause, so the base fee stays about flat for a few blocks before the climb resumes.
+   With the defaults the climb from 20 wei to 10M wei takes about 160 blocks instead of 111, and the later climbs are longer in the same
+   proportion. Before the scenario, the harness waits `--warmup-blocks` (12) blocks at the floor without probes, because blokli's tip
+   estimate looks at the last 10 blocks and would otherwise still contain transactions from the image's contract deployment.
+
+3. Sends a probe (a native transfer of 1 wei) through blokli on every block. A probe is signed with the fees from blokli's own `chainInfo`
+   estimate and submitted with `sendTransactionAsync`. Each probe uses its own funded account, so a stuck probe never blocks the nonces of
+   the next one.
+4. Follows every probe until blokli reports a final status, and writes one JSON line per block and per probe.
 
 Default levels: 10 Mwei, 25 Mwei, 50 Mwei, 200 Mwei, 1 gwei, 5 gwei, 10 gwei and 20 gwei, each held for 100 blocks (about 8 minutes at 5 s
 per block, 100 s at 1 s). The way down is continuous, with no holds, and the run goes on for 50 more blocks at the floor (`--tail-blocks`).
@@ -75,8 +77,8 @@ The probes follow what `hopr-chain-connector` does when it submits a transaction
 - After a timeout it never sends the operation again. When blokli diagnosed the nonce as free (`DROPPED` or `NONCE_GAP`) it re-reads the
   nonce from the chain for the next transactions; for `UNDERPRICED`, `QUEUED` and `REPLACED` it keeps it. The report shows this reaction
   next to the diagnosis.
-- Any other refusal is returned as is and the nonce is re-read from the chain, except `REPLACEMENT_UNDERPRICED`, which means the nonce was
-  consumed.
+- Any other refusal is returned as is and the nonce is re-read from the chain, except `INSUFFICIENT_FUNDS` (not submitted, nonce kept) and
+  `REPLACEMENT_UNDERPRICED`, which means the nonce was consumed.
 
 Not mimicked: the connector signs every transaction of a node with one account, in order, so a transaction that stays pending holds back the
 next ones. Each probe here has its own account.
