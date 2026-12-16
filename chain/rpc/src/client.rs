@@ -159,10 +159,10 @@ const MAX_RETRY_AFTER_HINT: Duration = Duration::from_secs(5);
 /// The retry count, the delay between retries and the compute-unit pacing come from the layer arguments
 /// (`max_rate_limit_retries`, `initial_backoff`, `compute_units_per_second`). [`RetryPolicy::backoff_hint`] returns the
 /// server's `Retry-After` when the error carries one, capped at a few seconds, and the layer falls back to its
-/// `initial_backoff` otherwise. `min_retries`, `initial_backoff`, `backoff_coefficient`, `max_retry_queue_size` and
-/// `backoff_on_transport_errors` of this struct are kept for configuration compatibility but have no effect in this
-/// layer: there is no exponential backoff, and transport errors are retried with the same delay as any other retryable
-/// error.
+/// `initial_backoff` otherwise. `min_retries`, `initial_backoff`, `backoff_coefficient`, `max_backoff`,
+/// `max_retry_queue_size` and `backoff_on_transport_errors` of this struct are kept for configuration compatibility
+/// but have no effect in this layer: there is no exponential backoff, and transport errors are retried with the same
+/// delay as any other retryable error.
 ///
 /// Batch retry semantics differ from alloy 2.5.0's `RetryBackoffLayer`, so the two layers are not interchangeable.
 /// A batch response is retried only when every item failed with a retryable error. A mixed batch (any item succeeded
@@ -1466,7 +1466,7 @@ mod tests {
     }
 
     #[test]
-    fn test_default_retry_policy_honours_retry_after_up_to_its_max_backoff() {
+    fn test_default_retry_policy_caps_retry_after_hints() {
         let policy = DefaultRetryPolicy::default();
         let retry_after = |delay| {
             TransportError::Transport(TransportErrorKind::HttpErrorWithRetryAfter {
