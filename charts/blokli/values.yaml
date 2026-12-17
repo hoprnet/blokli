@@ -280,6 +280,13 @@ monitoring:
         ## @param monitoring.prometheusRule.rules.fcrFalseConfirmation.for How long the condition must persist across evaluations before firing
         ##
         for: 1m
+      safeGapZero:
+        ## @param monitoring.prometheusRule.rules.safeGapZero.enabled Enable the blokli-safe-gap-zero alert
+        ##
+        enabled: true
+        ## @param monitoring.prometheusRule.rules.safeGapZero.for How long the safe block must equal the latest block before firing
+        ##
+        for: 10m
       transactionFailedShort:
         ## @param monitoring.prometheusRule.rules.transactionFailedShort.enabled Enable the blokli-transaction-failed-short alert
         ##
