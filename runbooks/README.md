@@ -34,6 +34,7 @@ Alerts derived from the same readiness logic that gates the `/readyz` endpoint.
 | --------------------------------------------------- | -------- | --------------- | ---------------------------------------------------- |
 | [Blokli Unhealthy](blokli-unhealthy.md)             | Critical | DevOps Engineer | The readiness check is not reporting the "ok" status |
 | [Blokli State Corrupted](blokli-state-corrupted.md) | Critical | DevOps Engineer | The readiness check reported a database query error  |
+| [Blokli Safe Gap Zero](blokli-safe-gap-zero.md) | Warning | DevOps Engineer | The safe block equals the latest block |
 
 ## Transaction Execution
 
