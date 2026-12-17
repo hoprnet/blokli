@@ -2,9 +2,8 @@
 //! and parameters of client layers. The underlying HTTP transport layer is defined in `transport.rs`.
 //!
 //! Extended layers of RPC clients:
-//! - Replace the legacy retry backoff layer with [`InstrumentedRetryBackoffLayer`], which records the number of retries
-//!   per packet. The backoff calculation still needs to be improved, as the number of retries is not passed to the
-//!   `backoff_hint` method.
+//! - Replace the legacy retry backoff layer with [`InstrumentedRetryBackoffLayer`], which applies the backoff, minimum
+//!   retries and retry queue limit of [`DefaultRetryPolicy`] and records the number of retries per packet.
 //! - Add Metrics Layer
 //! - Add Snapshot Layer
 //! - Use tokio runtime for most of the tests
@@ -68,7 +67,7 @@ pub const EIP1559_FEE_ESTIMATION_DEFAULT_PRIORITY_FEE_GNOSIS: u128 = 100_000_000
 #[cfg(all(feature = "telemetry", not(test)))]
 use hopr_types::telemetry::{MultiCounter, MultiHistogram};
 
-use crate::{rpc::DEFAULT_GAS_ORACLE_URL, transport::HttpRequestor};
+use crate::{RetryAction, RetryPolicy as LocalRetryPolicy, rpc::DEFAULT_GAS_ORACLE_URL, transport::HttpRequestor};
 
 #[derive(Debug)]
 struct SnapshotIoError {
@@ -144,16 +143,22 @@ lazy_static::lazy_static! {
 /// - Transport error (e.g. connection timeout)
 /// - Serde error (some of these are treated as JSON RPC error above, if an error code can be obtained).
 ///
-/// Only part of this policy is used by [`InstrumentedRetryBackoffLayer`]:
-/// - `retryable_json_rpc_errors` and `retryable_http_errors` (plus transport errors) decide whether a failure is
-///   retried, through [`RetryPolicy::should_retry`].
+/// Only part of this policy is used by alloy's `RetryBackoffLayer`: [`RetryPolicy::should_retry`] decides whether a
+/// failure is retried, and [`RetryPolicy::backoff_hint`] returns `None` because that layer does not pass the retry
+/// count.
 ///
-/// The retry count, the fixed delay between retries and the compute-unit pacing come from the layer arguments
-/// (`max_rate_limit_retries`, `initial_backoff`, `compute_units_per_second`). [`RetryPolicy::backoff_hint`] currently
-/// returns `None`, so the delay is always the layer's `initial_backoff`. `min_retries`, `initial_backoff`,
-/// `backoff_coefficient`, `max_backoff`, `max_retry_queue_size` and `backoff_on_transport_errors` of this struct are
-/// kept for configuration compatibility but have no effect in this layer: there is no exponential backoff, and
-/// transport errors are retried with the same fixed delay as any other retryable error.
+/// [`InstrumentedRetryBackoffLayer`] uses the whole policy through the local [`crate::RetryPolicy`] trait:
+/// - `retryable_json_rpc_errors`, `retryable_http_errors` and transport errors decide whether a failure is retried,
+///   through [`RetryPolicy::should_retry`].
+/// - Retry number `n` waits `initial_backoff * (1 + backoff_coefficient)^(n - 1)`, capped at `max_backoff`.
+/// - `min_retries` retries any error while `n <= min_retries`, even one `should_retry` rejects.
+/// - `backoff_on_transport_errors` makes errors that leave no usable response use the growing backoff; otherwise they
+///   wait a constant `initial_backoff`.
+/// - `max_retry_queue_size` limits how many requests may join the retry phase; an admitted request keeps its slot for
+///   its later retries.
+///
+/// The retry count cap and the compute-unit pacing come from the layer arguments (`max_rate_limit_retries`,
+/// `compute_units_per_second`).
 ///
 /// Batch retry semantics differ from alloy 2.5.0's `RetryBackoffLayer`, so the two layers are not interchangeable.
 /// A batch response is retried only when every item failed with a retryable error. A mixed batch (any item succeeded
@@ -165,6 +170,9 @@ lazy_static::lazy_static! {
 pub struct DefaultRetryPolicy {
     /// Minimum number of retries of any error, regardless the error code.
     ///
+    /// Batch items still need an error accepted by `should_retry`: this setting does not turn a
+    /// mixed batch into a retry candidate.
+    ///
     /// Default is 0.
     #[validate(range(min = 0))]
     #[default(Some(0))]
@@ -172,11 +180,11 @@ pub struct DefaultRetryPolicy {
 
     /// Initial wait before retries.
     ///
-    /// NOTE: Transport and connection errors (such as connection timeouts) are retried at
-    /// a constant rate (no backoff) with this delay if `backoff_on_transport_errors` is not set.
+    /// NOTE: Transport errors that leave no usable response are retried at a constant rate (no
+    /// backoff) with this delay if `backoff_on_transport_errors` is not set.
     ///
-    /// Default is 1 second.
-    #[default(Duration::from_secs(1))]
+    /// Default is 100 milliseconds.
+    #[default(Duration::from_millis(100))]
     pub initial_backoff: Duration,
 
     /// Backoff coefficient by which will be each retry multiplied.
@@ -195,7 +203,11 @@ pub struct DefaultRetryPolicy {
     /// Default is 30 seconds.
     #[default(Duration::from_secs(30))]
     pub max_backoff: Duration,
-    /// Indicates whether to also apply backoff to transport and connection errors (such as connection timeouts).
+    /// Indicates whether to also apply the growing backoff to errors that leave no usable response.
+    ///
+    /// Only these errors are affected. Connection timeouts are not retried by this policy unless
+    /// `min_retries` allows it. When unset, errors that leave no usable response are retried at a
+    /// constant `initial_backoff`.
     ///
     /// Default is false.
     pub backoff_on_transport_errors: bool,
@@ -215,9 +227,10 @@ pub struct DefaultRetryPolicy {
     )]
     pub retryable_http_errors: Vec<http::StatusCode>,
 
-    /// Maximum number of different requests that are being retried at the same time.
+    /// Maximum number of different requests that may be in their retry phase at the same time.
     ///
-    /// If any additional request fails after this number is attained, it won't be retried.
+    /// A request is admitted when it first enters the retry phase; if its position reaches this
+    /// number, it is not retried. An admitted request keeps its position for its later retries.
     ///
     /// Default is 100
     #[validate(range(min = 5))]
@@ -285,10 +298,53 @@ impl RetryPolicy for DefaultRetryPolicy {
         }
     }
 
-    // TODO(#7140): original implementation requires input param of `num_retries`
-    // next_backoff = initial_backoff * (1 + backoff_coefficient)^(num_retries - 1)
+    /// Alloy's `RetryBackoffLayer` does not pass the retry count, so it cannot use the growing backoff.
     fn backoff_hint(&self, _error: &TransportError) -> Option<Duration> {
         None
+    }
+}
+
+impl DefaultRetryPolicy {
+    /// Computes the delay before retry number `retry_number` (one-based), capped at `max_backoff`.
+    fn backoff_for_retry(&self, retry_number: u32) -> Duration {
+        if self.initial_backoff.is_zero() {
+            return Duration::ZERO;
+        }
+
+        let exponent = retry_number.saturating_sub(1);
+        // A negative or NaN coefficient means a constant backoff.
+        let factor = (1.0 + self.backoff_coefficient.max(0.0)).powi(i32::try_from(exponent).unwrap_or(i32::MAX));
+        let delay =
+            Duration::try_from_secs_f64(self.initial_backoff.as_secs_f64() * factor).unwrap_or(self.max_backoff);
+        delay.min(self.max_backoff)
+    }
+}
+
+impl LocalRetryPolicy<TransportError> for DefaultRetryPolicy {
+    fn is_retryable_error(&self, err: &TransportError, retry_number: u32, retry_queue_size: u32) -> RetryAction {
+        // `retry_queue_size` is the request's position among retrying requests: the position it
+        // would take when joining, or its fixed position once admitted. A request at or beyond the
+        // limit is not admitted; an admitted request keeps its position on later retries and is
+        // never evicted by requests that join after it.
+        if retry_queue_size >= self.max_retry_queue_size {
+            return RetryAction::NoRetry;
+        }
+
+        let retryable = self.should_retry(err);
+        if !retryable && !self.min_retries.is_some_and(|min| retry_number <= min) {
+            return RetryAction::NoRetry;
+        }
+
+        // Errors that leave no usable response wait a constant delay unless backoff is enabled for them.
+        let transport_without_response = matches!(
+            err,
+            TransportError::NullResp | TransportError::Transport(TransportErrorKind::MissingBatchResponse(_))
+        );
+        if retryable && transport_without_response && !self.backoff_on_transport_errors {
+            return RetryAction::RetryAfter(self.initial_backoff.min(self.max_backoff));
+        }
+
+        RetryAction::RetryAfter(self.backoff_for_retry(retry_number))
     }
 }
 
@@ -304,13 +360,15 @@ impl RetryPolicy for ZeroRetryPolicy {
     }
 }
 
-/// Retry layer that follows Alloy's retry and compute-budget behavior for single requests while
-/// recording the number of retries for each completed packet (one observation per single request,
-/// one labelled `batch` per batch). Batch retry semantics differ, see [`DefaultRetryPolicy`].
+impl LocalRetryPolicy<TransportError> for ZeroRetryPolicy {}
+
+/// Retry layer that applies [`DefaultRetryPolicy`]'s backoff and retry limits to single requests
+/// and follows Alloy's compute-budget behavior while recording the number of retries for each
+/// completed packet (one observation per single request, one labelled `batch` per batch).
+/// Batch retry semantics differ, see [`DefaultRetryPolicy`].
 #[derive(Debug, Clone)]
 pub struct InstrumentedRetryBackoffLayer<P> {
     max_rate_limit_retries: u32,
-    initial_backoff: u64,
     compute_units_per_second: u64,
     policy: P,
 }
@@ -321,9 +379,8 @@ impl<P> InstrumentedRetryBackoffLayer<P> {
     /// # Arguments
     ///
     /// * `max_rate_limit_retries` - How many times a retryable request is retried before failing
-    /// * `initial_backoff` - Fallback delay in milliseconds when the policy offers no backoff hint
     /// * `compute_units_per_second` - Provider compute budget used to pace queued retries
-    /// * `policy` - Decides which transport errors are worth retrying
+    /// * `policy` - Decides whether a failed request is retried and after which delay
     ///
     /// # Examples
     ///
@@ -332,20 +389,13 @@ impl<P> InstrumentedRetryBackoffLayer<P> {
     /// let layer = InstrumentedRetryBackoffLayer::new_with_policy(
     ///     5,
     ///     100,
-    ///     100,
     ///     DefaultRetryPolicy::default(),
     /// );
     /// let client = ClientBuilder::default().layer(layer).transport(transport, false);
     /// ```
-    pub const fn new_with_policy(
-        max_rate_limit_retries: u32,
-        initial_backoff: u64,
-        compute_units_per_second: u64,
-        policy: P,
-    ) -> Self {
+    pub const fn new_with_policy(max_rate_limit_retries: u32, compute_units_per_second: u64, policy: P) -> Self {
         Self {
             max_rate_limit_retries,
-            initial_backoff,
             compute_units_per_second,
             policy,
         }
@@ -354,7 +404,7 @@ impl<P> InstrumentedRetryBackoffLayer<P> {
 
 impl<S, P> Layer<S> for InstrumentedRetryBackoffLayer<P>
 where
-    P: RetryPolicy + Clone,
+    P: RetryPolicy + LocalRetryPolicy<TransportError> + Clone,
 {
     type Service = InstrumentedRetryBackoffService<S, P>;
 
@@ -362,10 +412,10 @@ where
         InstrumentedRetryBackoffService {
             inner,
             max_rate_limit_retries: self.max_rate_limit_retries,
-            initial_backoff: self.initial_backoff,
             compute_units_per_second: self.compute_units_per_second,
             policy: self.policy.clone(),
             requests_enqueued: Arc::new(AtomicU32::new(0)),
+            requests_retrying: Arc::new(AtomicU32::new(0)),
         }
     }
 }
@@ -374,8 +424,8 @@ where
 ///
 /// This is not constructed directly; it is the layer's associated service type, produced by
 /// [`Layer::layer`] and named here only because it appears in that public signature. It retries
-/// requests the policy considers retryable, paces those retries against the provider's compute
-/// budget, and records the retry count once for each completed packet.
+/// requests the policy considers retryable, waits the delay the policy asks for, paces those retries
+/// against the provider's compute budget, and records the retry count once for each completed packet.
 ///
 /// A batch response is retried as a whole only when every item failed with a retryable error.
 /// Otherwise the packet is returned intact and each call reads its own response, so a failing
@@ -388,17 +438,17 @@ where
 /// # use blokli_chain_rpc::client::{DefaultRetryPolicy, InstrumentedRetryBackoffLayer};
 /// // Obtained by applying the layer, never built by hand:
 /// let client = ClientBuilder::default()
-///     .layer(InstrumentedRetryBackoffLayer::new_with_policy(5, 100, 100, DefaultRetryPolicy::default()))
+///     .layer(InstrumentedRetryBackoffLayer::new_with_policy(5, 100, DefaultRetryPolicy::default()))
 ///     .transport(transport, false);
 /// ```
 #[derive(Debug, Clone)]
 pub struct InstrumentedRetryBackoffService<S, P> {
     inner: S,
     max_rate_limit_retries: u32,
-    initial_backoff: u64,
     compute_units_per_second: u64,
     policy: P,
     requests_enqueued: Arc<AtomicU32>,
+    requests_retrying: Arc<AtomicU32>,
 }
 
 #[derive(Debug)]
@@ -416,6 +466,30 @@ impl QueuedRetryRequest {
 impl Drop for QueuedRetryRequest {
     fn drop(&mut self) {
         self.requests_enqueued.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Counts a request as retrying until it stops retrying, whichever way it leaves the retry loop.
+/// The position reserved when the request joins the retry phase stays fixed for all its retries.
+#[derive(Debug)]
+struct RetryingRequest {
+    requests_retrying: Arc<AtomicU32>,
+    queue_position: u32,
+}
+
+impl RetryingRequest {
+    fn new(requests_retrying: Arc<AtomicU32>) -> Self {
+        let queue_position = requests_retrying.fetch_add(1, Ordering::SeqCst);
+        Self {
+            requests_retrying,
+            queue_position,
+        }
+    }
+}
+
+impl Drop for RetryingRequest {
+    fn drop(&mut self) {
+        self.requests_retrying.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -486,7 +560,7 @@ fn record_rpc_retries(_label: &str, _retry_count: u32) {}
 impl<S, P> Service<RequestPacket> for InstrumentedRetryBackoffService<S, P>
 where
     S: Service<RequestPacket, Future = TransportFut<'static>, Error = TransportError> + Send + 'static + Clone,
-    P: RetryPolicy + Clone + 'static,
+    P: RetryPolicy + LocalRetryPolicy<TransportError> + Clone + 'static,
 {
     type Error = TransportError;
     type Future = TransportFut<'static>;
@@ -508,6 +582,7 @@ where
         Box::pin(async move {
             let (_queued_request, ahead_in_queue) = QueuedRetryRequest::new(this.requests_enqueued.clone());
             let mut retry_count = 0;
+            let mut retrying_request: Option<RetryingRequest> = None;
 
             loop {
                 let error = match inner.call(request.clone()).await {
@@ -530,10 +605,33 @@ where
                     Err(error) => error,
                 };
 
-                if !this.policy.should_retry(&error) {
-                    record_rpc_retries(&metric_label, retry_count);
-                    return Err(error);
-                }
+                // A request that is not retrying yet first asks the policy without reserving a slot,
+                // so a non-retryable error never touches the retry counter. Only a retryable answer
+                // reserves a slot; the policy is then asked again with the reserved position, which
+                // can still be refused if other requests filled the queue in between. Requests that
+                // are already retrying keep using their fixed position.
+                let retry_queue_size = retrying_request.as_ref().map(|retrying| retrying.queue_position);
+                let action = this.policy.is_retryable_error(
+                    &error,
+                    retry_count + 1,
+                    retry_queue_size.unwrap_or_else(|| this.requests_retrying.load(Ordering::SeqCst)),
+                );
+                let action = match action {
+                    RetryAction::RetryAfter(_) if retry_queue_size.is_none() => {
+                        let retrying = RetryingRequest::new(this.requests_retrying.clone());
+                        let queue_position = retrying.queue_position;
+                        retrying_request = Some(retrying);
+                        this.policy.is_retryable_error(&error, retry_count + 1, queue_position)
+                    }
+                    action => action,
+                };
+                let retry_delay = match action {
+                    RetryAction::NoRetry => {
+                        record_rpc_retries(&metric_label, retry_count);
+                        return Err(error);
+                    }
+                    RetryAction::RetryAfter(delay) => delay,
+                };
 
                 if retry_count >= this.max_rate_limit_retries {
                     record_rpc_retries(&metric_label, retry_count);
@@ -542,10 +640,6 @@ where
                 retry_count += 1;
 
                 let current_queued_requests = this.requests_enqueued.load(Ordering::SeqCst) as u64;
-                let retry_delay = this
-                    .policy
-                    .backoff_hint(&error)
-                    .unwrap_or_else(|| Duration::from_millis(this.initial_backoff));
                 let queue_delay = Duration::from_secs(compute_retry_queue_delay_secs(
                     this.compute_units_per_second,
                     current_queued_requests,
@@ -1277,14 +1371,19 @@ mod tests {
         primitives::U64,
         providers::{Provider, ProviderBuilder},
         rpc::client::{BatchRequest, ClientBuilder},
-        transports::{http::ReqwestTransport, layers::RetryBackoffLayer},
+        transports::{
+            HttpError, TransportError, TransportErrorKind, http::ReqwestTransport, layers::RetryBackoffLayer,
+        },
     };
     use serde_json::json;
     use tempfile::{NamedTempFile, tempdir};
 
-    use crate::client::{
-        DefaultRetryPolicy, InstrumentedRetryBackoffLayer, RECORDED_RETRIES, SnapshotRequestor, ZeroRetryPolicy,
-        compute_retry_queue_delay_secs,
+    use crate::{
+        RetryAction, RetryPolicy as LocalRetryPolicy,
+        client::{
+            DefaultRetryPolicy, InstrumentedRetryBackoffLayer, RECORDED_RETRIES, SnapshotRequestor, ZeroRetryPolicy,
+            compute_retry_queue_delay_secs,
+        },
     };
 
     fn recorded_retries() -> Vec<(String, u32)> {
@@ -1301,6 +1400,103 @@ mod tests {
         assert_eq!(compute_retry_queue_delay_secs(330, 32, 16), 1);
         // A tiny budget never divides by zero.
         assert_eq!(compute_retry_queue_delay_secs(0, 3, 3), 3);
+    }
+
+    fn retryable_http_error() -> TransportError {
+        TransportError::Transport(TransportErrorKind::HttpError(HttpError {
+            status: http::StatusCode::TOO_MANY_REQUESTS.as_u16(),
+            body: String::new(),
+        }))
+    }
+
+    #[test]
+    fn test_retry_policy_backoff_grows_and_caps() {
+        let policy = DefaultRetryPolicy {
+            initial_backoff: Duration::from_millis(100),
+            backoff_coefficient: 0.5,
+            max_backoff: Duration::from_millis(200),
+            ..DefaultRetryPolicy::default()
+        };
+        let error = retryable_http_error();
+
+        // 100, 100 * 1.5, 100 * 1.5^2 capped at 200.
+        assert_eq!(
+            policy.is_retryable_error(&error, 1, 0),
+            RetryAction::RetryAfter(Duration::from_millis(100))
+        );
+        assert_eq!(
+            policy.is_retryable_error(&error, 2, 0),
+            RetryAction::RetryAfter(Duration::from_millis(150))
+        );
+        assert_eq!(
+            policy.is_retryable_error(&error, 3, 0),
+            RetryAction::RetryAfter(Duration::from_millis(200))
+        );
+        // A huge retry number overflows the f64 computation and falls back to the cap.
+        assert_eq!(
+            policy.is_retryable_error(&error, u32::MAX, 0),
+            RetryAction::RetryAfter(Duration::from_millis(200))
+        );
+    }
+
+    #[test]
+    fn test_retry_policy_transport_error_backoff_flag() {
+        let policy = DefaultRetryPolicy {
+            initial_backoff: Duration::from_millis(100),
+            backoff_coefficient: 0.5,
+            max_backoff: Duration::from_secs(1),
+            ..DefaultRetryPolicy::default()
+        };
+        let errors = [
+            TransportError::NullResp,
+            TransportError::Transport(TransportErrorKind::MissingBatchResponse(0u64.into())),
+        ];
+
+        // Without the flag, these errors wait the constant initial backoff at any retry number.
+        for error in &errors {
+            assert_eq!(
+                policy.is_retryable_error(error, 3, 0),
+                RetryAction::RetryAfter(Duration::from_millis(100))
+            );
+        }
+
+        let policy = DefaultRetryPolicy {
+            backoff_on_transport_errors: true,
+            ..policy
+        };
+        // With the flag, retry 3 waits 100 * 1.5^2.
+        for error in &errors {
+            assert_eq!(
+                policy.is_retryable_error(error, 3, 0),
+                RetryAction::RetryAfter(Duration::from_millis(225))
+            );
+        }
+
+        // The constant transport delay is also capped by max_backoff.
+        let capped_policy = DefaultRetryPolicy {
+            initial_backoff: Duration::from_millis(60),
+            max_backoff: Duration::from_millis(30),
+            ..DefaultRetryPolicy::default()
+        };
+        assert_eq!(
+            capped_policy.is_retryable_error(&TransportError::NullResp, 1, 0),
+            RetryAction::RetryAfter(Duration::from_millis(30))
+        );
+    }
+
+    #[test]
+    fn test_retry_policy_respects_max_retry_queue_size() {
+        let policy = DefaultRetryPolicy {
+            max_retry_queue_size: 5,
+            ..DefaultRetryPolicy::default()
+        };
+        let error = TransportError::NullResp;
+
+        assert!(matches!(
+            policy.is_retryable_error(&error, 1, 4),
+            RetryAction::RetryAfter(_)
+        ));
+        assert_eq!(policy.is_retryable_error(&error, 1, 5), RetryAction::NoRetry);
     }
 
     #[tokio::test]
@@ -1458,7 +1654,6 @@ mod tests {
             .layer(InstrumentedRetryBackoffLayer::new_with_policy(
                 2,
                 1,
-                1,
                 simple_json_rpc_retry_policy,
             ))
             .transport(transport_client.clone(), transport_client.guess_local());
@@ -1512,9 +1707,8 @@ mod tests {
             ..DefaultRetryPolicy::default()
         };
         let rpc_client = ClientBuilder::default()
-            .layer(RetryBackoffLayer::new_with_policy(
+            .layer(InstrumentedRetryBackoffLayer::new_with_policy(
                 2,
-                1,
                 1,
                 simple_json_rpc_retry_policy,
             ))
@@ -1545,7 +1739,7 @@ mod tests {
     async fn test_client_should_retry_on_nonretryable_json_rpc_error_if_min_retries_is_given() {
         let mut server = mockito::Server::new_async().await;
 
-        let _m = server
+        let m = server
             .mock("POST", "/")
             .with_status(200)
             .match_body(mockito::Matcher::PartialJson(json!({"method": "eth_blockNumber"})))
@@ -1571,9 +1765,8 @@ mod tests {
             ..DefaultRetryPolicy::default()
         };
         let rpc_client = ClientBuilder::default()
-            .layer(RetryBackoffLayer::new_with_policy(
+            .layer(InstrumentedRetryBackoffLayer::new_with_policy(
                 2,
-                1,
                 1,
                 simple_json_rpc_retry_policy,
             ))
@@ -1586,8 +1779,8 @@ mod tests {
             .await
             .expect_err("expected error");
 
-        // FIXME: implement minimum retry, and enable the assert
-        // m.assert();
+        // The first failure is retried because it is still within the minimum, the second is not.
+        m.assert();
         assert!(matches!(
             err,
             hopr_bindings::exports::alloy::transports::RpcError::ErrorResp(..)
@@ -1599,6 +1792,58 @@ mod tests {
         //     client.requests_enqueued.load(Ordering::SeqCst),
         //     "retry queue should be zero when policy says no more retries"
         // );
+    }
+
+    #[tokio::test]
+    async fn test_client_returns_nonretryable_error_when_retry_cap_is_reached() {
+        let mut server = mockito::Server::new_async().await;
+
+        let m = server
+            .mock("POST", "/")
+            .with_status(200)
+            .match_body(mockito::Matcher::PartialJson(json!({"method": "eth_blockNumber"})))
+            .with_body(
+                r#"{
+              "jsonrpc": "2.0",
+              "id": 1,
+              "error": {
+                "message": "some message",
+                "code": -32000
+              }
+            }"#,
+            )
+            .expect(3)
+            .create();
+
+        let transport_client = ReqwestTransport::new(url::Url::parse(&server.url()).unwrap());
+
+        let simple_json_rpc_retry_policy = DefaultRetryPolicy {
+            initial_backoff: Duration::from_millis(1),
+            retryable_json_rpc_errors: vec![],
+            min_retries: Some(2),
+            ..DefaultRetryPolicy::default()
+        };
+        let rpc_client = ClientBuilder::default()
+            .layer(InstrumentedRetryBackoffLayer::new_with_policy(
+                2,
+                1,
+                simple_json_rpc_retry_policy,
+            ))
+            .transport(transport_client.clone(), transport_client.guess_local());
+
+        let provider = ProviderBuilder::new().connect_client(rpc_client);
+
+        let err = provider
+            .raw_request::<(), U64>("eth_blockNumber".into(), ())
+            .await
+            .expect_err("expected error");
+
+        // Two minimum retries are used, then the original non-retryable error is returned.
+        m.assert();
+        assert!(matches!(
+            err,
+            hopr_bindings::exports::alloy::transports::RpcError::ErrorResp(..)
+        ));
     }
 
     #[tokio::test]
@@ -1630,9 +1875,8 @@ mod tests {
             ..DefaultRetryPolicy::default()
         };
         let rpc_client = ClientBuilder::default()
-            .layer(RetryBackoffLayer::new_with_policy(
+            .layer(InstrumentedRetryBackoffLayer::new_with_policy(
                 2,
-                1,
                 1,
                 simple_json_rpc_retry_policy,
             ))
@@ -1735,9 +1979,11 @@ mod tests {
         let rpc_client = ClientBuilder::default()
             .layer(InstrumentedRetryBackoffLayer::new_with_policy(
                 2,
-                1,
                 100,
-                DefaultRetryPolicy::default(),
+                DefaultRetryPolicy {
+                    initial_backoff: Duration::from_millis(1),
+                    ..DefaultRetryPolicy::default()
+                },
             ))
             .transport(transport_client.clone(), transport_client.guess_local());
         let provider = ProviderBuilder::new().connect_client(rpc_client);
@@ -1784,9 +2030,9 @@ mod tests {
         let rpc_client = ClientBuilder::default()
             .layer(InstrumentedRetryBackoffLayer::new_with_policy(
                 2,
-                1,
                 100,
                 DefaultRetryPolicy {
+                    initial_backoff: Duration::from_millis(1),
                     retryable_json_rpc_errors: vec![],
                     ..DefaultRetryPolicy::default()
                 },
@@ -1849,9 +2095,11 @@ mod tests {
         let rpc_client = ClientBuilder::default()
             .layer(InstrumentedRetryBackoffLayer::new_with_policy(
                 2,
-                1,
                 100,
-                DefaultRetryPolicy::default(),
+                DefaultRetryPolicy {
+                    initial_backoff: Duration::from_millis(1),
+                    ..DefaultRetryPolicy::default()
+                },
             ))
             .transport(transport_client.clone(), transport_client.guess_local());
         let provider = ProviderBuilder::new().connect_client(rpc_client);
@@ -1919,9 +2167,11 @@ mod tests {
         let rpc_client = ClientBuilder::default()
             .layer(InstrumentedRetryBackoffLayer::new_with_policy(
                 2,
-                1,
                 100,
-                DefaultRetryPolicy::default(),
+                DefaultRetryPolicy {
+                    initial_backoff: Duration::from_millis(1),
+                    ..DefaultRetryPolicy::default()
+                },
             ))
             .transport(transport_client.clone(), transport_client.guess_local());
         let provider = ProviderBuilder::new().connect_client(rpc_client);
