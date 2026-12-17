@@ -400,24 +400,30 @@ impl BlokliDbInfoOperations for BlokliDb {
 #[cfg(test)]
 mod tests {
     use blokli_db_entity::{
+        curvy_committed_note, curvy_committed_nullifier, curvy_pending_note, curvy_shard_root, curvy_sync_checkpoint,
         hopr_balance, native_balance,
         prelude::{
-            Account, HoprBalance as HoprBalanceEntity, HoprNodeSafeRegistration, HoprSafeContract,
-            HoprSafeContractState, HoprSafeOwnerState, HoprSafeRedeemedStats, HoprSafeThresholdState, NativeBalance,
-            ServiceEntry, ServiceEntryState, ServiceRegistryConfig, ServiceType as ServiceTypeEntity, ServiceTypeState,
+            Account, Announcement, Channel, ChannelState, CurvyCommittedNote, CurvyCommittedNullifier,
+            CurvyPendingNote, CurvyShardRoot, CurvySyncCheckpoint, HoprBalance as HoprBalanceEntity,
+            HoprNodeSafeRegistration, HoprSafeContract, HoprSafeContractState, HoprSafeOwnerState,
+            HoprSafeRedeemedStats, HoprSafeThresholdState, NativeBalance, ServiceEntry, ServiceEntryState,
+            ServiceRegistryConfig, ServiceType as ServiceTypeEntity, ServiceTypeState,
         },
         service_entry, service_entry_state, service_type, service_type_state,
     };
     use hex_literal::hex;
     use hopr_types::{
         crypto::prelude::{Keypair, OffchainKeypair},
+        internal::channels::{ChannelEntry, ChannelStatus},
         primitive::{balance::HoprBalance, prelude::Address},
     };
+    use multiaddr::Multiaddr;
     use sea_orm::{ActiveModelTrait, EntityTrait, PaginatorTrait, Set};
 
     use crate::{
-        BlokliDbGeneralModelOperations, TargetDb, accounts::BlokliDbAccountOperations, db::BlokliDb,
-        info::BlokliDbInfoOperations, node_safe_registrations::BlokliDbNodeSafeRegistrationOperations,
+        BlokliDbGeneralModelOperations, TargetDb, accounts::BlokliDbAccountOperations,
+        channels::BlokliDbChannelOperations, db::BlokliDb, info::BlokliDbInfoOperations,
+        node_safe_registrations::BlokliDbNodeSafeRegistrationOperations,
         safe_contracts::BlokliDbSafeContractOperations, safe_history::BlokliDbSafeHistoryOperations,
         safe_redeemed_stats::BlokliDbSafeRedeemedStatsOperations,
     };
@@ -571,6 +577,18 @@ mod tests {
 
         db.upsert_account(None, 1, *ADDR_1, *OffchainKeypair::random().public(), None, 10, 0, 0)
             .await?;
+        db.upsert_account(None, 2, *ADDR_2, *OffchainKeypair::random().public(), None, 10, 0, 1)
+            .await?;
+        let maddr: Multiaddr = "/ip4/1.2.3.4/tcp/8000".parse()?;
+        db.insert_announcement(None, *ADDR_1, maddr, 11).await?;
+        let channel = ChannelEntry::builder()
+            .between(*ADDR_1, *ADDR_2)
+            .balance(HoprBalance::from(1000u32))
+            .ticket_index(1u64)
+            .status(ChannelStatus::Open)
+            .epoch(1u32)
+            .build()?;
+        db.upsert_channel(None, channel, 12, 0, 0).await?;
         db.create_safe_contract(None, *ADDR_1, *ADDR_2, *ADDR_2, 100, 0, 0)
             .await?;
         db.apply_safe_owner_snapshot(None, *ADDR_1, vec![*ADDR_2], "1".into(), 150)
@@ -595,6 +613,84 @@ mod tests {
             last_changed_block: Set(1),
             last_changed_tx_index: Set(0),
             last_changed_log_index: Set(0),
+            ..Default::default()
+        }
+        .insert(c)
+        .await?;
+
+        curvy_pending_note::ActiveModel {
+            note_id: Set(vec![1; 32]),
+            ephemeral_key_x: Set(vec![2; 32]),
+            ephemeral_key_y: Set(vec![3; 32]),
+            view_tag: Set(1),
+            token_id: Set(vec![4; 32]),
+            amount: Set(vec![5; 32]),
+            is_plaintext: Set(true),
+            event_item_index: Set(0),
+            chain_tx_hash: Set(vec![6; 32]),
+            block_hash: Set(vec![7; 32]),
+            published_block: Set(10),
+            published_tx_index: Set(0),
+            published_log_index: Set(0),
+            ..Default::default()
+        }
+        .insert(c)
+        .await?;
+        curvy_committed_note::ActiveModel {
+            batch_index: Set(vec![1; 32]),
+            note_id: Set(vec![1; 32]),
+            event_item_index: Set(0),
+            chain_tx_hash: Set(vec![6; 32]),
+            block_hash: Set(vec![7; 32]),
+            published_block: Set(10),
+            published_tx_index: Set(0),
+            published_log_index: Set(1),
+            leaf_index: Set(0),
+            ..Default::default()
+        }
+        .insert(c)
+        .await?;
+        curvy_committed_nullifier::ActiveModel {
+            batch_index: Set(vec![1; 32]),
+            nullifier: Set(vec![8; 32]),
+            event_item_index: Set(0),
+            chain_tx_hash: Set(vec![6; 32]),
+            block_hash: Set(vec![7; 32]),
+            published_block: Set(10),
+            published_tx_index: Set(0),
+            published_log_index: Set(2),
+            nullifier_index: Set(0),
+            ..Default::default()
+        }
+        .insert(c)
+        .await?;
+        curvy_shard_root::ActiveModel {
+            tree_version: Set(1),
+            shard_height: Set(1),
+            shard_index: Set(0),
+            root: Set(vec![9; 32]),
+            block_hash: Set(vec![7; 32]),
+            chain_tx_hash: Set(vec![6; 32]),
+            completion_block: Set(10),
+            completion_tx_index: Set(0),
+            completion_log_index: Set(3),
+            completion_event_item_index: Set(0),
+            ..Default::default()
+        }
+        .insert(c)
+        .await?;
+        curvy_sync_checkpoint::ActiveModel {
+            block_number: Set(10),
+            block_hash: Set(vec![7; 32]),
+            aggregator_address: Set(vec![0x44; 20]),
+            tree_version: Set(1),
+            tree_depth: Set(1),
+            shard_height: Set(1),
+            leaf_count: Set(1),
+            nullifier_count: Set(1),
+            shard_count: Set(1),
+            root: Set(vec![9; 32]),
+            frontier_snapshot: Set(vec![0]),
             ..Default::default()
         }
         .insert(c)
@@ -655,6 +751,14 @@ mod tests {
 
         assert!(db.index_is_empty().await?);
         assert_eq!(Account::find().count(c).await?, 0);
+        assert_eq!(Announcement::find().count(c).await?, 0);
+        assert_eq!(Channel::find().count(c).await?, 0);
+        assert_eq!(ChannelState::find().count(c).await?, 0);
+        assert_eq!(CurvyPendingNote::find().count(c).await?, 0);
+        assert_eq!(CurvyCommittedNote::find().count(c).await?, 0);
+        assert_eq!(CurvyCommittedNullifier::find().count(c).await?, 0);
+        assert_eq!(CurvyShardRoot::find().count(c).await?, 0);
+        assert_eq!(CurvySyncCheckpoint::find().count(c).await?, 0);
         assert_eq!(HoprSafeContract::find().count(c).await?, 0);
         assert_eq!(HoprSafeContractState::find().count(c).await?, 0);
         assert_eq!(HoprSafeOwnerState::find().count(c).await?, 0);
