@@ -617,16 +617,18 @@ pub async fn export_logs_snapshot_to_dir(db: &BlokliDb, target_dir: &Path) -> Re
     Ok(info)
 }
 
-/// Fails with [`DbSqlError::DatabaseLocked`] when another process holds the SQLite write lock.
+/// Best-effort check that the SQLite logs database is not write-locked by another process.
 ///
 /// Runs a no-op write inside a transaction that is then rolled back; the write
 /// takes the lock (waiting up to the connection's busy timeout) without changing data.
+/// Fails with [`DbSqlError::DatabaseLocked`] when the lock cannot be taken. Skipped on other backends.
 async fn ensure_logs_db_not_locked(db: &BlokliDb) -> Result<()> {
-    let tx = db.begin_transaction_in_db(TargetDb::Logs).await?;
-    let conn = tx.as_ref();
-    if conn.get_database_backend() != DatabaseBackend::Sqlite {
+    if db.conn(TargetDb::Logs).get_database_backend() != DatabaseBackend::Sqlite {
         return Ok(());
     }
+
+    let tx = db.begin_transaction_in_db(TargetDb::Logs).await?;
+    let conn = tx.as_ref();
 
     let probe = conn
         .execute_raw(Statement::from_string(
@@ -639,7 +641,8 @@ async fn ensure_logs_db_not_locked(db: &BlokliDb) -> Result<()> {
     match probe {
         Ok(_) => Ok(()),
         Err(error) if is_sqlite_busy(&error.to_string()) => Err(DbSqlError::DatabaseLocked(
-            "stop the running bloklid before exporting a snapshot".to_string(),
+            "the logs database is write-locked by another process; stop bloklid before exporting a snapshot"
+                .to_string(),
         )),
         Err(error) => Err(error.into()),
     }
@@ -1071,7 +1074,18 @@ mod tests {
             max_connections: 2,
             ..Default::default()
         };
-        let db = BlokliDb::new(&index_url, Some(&logs_url), cfg()).await?;
+        let exporter_cfg = crate::db::BlokliDbConfig {
+            max_connections: 1,
+            ..Default::default()
+        };
+        let db = BlokliDb::new(&index_url, Some(&logs_url), exporter_cfg).await?;
+        // Single-connection pool: the pragma applies to the connection the probe uses.
+        db.conn(TargetDb::Logs)
+            .execute_raw(Statement::from_string(
+                DatabaseBackend::Sqlite,
+                "PRAGMA busy_timeout = 100".to_string(),
+            ))
+            .await?;
         let other = BlokliDb::new(&index_url, Some(&logs_url), cfg()).await?;
 
         let lock_tx = other.begin_transaction_in_db(TargetDb::Logs).await?;
