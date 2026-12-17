@@ -1,138 +1,108 @@
-use std::collections::HashMap;
-
 use blokli_api_types::{Account, Channel, ChannelStatePosition, ChannelUpdate, TokenValueString, UInt64};
-use blokli_db_entity::{account, conversions::account_aggregation, views::channel_current};
-use chrono::Utc;
+use blokli_db_entity::{account, conversions::account_aggregation};
+use chrono::{DateTime, Utc};
 use hopr_bindings::exports::alloy::hex;
+#[cfg(all(feature = "telemetry", not(test)))]
+use hopr_types::telemetry::SimpleCounter;
 use hopr_types::{
-    crypto::prelude::Hash,
     internal::channels::{ChannelBuilder, ChannelEntry, ChannelStatus},
-    primitive::prelude::{Address, HoprBalance, IntoEndian, ToHex},
+    primitive::prelude::{Address, ToHex},
 };
 use sea_orm::{ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter};
+use tracing::error;
 
 use crate::errors::{CoreEthereumIndexerError, Result};
 
-/// Helper function to construct a complete ChannelUpdate from database channel_id
+#[cfg(all(feature = "telemetry", not(test)))]
+lazy_static::lazy_static! {
+    static ref METRIC_INDEXER_CHANNEL_UPDATE_FAILURES: Option<SimpleCounter> =
+        SimpleCounter::new(
+            "blokli_indexer_channel_update_failures_total",
+            "Channel updates that could not be built after the channel state was written, rolling the log back",
+        ).inspect_err(|error| error!(%error, metric = "blokli_indexer_channel_update_failures_total", "failed to register telemetry metric")).ok();
+}
+
+/// Counts a channel update that could not be built after the channel state was written.
 ///
-/// This function queries the database for the channel, its latest state, and both
-/// participating accounts, then constructs a complete ChannelUpdate with all GraphQL data.
-/// This is used to create events to publish to subscribers.
+/// Without telemetry, or when the metric is not registered, the function does nothing.
+fn record_channel_update_failure() {
+    #[cfg(all(feature = "telemetry", not(test)))]
+    if let Some(metric) = METRIC_INDEXER_CHANNEL_UPDATE_FAILURES.as_ref() {
+        metric.increment();
+    }
+}
+
+/// Builds the `ChannelUpdate` to publish for a channel state that has just been written.
 ///
-/// # Arguments
-/// * `db` - Database connection
-/// * `channel_id` - The on-chain channel ID (Hash, not the internal database ID)
-///
-/// # Returns
-/// * `Result<ChannelUpdate>` - Complete channel update with all account data
+/// The channel and its position come from the state the handler wrote, so the update never depends on reading that
+/// state back. Only the two accounts are read, using the same transaction. The state write creates both accounts,
+/// so a failure here means the database read itself failed.
 ///
 /// # Errors
-/// * Returns error if channel not found, state not found, or accounts not found
-#[allow(dead_code)]
-pub(super) async fn construct_channel_update<C>(conn: &C, channel_id: &Hash) -> Result<ChannelUpdate>
+/// Returns an error when an account cannot be read or the state values do not fit the API types. The failure is
+/// counted in `blokli_indexer_channel_update_failures_total`. The caller must return it, so that the transaction
+/// that wrote the state is rolled back instead of being committed without its event.
+pub(super) async fn build_channel_update<C>(
+    conn: &C,
+    channel: &ChannelEntry,
+    block: u32,
+    tx_index: u32,
+    log_index: u32,
+) -> Result<ChannelUpdate>
 where
     C: ConnectionTrait,
 {
-    // Convert Hash to hex string for database query
-    let channel_id_hex = hex::encode(channel_id.as_ref());
-
-    // 1. Get the latest channel state via channel_current view (includes channel identity data)
-    let current = channel_current::Entity::find()
-        .filter(channel_current::Column::ConcreteChannelId.eq(&channel_id_hex))
-        .one(conn)
+    build_channel_update_inner(conn, channel, block, tx_index, log_index)
         .await
-        .map_err(|e| CoreEthereumIndexerError::ProcessError(format!("Failed to query channel_current: {}", e)))?
-        .ok_or_else(|| CoreEthereumIndexerError::ProcessError(format!("Channel {} not found", channel_id_hex)))?;
+        .inspect_err(|error| {
+            record_channel_update_failure();
+            error!(channel_id = %channel.get_id(), %error, "failed to build the channel update for a written channel state");
+        })
+}
 
-    // 2. Fetch both accounts using the optimized aggregation function
-    let account_ids = vec![current.source, current.destination];
-    let accounts_result = account_aggregation::fetch_accounts_by_keyids(conn, account_ids)
-        .await
-        .map_err(|e| CoreEthereumIndexerError::ProcessError(format!("Failed to fetch accounts: {}", e)))?;
+async fn build_channel_update_inner<C>(
+    conn: &C,
+    channel: &ChannelEntry,
+    block: u32,
+    tx_index: u32,
+    log_index: u32,
+) -> Result<ChannelUpdate>
+where
+    C: ConnectionTrait,
+{
+    let source = construct_account_update(conn, &channel.source).await?;
+    let destination = construct_account_update(conn, &channel.destination).await?;
 
-    let account_map: HashMap<i64, account_aggregation::AggregatedAccount> =
-        accounts_result.into_iter().map(|a| (a.keyid, a)).collect();
-
-    let source_account = account_map.get(&current.source).ok_or_else(|| {
-        CoreEthereumIndexerError::ProcessError(format!("Source account {} not found", current.source))
-    })?;
-
-    let dest_account = account_map.get(&current.destination).ok_or_else(|| {
-        CoreEthereumIndexerError::ProcessError(format!("Destination account {} not found", current.destination))
-    })?;
-
-    // 3. Convert to GraphQL types
-
-    if current.balance.len() != 12 {
-        return Err(CoreEthereumIndexerError::ValidationError(format!(
-            "Channel {} balance has unexpected length {} (expected 12)",
-            channel_id_hex,
-            current.balance.len()
-        )));
-    }
-
-    let balance_bytes_32: [u8; 32] = {
-        let mut bytes = [0u8; 32];
-        bytes[20..32].copy_from_slice(current.balance.as_slice());
-        bytes
+    let closure_time = match channel.status {
+        ChannelStatus::PendingToClose(time) => Some(DateTime::<Utc>::from(time)),
+        _ => None,
     };
-
-    let hopr_balance = HoprBalance::from_be_bytes(balance_bytes_32);
 
     let channel_gql = Channel {
-        concrete_channel_id: current.concrete_channel_id,
-        source: current.source,
-        destination: current.destination,
-        balance: TokenValueString(hopr_balance.to_string()),
-        status: current.status.into(),
-        epoch: i32::try_from(current.epoch).map_err(|e| {
+        concrete_channel_id: hex::encode(channel.get_id().as_ref()),
+        source: source.keyid,
+        destination: destination.keyid,
+        balance: TokenValueString(channel.balance.to_string()),
+        status: i16::from(i8::from(channel.status)).into(),
+        epoch: i32::try_from(channel.channel_epoch).map_err(|e| {
             CoreEthereumIndexerError::ValidationError(format!(
                 "Channel epoch {} out of range for i32: {}",
-                current.epoch, e
+                channel.channel_epoch, e
             ))
         })?,
-        ticket_index: UInt64(u64::try_from(current.ticket_index).map_err(|e| {
-            CoreEthereumIndexerError::ValidationError(format!(
-                "Channel ticket_index {} is negative or out of range: {}",
-                current.ticket_index, e
-            ))
-        })?),
-        closure_time: current.closure_time.map(|time| time.with_timezone(&Utc)),
+        ticket_index: UInt64(channel.ticket_index),
+        closure_time,
     };
-
-    let source_gql = Account {
-        keyid: source_account.keyid,
-        chain_key: source_account.chain_key.clone(),
-        packet_key: source_account.packet_key.clone(),
-        safe_address: source_account.safe_address.clone(),
-        multi_addresses: source_account.multi_addresses.clone(),
-    };
-
-    let dest_gql = Account {
-        keyid: dest_account.keyid,
-        chain_key: dest_account.chain_key.clone(),
-        packet_key: dest_account.packet_key.clone(),
-        safe_address: dest_account.safe_address.clone(),
-        multi_addresses: dest_account.multi_addresses.clone(),
-    };
-
-    let position = ChannelStatePosition::from_published(
-        current.published_block,
-        current.published_tx_index,
-        current.published_log_index,
-    )
-    .map_err(|e| {
-        CoreEthereumIndexerError::ValidationError(format!(
-            "Channel {} state position is negative or out of range: {}",
-            channel_id_hex, e
-        ))
-    })?;
 
     Ok(ChannelUpdate {
         channel: channel_gql,
-        source: source_gql,
-        destination: dest_gql,
-        position: Some(position),
+        source,
+        destination,
+        position: Some(ChannelStatePosition {
+            block: UInt64(u64::from(block)),
+            transaction_index: UInt64(u64::from(tx_index)),
+            log_index: UInt64(u64::from(log_index)),
+        }),
     })
 }
 
@@ -202,4 +172,91 @@ pub(super) fn build_channel_entry(
         .epoch(channel_epoch)
         .build()
         .map_err(|error| CoreEthereumIndexerError::ProcessError(format!("invalid channel entry: {error}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, SystemTime};
+
+    use blokli_db::{BlokliDbGeneralModelOperations, channels::BlokliDbChannelOperations, db::BlokliDb};
+    use hopr_types::primitive::prelude::HoprBalance;
+
+    use super::*;
+    use crate::{errors::CoreEthereumIndexerError, handlers::test_utils::test_helpers::*};
+
+    fn entry(status: ChannelStatus) -> anyhow::Result<ChannelEntry> {
+        Ok(build_channel_entry(
+            *SELF_CHAIN_ADDRESS,
+            *COUNTERPARTY_CHAIN_ADDRESS,
+            HoprBalance::from(7u64),
+            3,
+            status,
+            2,
+        )?)
+    }
+
+    /// The update is built from the written state and the account rows, and does not read the channel back.
+    #[tokio::test]
+    async fn test_build_channel_update_uses_written_state() -> anyhow::Result<()> {
+        let db = BlokliDb::new_in_memory().await?;
+        create_test_accounts(&db).await?;
+
+        let closure_time = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let channel = entry(ChannelStatus::PendingToClose(closure_time))?;
+
+        // The channel is deliberately never stored: the update must not depend on reading it back.
+        let update = db
+            .begin_transaction()
+            .await?
+            .perform(|tx| Box::pin(async move { build_channel_update(tx.as_ref(), &channel, 10, 4, 5).await }))
+            .await?;
+
+        assert_eq!(update.channel.epoch, 2);
+        assert_eq!(update.channel.ticket_index, UInt64(3));
+        assert_eq!(update.channel.status, blokli_api_types::ChannelStatus::PendingToClose);
+        assert_eq!(update.channel.closure_time, Some(DateTime::<Utc>::from(closure_time)));
+        assert_eq!(update.channel.source, update.source.keyid);
+        assert_eq!(update.channel.destination, update.destination.keyid);
+        let position = update.position.expect("position is set");
+        assert_eq!(
+            (position.block, position.transaction_index, position.log_index),
+            (UInt64(10), UInt64(4), UInt64(5))
+        );
+        Ok(())
+    }
+
+    /// When the update cannot be built, the error reaches the caller, so the transaction that wrote the state rolls
+    /// back instead of committing a change without its event.
+    #[tokio::test]
+    async fn test_failed_channel_update_rolls_back_the_written_state() -> anyhow::Result<()> {
+        let db = BlokliDb::new_in_memory().await?;
+        let channel = entry(ChannelStatus::Open)?;
+        let channel_id = *channel.get_id();
+
+        let result = db
+            .begin_transaction()
+            .await?
+            .perform(|tx| {
+                let db = db.clone();
+                Box::pin(async move {
+                    db.upsert_channel(tx.into(), channel, 10, 0, 0).await?;
+                    // The update is requested for a channel whose accounts are unknown, which makes the build fail.
+                    let unknown = build_channel_entry(
+                        *SELF_CHAIN_ADDRESS,
+                        Address::from([9u8; 20]),
+                        HoprBalance::from(7u64),
+                        3,
+                        ChannelStatus::Open,
+                        2,
+                    )?;
+                    build_channel_update(tx.as_ref(), &unknown, 10, 0, 0).await?;
+                    Ok::<_, CoreEthereumIndexerError>(())
+                })
+            })
+            .await;
+
+        assert!(result.is_err());
+        assert!(db.get_channel_by_id(None, &channel_id).await?.is_none());
+        Ok(())
+    }
 }
