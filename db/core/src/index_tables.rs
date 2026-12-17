@@ -3,16 +3,52 @@
 //! `chain_info` is left out, callers that wipe the database delete it separately. The
 //! `service_registry_config` singleton is seeded at startup, so it is wiped with the other
 //! tables but ignored by the emptiness check: a freshly migrated database must count as empty.
+//!
+//! The indexer updates both singleton rows in place and fails if they are missing. A wipe on a
+//! running daemon must call [`insert_missing_singletons`] before indexing continues.
 
-use blokli_db_entity::prelude::{
-    Account, AccountState, Announcement, Channel, ChannelState, CurvyCommittedNote, CurvyCommittedNullifier,
-    CurvyPendingNote, CurvyShardRoot, CurvySyncCheckpoint, HoprBalance, HoprNodeSafeRegistration, HoprSafeContract,
-    HoprSafeContractState, HoprSafeOwnerState, HoprSafeRedeemedStats, HoprSafeThresholdState, NativeBalance,
-    ServiceEntry, ServiceEntryState, ServiceRegistryConfig, ServiceType as ServiceTypeEntity, ServiceTypeState,
+use blokli_db_entity::{
+    chain_info,
+    prelude::{
+        Account, AccountState, Announcement, ChainInfo, Channel, ChannelState, CurvyCommittedNote,
+        CurvyCommittedNullifier, CurvyPendingNote, CurvyShardRoot, CurvySyncCheckpoint, HoprBalance,
+        HoprNodeSafeRegistration, HoprSafeContract, HoprSafeContractState, HoprSafeOwnerState, HoprSafeRedeemedStats,
+        HoprSafeThresholdState, NativeBalance, ServiceEntry, ServiceEntryState, ServiceRegistryConfig,
+        ServiceType as ServiceTypeEntity, ServiceTypeState,
+    },
+    service_registry_config,
 };
-use sea_orm::{ConnectionTrait, EntityTrait};
+use sea_orm::{ConnectionTrait, EntityTrait, Set, sea_query::OnConflict};
 
-use crate::errors::Result;
+use crate::{SINGULAR_TABLE_FIXED_ID, errors::Result};
+
+/// Inserts the `chain_info` and `service_registry_config` rows with default values.
+///
+/// Rows that already exist are left unchanged.
+pub(crate) async fn insert_missing_singletons<C: ConnectionTrait>(conn: &C) -> Result<()> {
+    ChainInfo::insert(chain_info::ActiveModel {
+        id: Set(SINGULAR_TABLE_FIXED_ID),
+        ..Default::default()
+    })
+    .on_conflict(OnConflict::column(chain_info::Column::Id).do_nothing().to_owned())
+    .exec_without_returning(conn)
+    .await?;
+
+    // The registry-wide values stay at their defaults until the first config event.
+    ServiceRegistryConfig::insert(service_registry_config::ActiveModel {
+        id: Set(SINGULAR_TABLE_FIXED_ID),
+        ..Default::default()
+    })
+    .on_conflict(
+        OnConflict::column(service_registry_config::Column::Id)
+            .do_nothing()
+            .to_owned(),
+    )
+    .exec_without_returning(conn)
+    .await?;
+
+    Ok(())
+}
 
 macro_rules! index_tables {
     ($($entity:ty),+ $(,)?; singletons: $($singleton:ty),+ $(,)?) => {

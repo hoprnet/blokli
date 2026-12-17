@@ -14,7 +14,7 @@ use crate::{
     api::info::{DomainSeparator, IndexerData},
     db::BlokliDb,
     errors::{DbSqlError, DbSqlError::MissingFixedTableEntry, Result},
-    index_tables::{all_index_tables_empty, delete_all_index_rows},
+    index_tables::{all_index_tables_empty, delete_all_index_rows, insert_missing_singletons},
     numeric::{i64_to_u32, i64_to_u64, u64_to_i64},
 };
 
@@ -149,16 +149,8 @@ impl BlokliDbInfoOperations for BlokliDb {
                     delete_all_index_rows(tx.as_ref()).await?;
                     ChainInfo::delete_many().exec(tx.as_ref()).await?;
 
-                    // Initial row is needed in the ChainInfo table
-                    // See the m005_seed_initial_data.rs migration
-                    // We explicitly set the `id` field to SINGULAR_TABLE_FIXED_ID to ensure
-                    // the singleton pattern is preserved after clearing the database
-
-                    let initial_row = chain_info::ActiveModel {
-                        id: Set(SINGULAR_TABLE_FIXED_ID),
-                        ..Default::default()
-                    };
-                    initial_row.insert(tx.as_ref()).await?;
+                    // The indexer keeps running after this wipe and needs both singleton rows.
+                    insert_missing_singletons(tx.as_ref()).await?;
 
                     Ok::<(), DbSqlError>(())
                 })
@@ -425,7 +417,7 @@ mod tests {
         channels::BlokliDbChannelOperations, db::BlokliDb, info::BlokliDbInfoOperations,
         node_safe_registrations::BlokliDbNodeSafeRegistrationOperations,
         safe_contracts::BlokliDbSafeContractOperations, safe_history::BlokliDbSafeHistoryOperations,
-        safe_redeemed_stats::BlokliDbSafeRedeemedStatsOperations,
+        safe_redeemed_stats::BlokliDbSafeRedeemedStatsOperations, services::BlokliDbServiceOperations,
     };
 
     lazy_static::lazy_static! {
@@ -744,6 +736,9 @@ mod tests {
             1,
             "the service registry config singleton is seeded at startup"
         );
+        let seeded_config = db.get_service_registry_config(None).await?;
+        db.set_type_registration_fee(None, HoprBalance::from(9u32), 500, 0, 0)
+            .await?;
 
         assert!(!db.index_is_empty().await?);
 
@@ -771,10 +766,22 @@ mod tests {
         assert_eq!(ServiceTypeState::find().count(c).await?, 0);
         assert_eq!(ServiceEntry::find().count(c).await?, 0);
         assert_eq!(ServiceEntryState::find().count(c).await?, 0);
-        assert_eq!(ServiceRegistryConfig::find().count(c).await?, 0);
 
-        // The chain info singleton is re-created.
+        // Both singletons are re-created with default values.
         assert_eq!(db.get_indexer_data(None).await?.ticket_price, None);
+        assert_eq!(
+            db.get_service_registry_config(None).await?,
+            seeded_config,
+            "the wipe must reset the service registry config to its seeded values"
+        );
+
+        // A replayed registry event applies even though it is older than the wiped position.
+        db.set_type_registration_fee(None, HoprBalance::from(7u32), 20, 0, 0)
+            .await?;
+        assert_eq!(
+            db.get_service_registry_config(None).await?.type_registration_fee,
+            HoprBalance::from(7u32)
+        );
 
         Ok(())
     }
