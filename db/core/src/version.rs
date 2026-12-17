@@ -1,16 +1,13 @@
-use blokli_db_entity::prelude::{
-    Account, AccountState, Announcement, ChainInfo, Channel, ChannelState, CurvyCommittedNote, CurvyCommittedNullifier,
-    CurvyPendingNote, CurvyShardRoot, CurvySyncCheckpoint, HoprBalance, HoprNodeSafeRegistration, HoprSafeContract,
-    HoprSafeContractState, HoprSafeOwnerState, HoprSafeRedeemedStats, HoprSafeThresholdState, Log, LogStatus,
-    LogTopicInfo, NativeBalance, ServiceEntry, ServiceEntryState, ServiceRegistryConfig,
-    ServiceType as ServiceTypeEntity, ServiceTypeState,
-};
+use blokli_db_entity::prelude::{ChainInfo, Log, LogStatus, LogTopicInfo};
 use migration::{Migrator, MigratorChainLogs, MigratorIndex, MigratorTrait};
 use sea_orm::{ConnectionTrait, DatabaseConnection, EntityTrait, Statement};
 use semver::Version;
 use tracing::info;
 
-use crate::errors::{DbSqlError, Result};
+use crate::{
+    errors::{DbSqlError, Result},
+    index_tables::delete_all_index_rows,
+};
 
 /// Current schema version in SemVer `"MAJOR.MINOR.PATCH"` format. This single constant is
 /// the only value a developer needs to update when changing the schema.
@@ -246,35 +243,7 @@ async fn clear_all_data(db: &DatabaseConnection, logs_db: Option<&DatabaseConnec
 ///
 /// Returns an error if any database operations fail.
 async fn clear_index_data(db: &DatabaseConnection) -> Result<()> {
-    CurvySyncCheckpoint::delete_many().exec(db).await?;
-    CurvyShardRoot::delete_many().exec(db).await?;
-    CurvyPendingNote::delete_many().exec(db).await?;
-    CurvyCommittedNote::delete_many().exec(db).await?;
-    CurvyCommittedNullifier::delete_many().exec(db).await?;
-
-    ChannelState::delete_many().exec(db).await?;
-    Channel::delete_many().exec(db).await?;
-
-    AccountState::delete_many().exec(db).await?;
-    Announcement::delete_many().exec(db).await?;
-    Account::delete_many().exec(db).await?;
-
-    HoprBalance::delete_many().exec(db).await?;
-    NativeBalance::delete_many().exec(db).await?;
-
-    HoprSafeOwnerState::delete_many().exec(db).await?;
-    HoprSafeThresholdState::delete_many().exec(db).await?;
-    HoprSafeContractState::delete_many().exec(db).await?;
-    HoprSafeRedeemedStats::delete_many().exec(db).await?;
-    HoprSafeContract::delete_many().exec(db).await?;
-
-    HoprNodeSafeRegistration::delete_many().exec(db).await?;
-
-    ServiceEntryState::delete_many().exec(db).await?;
-    ServiceEntry::delete_many().exec(db).await?;
-    ServiceTypeState::delete_many().exec(db).await?;
-    ServiceTypeEntity::delete_many().exec(db).await?;
-    ServiceRegistryConfig::delete_many().exec(db).await?;
+    delete_all_index_rows(db).await?;
 
     ChainInfo::delete_many().exec(db).await?;
 
@@ -297,8 +266,12 @@ async fn clear_logs_data(db: &DatabaseConnection) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use blokli_db_entity::{
-        chain_info, log, prelude::HoprSafeContract, service_entry, service_entry_state, service_type,
-        service_type_state,
+        chain_info, log,
+        prelude::{
+            HoprSafeContract, ServiceEntry, ServiceEntryState, ServiceRegistryConfig, ServiceType as ServiceTypeEntity,
+            ServiceTypeState,
+        },
+        service_entry, service_entry_state, service_type, service_type_state,
     };
     use sea_orm::{ActiveModelTrait, DbBackend, EntityTrait, PaginatorTrait, Set, Statement};
 
