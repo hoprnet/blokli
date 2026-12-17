@@ -39,6 +39,7 @@ use tracing::{debug, info, warn};
 use crate::{
     errors::{Result, RpcError},
     head::{HeadSourceConfig, HeadSubscriber, record_ws_reconnect_metric, redact_ws_url, run_head_driver},
+    reorg::run_reorg_detector,
     rpc::HoprProvider,
     transport::HttpRequestor,
 };
@@ -119,6 +120,17 @@ pub struct TipObservation {
     pub finalized: Option<u64>,
     /// Timestamp of the finalized block header in seconds since the Unix epoch.
     pub finalized_timestamp: Option<u64>,
+}
+
+/// Identity of a block header: its number, its hash and the hash of its parent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BlockHeaderInfo {
+    /// Block number.
+    pub number: u64,
+    /// Block hash.
+    pub hash: B256,
+    /// Hash of the parent block.
+    pub parent_hash: B256,
 }
 
 /// Number of recent header timestamps that the tracker keeps.
@@ -317,6 +329,31 @@ pub trait TipSource: Send + Sync {
     /// Returns an [`RpcError`] if the endpoint cannot supply the latest block.
     async fn observe(&self) -> Result<TipObservation>;
 
+    /// Reads the current chain tip together with the identity of the latest block header.
+    ///
+    /// The header is `None` if the source cannot supply hashes. Reorganization detection stays
+    /// inactive for such a source. The default implementation calls [`TipSource::observe`] and
+    /// returns no header.
+    ///
+    /// # Errors
+    ///
+    /// Returns an [`RpcError`] if the endpoint cannot supply the latest block.
+    async fn observe_with_header(&self) -> Result<(TipObservation, Option<BlockHeaderInfo>)> {
+        Ok((self.observe().await?, None))
+    }
+
+    /// Reads the headers of the blocks `from..=to` in one batched request, in ascending order.
+    ///
+    /// The default implementation tells that the lookup is not available.
+    ///
+    /// # Errors
+    ///
+    /// Returns an [`RpcError`] if the request fails, or if the endpoint does not know or does not
+    /// return the hashes of one of the blocks.
+    async fn block_headers(&self, _from: u64, _to: u64) -> Result<Vec<BlockHeaderInfo>> {
+        Err(RpcError::Other("block header lookup is not supported".to_string()))
+    }
+
     /// Reads the block hash for the given block number from the endpoint.
     ///
     /// The default implementation tells that the lookup is not available. Thus a source that
@@ -334,6 +371,19 @@ pub trait TipSource: Send + Sync {
 struct RpcBlockHeader {
     number: U64,
     timestamp: U64,
+    hash: Option<B256>,
+    #[serde(rename = "parentHash")]
+    parent_hash: Option<B256>,
+}
+
+impl RpcBlockHeader {
+    fn info(&self) -> Option<BlockHeaderInfo> {
+        Some(BlockHeaderInfo {
+            number: self.number.to::<u64>(),
+            hash: self.hash?,
+            parent_hash: self.parent_hash?,
+        })
+    }
 }
 
 /// Production [`TipSource`] that reads the latest, safe and finalized headers in one batched RPC
@@ -352,6 +402,10 @@ impl<R: HttpRequestor + 'static + Clone> RpcTipSource<R> {
 #[async_trait]
 impl<R: HttpRequestor + 'static + Clone> TipSource for RpcTipSource<R> {
     async fn observe(&self) -> Result<TipObservation> {
+        self.observe_with_header().await.map(|(observation, _)| observation)
+    }
+
+    async fn observe_with_header(&self) -> Result<(TipObservation, Option<BlockHeaderInfo>)> {
         let mut batch = BatchRequest::new(self.provider.client());
 
         let latest_waiter = batch
@@ -388,14 +442,46 @@ impl<R: HttpRequestor + 'static + Clone> TipSource for RpcTipSource<R> {
             }
         };
 
-        Ok(TipObservation {
+        let header = latest.info();
+        let observation = TipObservation {
             latest: latest.number.to::<u64>(),
             latest_timestamp: Some(latest.timestamp.to::<u64>()),
             safe,
             safe_timestamp,
             finalized,
             finalized_timestamp,
-        })
+        };
+        Ok((observation, header))
+    }
+
+    async fn block_headers(&self, from: u64, to: u64) -> Result<Vec<BlockHeaderInfo>> {
+        let mut batch = BatchRequest::new(self.provider.client());
+        let mut waiters = Vec::new();
+        for block in from..=to {
+            waiters.push((
+                block,
+                batch
+                    .add_call::<_, Option<RpcBlockHeader>>(
+                        "eth_getBlockByNumber",
+                        &(BlockNumberOrTag::Number(block), false),
+                    )
+                    .map_err(RpcError::from)?,
+            ));
+        }
+
+        batch.send().await.map_err(RpcError::from)?;
+
+        let mut headers = Vec::with_capacity(waiters.len());
+        for (block, waiter) in waiters {
+            let header = waiter
+                .await
+                .map_err(RpcError::from)?
+                .and_then(|header| header.info())
+                .filter(|header| header.number == block)
+                .ok_or_else(|| RpcError::Other(format!("header of block {block} is not available")))?;
+            headers.push(header);
+        }
+        Ok(headers)
     }
 
     async fn block_hash(&self, block: u64) -> Result<B256> {
@@ -437,6 +523,8 @@ pub(crate) struct TrackerRuntime {
     state: Mutex<TrackerState>,
     refresh_lock: AsyncMutex<()>,
     ws_reconnects: AtomicU64,
+    /// Latest block header that a refresh observed. The reorganization detector consumes it.
+    header_tx: watch::Sender<Option<BlockHeaderInfo>>,
 }
 
 impl fmt::Debug for TrackerRuntime {
@@ -545,8 +633,18 @@ impl TrackerRuntime {
     pub(crate) async fn refresh_from(&self, source: HeadSource) -> Result<ChainTip> {
         let _refresh_guard = self.refresh_lock.lock().await;
 
-        let observation = match self.source.observe().await {
-            Ok(observation) => observation,
+        let observation = match self.source.observe_with_header().await {
+            Ok((observation, header)) => {
+                if let Some(header) = header {
+                    // Hand over without waiting. The detector fetches any further headers on its own task.
+                    self.header_tx.send_if_modified(|current| {
+                        let modified = *current != Some(header);
+                        *current = Some(header);
+                        modified
+                    });
+                }
+                observation
+            }
             Err(error) => {
                 self.record_source_failure(&error);
                 return Err(error);
@@ -628,6 +726,7 @@ impl TrackerRuntime {
 pub struct ChainTipTracker {
     runtime: Arc<TrackerRuntime>,
     task: Mutex<Option<JoinHandle<()>>>,
+    reorg_task: Mutex<Option<JoinHandle<()>>>,
     started: AtomicBool,
 }
 
@@ -671,6 +770,7 @@ impl ChainTipTracker {
         subscriber: Option<Arc<dyn HeadSubscriber>>,
     ) -> Self {
         let (tip_tx, _) = watch::channel(None);
+        let (header_tx, _) = watch::channel(None);
 
         Self {
             runtime: Arc::new(TrackerRuntime {
@@ -682,8 +782,10 @@ impl ChainTipTracker {
                 state: Mutex::new(TrackerState::default()),
                 refresh_lock: AsyncMutex::new(()),
                 ws_reconnects: AtomicU64::new(0),
+                header_tx,
             }),
             task: Mutex::new(None),
+            reorg_task: Mutex::new(None),
             started: AtomicBool::new(false),
         }
     }
@@ -741,6 +843,16 @@ impl ChainTipTracker {
         if let Ok(mut task) = self.task.lock() {
             *task = Some(handle);
         }
+
+        // The detector ends when the tracker drops the sender of its header channel. The abort in
+        // `Drop` ends it at once.
+        let reorg_handle = tokio::spawn(run_reorg_detector(
+            self.runtime.source.clone(),
+            self.runtime.header_tx.subscribe(),
+        ));
+        if let Ok(mut task) = self.reorg_task.lock() {
+            *task = Some(reorg_handle);
+        }
     }
 
     /// Returns the confirmed block.
@@ -779,6 +891,11 @@ impl ChainTipTracker {
 
 impl Drop for ChainTipTracker {
     fn drop(&mut self) {
+        if let Ok(mut task) = self.reorg_task.lock() {
+            if let Some(handle) = task.take() {
+                handle.abort();
+            }
+        }
         if let Ok(mut task) = self.task.lock() {
             if let Some(handle) = task.take() {
                 handle.abort();
@@ -896,12 +1013,14 @@ mod tests {
     };
 
     use async_trait::async_trait;
+    use hopr_bindings::exports::alloy::primitives::B256;
     use tokio::time::sleep;
     use url::Url;
 
     use super::{
-        ChainTip, ChainTipTracker, ConfirmationConfig, ConfirmationMode, FcrState, HEADER_TIMESTAMP_CAPACITY,
-        HeadSource, HeaderTimestamps, StdResult, TipObservation, TipSource, TipUpdate, next_tip,
+        BlockHeaderInfo, ChainTip, ChainTipTracker, ConfirmationConfig, ConfirmationMode, FcrState,
+        HEADER_TIMESTAMP_CAPACITY, HeadSource, HeaderTimestamps, StdResult, TipObservation, TipSource, TipUpdate,
+        next_tip,
     };
     use crate::{
         errors::{Result, RpcError},
@@ -1302,5 +1421,50 @@ mod tests {
         let after_drop = drop_src.calls();
         sleep(Duration::from_millis(40)).await;
         assert_eq!(drop_src.calls(), after_drop);
+    }
+
+    struct HeaderSource {
+        header: BlockHeaderInfo,
+        fetches: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl TipSource for HeaderSource {
+        async fn observe(&self) -> Result<TipObservation> {
+            Ok(observation(self.header.number, None, None))
+        }
+
+        async fn observe_with_header(&self) -> Result<(TipObservation, Option<BlockHeaderInfo>)> {
+            Ok((observation(self.header.number, None, None), Some(self.header)))
+        }
+
+        async fn block_headers(&self, _from: u64, _to: u64) -> Result<Vec<BlockHeaderInfo>> {
+            self.fetches.fetch_add(1, Ordering::SeqCst);
+            Err(RpcError::Other("header fetch failed".to_string()))
+        }
+    }
+
+    #[tokio::test]
+    async fn test_refresh_hands_over_the_header_and_never_fetches_headers() {
+        let header = BlockHeaderInfo {
+            number: 100,
+            hash: B256::with_last_byte(1),
+            parent_hash: B256::with_last_byte(2),
+        };
+        let source = Arc::new(HeaderSource {
+            header,
+            fetches: AtomicUsize::new(0),
+        });
+        let tracker = ChainTipTracker::new(
+            source.clone(),
+            config(ConfirmationMode::Depth),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        );
+        let heads = tracker.runtime.header_tx.subscribe();
+
+        assert_eq!(tracker.refresh().await.unwrap().latest, 100);
+        assert_eq!(*heads.borrow(), Some(header));
+        assert_eq!(source.fetches.load(Ordering::SeqCst), 0);
     }
 }

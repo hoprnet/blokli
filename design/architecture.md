@@ -186,7 +186,10 @@ RPC Endpoint
   fast-confirmed blocks as soon as the chain reports them. Depth-based deployments keep their fixed wait
 - **Chain Tip Tracking**: One background task reads the chain head, derives the confirmed block and publishes it with the health of the Fast
   Confirmation Rule (FCR). FCR is a consensus client feature that reports the fast-confirmed `safe` block
-- **Reorg Handling**: Detects blockchain reorganizations by tracking block hashes and marks affected logs as removed
+- **Reorg Handling**: The chain tip tracker detects reorganizations by comparing the parent hash of each new block header with the stored
+  hash of the block below it. `eth_getLogs` returns no `removed` logs, so detection does not depend on them. Removed logs, when a backend
+  does send them, only mark the affected logs. Detection is observability only (log and metrics). Post-finality verification still drives
+  recovery
 - **Post-Finality Verification**: Re-checks each block that the indexer indexed before it was final, after the chain reports it as final. It
   fetches the logs of the finalized range again through the same endpoint and compares them with the stored logs. If a second comparison
   finds the same difference, the indexer halts, the service reports not ready, and a metric counts the event. The indexer retries a failed
@@ -1626,6 +1629,15 @@ the gap is at or above that limit. It is unavailable when the endpoint exposes n
 The tracker rejects an observation where safe is above latest or finalized is above safe. In that case, it keeps the previous tip. The
 confirmed block never moves backwards. When the safe block regresses, the tracker keeps the previous value and counts the event.
 Post-finality verification then decides if the regression affected blocks that the indexer already indexed.
+
+The tracker also detects reorganizations from block headers. A separate background task receives the latest header (number, hash and parent
+hash) from each tip refresh over a watch channel. It keeps the last 64 headers. If the parent hash of a new head differs from the stored
+hash of the block below, the task fetches the headers below the head over HTTP in batches. It walks back to the common ancestor and logs the
+ancestor and the old and new hashes at warn level. It counts the reorganization and records its depth, the number of stored blocks that the
+new chain replaced. A block number gap without a hash mismatch is no reorganization. The task fetches the skipped headers, at most one
+window per step. A reorganization deeper than the window is counted and logged with unknown depth. Because the task runs apart from the
+refresh, a slow or failed header fetch never delays or fails a tip update, and the published tip does not change. This detection is
+observability only. It removes no logs and re-indexes nothing, and the indexer still recovers through post-finality verification.
 
 The indexer waits for the next published confirmed tip instead of sleeping for a fixed block time. Then it fetches logs up to that block.
 Readiness and the GraphQL server read the same cached confirmed block. Thus they measure lag against confirmed blocks without an additional
