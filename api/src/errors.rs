@@ -14,6 +14,7 @@ use blokli_api_types::{
     TimeoutError,
 };
 use blokli_chain_api::broadcast_error::{BroadcastRejection, classify_broadcast_error};
+use blokli_chain_indexer::state::SynchronizedReadError;
 use thiserror::Error;
 
 // ============================================================================
@@ -323,6 +324,11 @@ pub mod messages {
         format!("{operation} did not complete within {timeout:?} while synchronized with the indexer; retry later")
     }
 
+    /// Message for a read that never started because the indexer held the watermark lock
+    pub fn synchronized_read_lock_timed_out(operation: &str, timeout: Duration) -> String {
+        format!("{operation} could not start within {timeout:?} because the indexer is busy; retry later")
+    }
+
     /// Message for a subscription that waited too long for its turn to load a snapshot
     pub fn snapshot_queue_timed_out(timeout: Duration) -> String {
         format!(
@@ -618,6 +624,22 @@ pub fn synchronized_read_timed_out(operation: &str, timeout: Duration) -> QueryF
     }
 }
 
+/// Creates a QueryFailedError for a read that never started because the indexer held the lock
+pub fn synchronized_read_lock_timed_out(operation: &str, timeout: Duration) -> QueryFailedError {
+    QueryFailedError {
+        code: codes::TIMEOUT.to_string(),
+        message: messages::synchronized_read_lock_timed_out(operation, timeout),
+    }
+}
+
+/// Creates a QueryFailedError for a synchronized read that gave up, keeping the reason apart
+pub fn synchronized_read_failed(operation: &str, error: SynchronizedReadError) -> QueryFailedError {
+    match error {
+        SynchronizedReadError::LockTimeout(timeout) => synchronized_read_lock_timed_out(operation, timeout),
+        SynchronizedReadError::ReadTimeout(timeout) => synchronized_read_timed_out(operation, timeout),
+    }
+}
+
 /// Creates a QueryFailedError for a subscription that waited too long to load its snapshot
 pub fn snapshot_queue_timed_out(timeout: Duration) -> QueryFailedError {
     QueryFailedError {
@@ -797,6 +819,14 @@ mod tests {
         assert_eq!(
             error.message,
             "chain_info query did not complete within 2s while synchronized with the indexer; retry later"
+        );
+
+        let error = synchronized_read_lock_timed_out("chain_info query", Duration::from_secs(30));
+
+        assert_eq!(error.code, codes::TIMEOUT);
+        assert_eq!(
+            error.message,
+            "chain_info query could not start within 30s because the indexer is busy; retry later"
         );
     }
 
