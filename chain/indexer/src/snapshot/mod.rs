@@ -48,7 +48,7 @@ pub mod validate;
 pub(crate) mod test_utils;
 
 // Re-export commonly used types
-use std::{fs, path::Path};
+use std::{fs, io::ErrorKind, path::Path};
 
 use async_compression::tokio::write::XzEncoder;
 use async_tar::Builder;
@@ -325,7 +325,7 @@ where
         if let Err(error) = archive_snapshot_dir(&temp_dir, output_path).await {
             match fs::remove_file(output_path) {
                 Ok(()) => {}
-                Err(remove_error) if remove_error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(remove_error) if remove_error.kind() == ErrorKind::NotFound => {}
                 Err(remove_error) => {
                     error!(path = %output_path.display(), %remove_error, "failed to remove partial snapshot archive");
                 }
@@ -396,6 +396,12 @@ where
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        io::Error as IoError,
+        pin::Pin,
+        task::{Context, Poll},
+    };
+
     use blokli_db::{api::logs::BlokliDbLogOperations, db::BlokliDb, snapshot::SNAPSHOT_SQL_FILE};
     use hopr_types::{
         crypto::types::Hash,
@@ -410,26 +416,16 @@ mod tests {
     struct FailingWriter;
 
     impl tokio::io::AsyncWrite for FailingWriter {
-        fn poll_write(
-            self: std::pin::Pin<&mut Self>,
-            _cx: &mut std::task::Context<'_>,
-            _buf: &[u8],
-        ) -> std::task::Poll<std::io::Result<usize>> {
-            std::task::Poll::Ready(Err(std::io::Error::other("injected write failure")))
+        fn poll_write(self: Pin<&mut Self>, _cx: &mut Context<'_>, _buf: &[u8]) -> Poll<std::io::Result<usize>> {
+            Poll::Ready(Err(IoError::other("injected write failure")))
         }
 
-        fn poll_flush(
-            self: std::pin::Pin<&mut Self>,
-            _cx: &mut std::task::Context<'_>,
-        ) -> std::task::Poll<std::io::Result<()>> {
-            std::task::Poll::Ready(Ok(()))
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
         }
 
-        fn poll_shutdown(
-            self: std::pin::Pin<&mut Self>,
-            _cx: &mut std::task::Context<'_>,
-        ) -> std::task::Poll<std::io::Result<()>> {
-            std::task::Poll::Ready(Ok(()))
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
         }
     }
 
