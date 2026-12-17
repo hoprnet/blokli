@@ -1,20 +1,12 @@
 use async_trait::async_trait;
-use blokli_db_entity::{
-    chain_info, hopr_safe_contract_state,
-    prelude::{
-        Account, AccountState, Announcement, ChainInfo, Channel, ChannelState, CurvyCommittedNote,
-        CurvyCommittedNullifier, CurvyPendingNote, CurvyShardRoot, CurvySyncCheckpoint,
-        HoprBalance as HoprBalanceEntity, HoprSafeContract, HoprSafeContractState, HoprSafeOwnerState,
-        HoprSafeThresholdState, NativeBalance,
-    },
-};
+use blokli_db_entity::{chain_info, prelude::ChainInfo};
 use futures::TryFutureExt;
 use hopr_types::{
     crypto::prelude::Hash,
     internal::prelude::WinningProbability,
     primitive::prelude::{HoprBalance, IntoEndian},
 };
-use sea_orm::{ActiveModelTrait, EntityTrait, IntoActiveModel, Set, sea_query::Expr};
+use sea_orm::{ActiveModelTrait, EntityTrait, IntoActiveModel, Set};
 use tracing::trace;
 
 use crate::{
@@ -22,6 +14,7 @@ use crate::{
     api::info::{DomainSeparator, IndexerData},
     db::BlokliDb,
     errors::{DbSqlError, DbSqlError::MissingFixedTableEntry, Result},
+    index_tables::{all_index_tables_empty, delete_all_index_rows},
     numeric::{i64_to_u32, i64_to_u64, u64_to_i64},
 };
 
@@ -145,53 +138,7 @@ impl BlokliDbInfoOperations for BlokliDb {
     }
 
     async fn index_is_empty(&self) -> Result<bool> {
-        let c = self.conn(TargetDb::Index);
-
-        if Account::find().one(c).await?.is_some() {
-            return Ok(false);
-        }
-
-        if Announcement::find().one(c).await?.is_some() {
-            return Ok(false);
-        }
-
-        if Channel::find().one(c).await?.is_some() {
-            return Ok(false);
-        }
-
-        // State history tables
-        if AccountState::find().one(c).await?.is_some() {
-            return Ok(false);
-        }
-
-        if ChannelState::find().one(c).await?.is_some() {
-            return Ok(false);
-        }
-
-        // Balance tables
-        if HoprBalanceEntity::find().one(c).await?.is_some() {
-            return Ok(false);
-        }
-
-        if NativeBalance::find().one(c).await?.is_some() {
-            return Ok(false);
-        }
-
-        // Safe contract table
-        if HoprSafeContract::find().one(c).await?.is_some() {
-            return Ok(false);
-        }
-
-        if CurvyPendingNote::find().one(c).await?.is_some()
-            || CurvyCommittedNote::find().one(c).await?.is_some()
-            || CurvyCommittedNullifier::find().one(c).await?.is_some()
-            || CurvyShardRoot::find().one(c).await?.is_some()
-            || CurvySyncCheckpoint::find().one(c).await?.is_some()
-        {
-            return Ok(false);
-        }
-
-        Ok(true)
+        all_index_tables_empty(self.conn(TargetDb::Index)).await
     }
 
     async fn clear_index_db<'a>(&'a self, tx: OptTx<'a>) -> Result<()> {
@@ -199,27 +146,8 @@ impl BlokliDbInfoOperations for BlokliDb {
             .await?
             .perform(|tx| {
                 Box::pin(async move {
-                    Account::delete_many().exec(tx.as_ref()).await?;
-                    Announcement::delete_many().exec(tx.as_ref()).await?;
-                    Channel::delete_many().exec(tx.as_ref()).await?;
-                    CurvySyncCheckpoint::delete_many().exec(tx.as_ref()).await?;
-                    CurvyShardRoot::delete_many().exec(tx.as_ref()).await?;
-                    CurvyPendingNote::delete_many().exec(tx.as_ref()).await?;
-                    CurvyCommittedNote::delete_many().exec(tx.as_ref()).await?;
-                    CurvyCommittedNullifier::delete_many().exec(tx.as_ref()).await?;
+                    delete_all_index_rows(tx.as_ref()).await?;
                     ChainInfo::delete_many().exec(tx.as_ref()).await?;
-
-                    // Owner state is derived from an RPC snapshot. Wipe it together with the
-                    // snapshot marker so that the next switch to continuous mode reads it again.
-                    HoprSafeOwnerState::delete_many().exec(tx.as_ref()).await?;
-                    HoprSafeThresholdState::delete_many().exec(tx.as_ref()).await?;
-                    HoprSafeContractState::update_many()
-                        .col_expr(
-                            hopr_safe_contract_state::Column::OwnersSyncedBlock,
-                            Expr::value(Option::<i64>::None),
-                        )
-                        .exec(tx.as_ref())
-                        .await?;
 
                     // Initial row is needed in the ChainInfo table
                     // See the m005_seed_initial_data.rs migration
@@ -471,12 +399,27 @@ impl BlokliDbInfoOperations for BlokliDb {
 
 #[cfg(test)]
 mod tests {
+    use blokli_db_entity::{
+        hopr_balance, native_balance,
+        prelude::{
+            Account, HoprBalance as HoprBalanceEntity, HoprNodeSafeRegistration, HoprSafeContract,
+            HoprSafeContractState, HoprSafeOwnerState, HoprSafeRedeemedStats, HoprSafeThresholdState, NativeBalance,
+            ServiceEntry, ServiceEntryState, ServiceRegistryConfig, ServiceType as ServiceTypeEntity, ServiceTypeState,
+        },
+        service_entry, service_entry_state, service_type, service_type_state,
+    };
     use hex_literal::hex;
-    use hopr_types::primitive::{balance::HoprBalance, prelude::Address};
+    use hopr_types::{
+        crypto::prelude::{Keypair, OffchainKeypair},
+        primitive::{balance::HoprBalance, prelude::Address},
+    };
+    use sea_orm::{ActiveModelTrait, EntityTrait, PaginatorTrait, Set};
 
     use crate::{
-        db::BlokliDb, info::BlokliDbInfoOperations, safe_contracts::BlokliDbSafeContractOperations,
-        safe_history::BlokliDbSafeHistoryOperations,
+        BlokliDbGeneralModelOperations, TargetDb, accounts::BlokliDbAccountOperations, db::BlokliDb,
+        info::BlokliDbInfoOperations, node_safe_registrations::BlokliDbNodeSafeRegistrationOperations,
+        safe_contracts::BlokliDbSafeContractOperations, safe_history::BlokliDbSafeHistoryOperations,
+        safe_redeemed_stats::BlokliDbSafeRedeemedStatsOperations,
     };
 
     lazy_static::lazy_static! {
@@ -616,6 +559,118 @@ mod tests {
             data.ticket_price, None,
             "ticket price must be reset to None after third clear"
         );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_clear_index_db_wipes_every_index_table() -> anyhow::Result<()> {
+        let db = BlokliDb::new_in_memory().await?;
+        let c = db.conn(TargetDb::Index);
+        assert!(db.index_is_empty().await?);
+
+        db.upsert_account(None, 1, *ADDR_1, *OffchainKeypair::random().public(), None, 10, 0, 0)
+            .await?;
+        db.create_safe_contract(None, *ADDR_1, *ADDR_2, *ADDR_2, 100, 0, 0)
+            .await?;
+        db.apply_safe_owner_snapshot(None, *ADDR_1, vec![*ADDR_2], "1".into(), 150)
+            .await?;
+        db.record_safe_ticket_redeemed(None, *ADDR_1, *ADDR_2, HoprBalance::from(5), 120, 0, 0)
+            .await?;
+        db.register_node_to_safe(None, *ADDR_1, *ADDR_2, 120, 0, 1).await?;
+
+        hopr_balance::ActiveModel {
+            address: Set(vec![0x11; 20]),
+            balance: Set(vec![0; 12]),
+            last_changed_block: Set(1),
+            last_changed_tx_index: Set(0),
+            last_changed_log_index: Set(0),
+            ..Default::default()
+        }
+        .insert(c)
+        .await?;
+        native_balance::ActiveModel {
+            address: Set(vec![0x11; 20]),
+            balance: Set(vec![0; 12]),
+            last_changed_block: Set(1),
+            last_changed_tx_index: Set(0),
+            last_changed_log_index: Set(0),
+            ..Default::default()
+        }
+        .insert(c)
+        .await?;
+
+        let service_type_id = service_type::ActiveModel {
+            service_type: Set(vec![0xAA; 32]),
+            ..Default::default()
+        }
+        .insert(c)
+        .await?
+        .id;
+        service_type_state::ActiveModel {
+            service_type_id: Set(service_type_id),
+            owner_address: Set(Some(vec![0x11; 20])),
+            requirement_address: Set(None),
+            registration_burn: Set(vec![0u8; 32]),
+            update_burn: Set(vec![0u8; 32]),
+            published_block: Set(10),
+            published_tx_index: Set(0),
+            published_log_index: Set(0),
+            ..Default::default()
+        }
+        .insert(c)
+        .await?;
+        let service_entry_id = service_entry::ActiveModel {
+            service_type_id: Set(service_type_id),
+            node_address: Set(vec![0x22; 20]),
+            ..Default::default()
+        }
+        .insert(c)
+        .await?
+        .id;
+        service_entry_state::ActiveModel {
+            service_entry_id: Set(service_entry_id),
+            safe_address: Set(Some(vec![0x33; 20])),
+            metadata: Set(Some(vec![1, 2, 3])),
+            registered_at: Set(None),
+            updated_at: Set(None),
+            deregistered: Set(false),
+            published_block: Set(10),
+            published_tx_index: Set(0),
+            published_log_index: Set(1),
+            ..Default::default()
+        }
+        .insert(c)
+        .await?;
+
+        assert_eq!(
+            ServiceRegistryConfig::find().count(c).await?,
+            1,
+            "the service registry config singleton is seeded at startup"
+        );
+
+        assert!(!db.index_is_empty().await?);
+
+        db.clear_index_db(None).await?;
+
+        assert!(db.index_is_empty().await?);
+        assert_eq!(Account::find().count(c).await?, 0);
+        assert_eq!(HoprSafeContract::find().count(c).await?, 0);
+        assert_eq!(HoprSafeContractState::find().count(c).await?, 0);
+        assert_eq!(HoprSafeOwnerState::find().count(c).await?, 0);
+        assert_eq!(HoprSafeThresholdState::find().count(c).await?, 0);
+        assert_eq!(HoprSafeRedeemedStats::find().count(c).await?, 0);
+        assert_eq!(HoprNodeSafeRegistration::find().count(c).await?, 0);
+        assert_eq!(HoprBalanceEntity::find().count(c).await?, 0);
+        assert_eq!(NativeBalance::find().count(c).await?, 0);
+        assert_eq!(ServiceTypeEntity::find().count(c).await?, 0);
+        assert_eq!(ServiceTypeState::find().count(c).await?, 0);
+        assert_eq!(ServiceEntry::find().count(c).await?, 0);
+        assert_eq!(ServiceEntryState::find().count(c).await?, 0);
+        assert_eq!(ServiceRegistryConfig::find().count(c).await?, 0);
+
+        // The chain info singleton is re-created.
+        assert_eq!(db.get_indexer_data(None).await?.ticket_price, None);
 
         Ok(())
     }
