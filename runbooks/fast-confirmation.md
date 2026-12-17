@@ -183,7 +183,7 @@ If reconnects continue to fail, the tracker continues to poll and to index. To g
 | `blokli_fcr_fallback_total`            | transitions into the depth fallback of `safe_or_depth`                     |
 | `blokli_safe_regressions_total`        | observations where the safe block moved backwards                          |
 | `blokli_fcr_false_confirmations_total` | verified ranges whose stored logs differ from the canonical logs           |
-| `blokli_chain_reorgs_total`            | reorganizations detected from block headers (observability only)           |
+| `blokli_chain_reorgs_total`            | observed chain switches, repeats on forking endpoints (observability only) |
 | `blokli_chain_reorg_depth_blocks`      | blocks replaced by each detected reorganization                            |
 | `blokli_head_source`                   | head source: 0 polling, 1 websocket                                        |
 | `blokli_head_ws_reconnects_total`      | successful WebSocket reconnects                                            |

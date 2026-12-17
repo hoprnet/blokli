@@ -367,12 +367,24 @@ pub trait TipSource: Send + Sync {
     }
 }
 
+/// Reads a hash and maps a missing, null or malformed value to `None`.
+///
+/// The hashes only feed reorganization detection. A bad value must not fail the tip refresh.
+fn lenient_hash<'de, D>(deserializer: D) -> StdResult<Option<B256>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(value.and_then(|value| serde_json::from_value(value).ok()))
+}
+
 #[derive(Debug, Clone, Deserialize)]
 struct RpcBlockHeader {
     number: U64,
     timestamp: U64,
+    #[serde(default, deserialize_with = "lenient_hash")]
     hash: Option<B256>,
-    #[serde(rename = "parentHash")]
+    #[serde(default, rename = "parentHash", deserialize_with = "lenient_hash")]
     parent_hash: Option<B256>,
 }
 
@@ -1466,5 +1478,93 @@ mod tests {
         assert_eq!(tracker.refresh().await.unwrap().latest, 100);
         assert_eq!(*heads.borrow(), Some(header));
         assert_eq!(source.fetches.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn test_malformed_null_and_missing_hashes_do_not_fail_header_parsing() {
+        let good = format!("{:#x}", B256::with_last_byte(7));
+        let parse = |json: String| serde_json::from_str::<super::RpcBlockHeader>(&json).unwrap();
+        let base = r#""number":"0x64","timestamp":"0x1""#;
+
+        let header = parse(format!(r#"{{{base},"hash":"{good}","parentHash":"{good}"}}"#));
+        assert_eq!(header.info().map(|info| info.number), Some(100));
+
+        for fields in [
+            r#""hash":"0x12","parentHash":"zz""#,
+            r#""hash":null,"parentHash":null"#,
+            r#""hash":42,"parentHash":{"a":1}"#,
+            "",
+        ] {
+            let json = if fields.is_empty() {
+                format!("{{{base}}}")
+            } else {
+                format!("{{{base},{fields}}}")
+            };
+            let header = parse(json);
+            assert_eq!((header.number.to::<u64>(), header.timestamp.to::<u64>()), (100, 1));
+            assert!(header.info().is_none());
+        }
+    }
+
+    struct ScriptedHeaderSource {
+        header: Mutex<BlockHeaderInfo>,
+        fetches: AtomicUsize,
+    }
+
+    fn info(number: u64) -> BlockHeaderInfo {
+        BlockHeaderInfo {
+            number,
+            hash: B256::with_last_byte(number as u8),
+            parent_hash: B256::with_last_byte(number as u8 - 1),
+        }
+    }
+
+    #[async_trait]
+    impl TipSource for ScriptedHeaderSource {
+        async fn observe(&self) -> Result<TipObservation> {
+            Ok(self.observe_with_header().await?.0)
+        }
+
+        async fn observe_with_header(&self) -> Result<(TipObservation, Option<BlockHeaderInfo>)> {
+            let header = *self.header.lock().unwrap();
+            Ok((observation(header.number, None, None), Some(header)))
+        }
+
+        async fn block_headers(&self, from: u64, to: u64) -> Result<Vec<BlockHeaderInfo>> {
+            self.fetches.fetch_add(1, Ordering::SeqCst);
+            Ok((from..=to).map(info).collect())
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_ensure_started_runs_the_detector_and_dropping_the_tracker_stops_it() {
+        let source = Arc::new(ScriptedHeaderSource {
+            header: Mutex::new(info(100)),
+            fetches: AtomicUsize::new(0),
+        });
+        let tracker = tracker_with_source(source.clone());
+        tracker.ensure_started();
+        sleep(Duration::from_secs(3)).await;
+        assert_eq!(source.fetches.load(Ordering::SeqCst), 0);
+
+        // A jump of 3 blocks needs a header fetch, which only a running detector makes.
+        *source.header.lock().unwrap() = info(104);
+        sleep(Duration::from_secs(3)).await;
+        assert_eq!(source.fetches.load(Ordering::SeqCst), 1);
+
+        // The detector task held a reference to the source.
+        assert!(Arc::strong_count(&source) > 1);
+        drop(tracker);
+        sleep(Duration::from_secs(3)).await;
+        assert_eq!(Arc::strong_count(&source), 1);
+    }
+
+    fn tracker_with_source(source: Arc<dyn TipSource>) -> ChainTipTracker {
+        ChainTipTracker::new(
+            source,
+            config(ConfirmationMode::Depth),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        )
     }
 }

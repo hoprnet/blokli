@@ -1635,9 +1635,12 @@ hash) from each tip refresh over a watch channel. It keeps the last 64 headers. 
 hash of the block below, the task fetches the headers below the head over HTTP in batches. It walks back to the common ancestor and logs the
 ancestor and the old and new hashes at warn level. It counts the reorganization and records its depth, the number of stored blocks that the
 new chain replaced. A block number gap without a hash mismatch is no reorganization. The task fetches the skipped headers, at most one
-window per step. A reorganization deeper than the window is counted and logged with unknown depth. Because the task runs apart from the
-refresh, a slow or failed header fetch never delays or fails a tip update, and the published tip does not change. This detection is
-observability only. It removes no logs and re-indexes nothing, and the indexer still recovers through post-finality verification.
+window per step. A reorganization deeper than the window is counted and logged with unknown depth. A header fetch has a time limit of 30
+seconds. A failed or timed-out check is retried with the next new head, not on a timer. The counter counts observed switches between chains,
+so an endpoint that alternates between two forks raises it repeatedly. Because the task runs apart from the refresh, a failed or hung header
+fetch does not fail or hold up a tip update, and the published tip does not change. The header fetches share the RPC rate limiter with the
+tip reads, so a burst of fetches can slow a later tip read. This detection is observability only. It removes no logs and re-indexes nothing,
+and the indexer still recovers through post-finality verification.
 
 The indexer waits for the next published confirmed tip instead of sleeping for a fixed block time. Then it fetches logs up to that block.
 Readiness and the GraphQL server read the same cached confirmed block. Thus they measure lag against confirmed blocks without an additional

@@ -7,10 +7,15 @@
 //!
 //! The detector observes only. It changes neither the published chain tip nor the indexed data.
 //! Recovery is driven by post-finality verification. The detector runs in its own task, which the
-//! tracker feeds through a `watch` channel. Thus a slow or failing header fetch never delays or
-//! fails a tip refresh.
+//! tracker feeds through a `watch` channel. A tip refresh never waits for a header fetch, and a
+//! failed or hung fetch never fails a refresh. The fetches share the RPC rate limiter with the tip
+//! reads, so a burst of fetches can still slow a later tip read.
+//!
+//! A failed check is not retried on a timer. The detector retries with the next new head. The
+//! counter counts observed switches between chains, so an endpoint that alternates between two forks
+//! raises it repeatedly.
 
-use std::{collections::VecDeque, sync::Arc};
+use std::{collections::VecDeque, sync::Arc, time::Duration};
 
 use hopr_bindings::exports::alloy::primitives::B256;
 #[cfg(all(feature = "telemetry", not(test)))]
@@ -32,14 +37,38 @@ use crate::{
 /// that replaces more blocks than this has an unknown depth.
 pub(crate) const REORG_WINDOW: u64 = 64;
 
+/// Longest time that one check, including all its header fetches, may take.
+///
+/// Expiry counts as a failed fetch. Without a limit, one hung response would stop the detection
+/// until the next restart.
+const CHECK_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Number of headers that one walk-back request fetches.
 const WALK_BACK_CHUNK: u64 = 8;
+
+/// A block that is known by its number and hash.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct BlockRef {
+    pub number: u64,
+    pub hash: B256,
+}
+
+impl From<BlockHeaderInfo> for BlockRef {
+    fn from(header: BlockHeaderInfo) -> Self {
+        Self {
+            number: header.number,
+            hash: header.hash,
+        }
+    }
+}
 
 /// A reorganization that the detector found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ReorgEvent {
     /// Newest block that both chains share. `None` if it lies below the window.
-    pub ancestor: Option<BlockHeaderInfo>,
+    pub ancestor: Option<BlockRef>,
+    /// Number of headers in the window before the reorganization.
+    pub window_len: usize,
     /// Number of stored blocks that the new chain replaced. `None` if the window was exceeded.
     pub depth: Option<u64>,
     /// Head that the detector stored before.
@@ -76,11 +105,11 @@ fn not_linked(detail: &str) -> RpcError {
 
 /// Checks that `headers` are the blocks `from..=to` in order, and that each links to the previous one.
 fn check_range(headers: &[BlockHeaderInfo], from: u64, to: u64) -> Result<()> {
-    if headers.len() as u64 != to - from + 1 {
+    if from > to || headers.len() as u64 != (to - from).saturating_add(1) {
         return Err(not_linked("unexpected number of headers"));
     }
     for (offset, header) in headers.iter().enumerate() {
-        if header.number != from + offset as u64 {
+        if from.checked_add(offset as u64) != Some(header.number) {
             return Err(not_linked("unexpected block number"));
         }
         if offset > 0 && header.parent_hash != headers[offset - 1].hash {
@@ -119,15 +148,22 @@ impl ReorgDetector {
             return Ok(ReorgOutcome::Seeded);
         };
 
+        // A head below the window cannot be compared. A backend that lags behind produces it, so it is
+        // never counted and leaves the window unchanged. A real reorganization shows once the new
+        // chain reaches the heights of the window.
+        if self.window.front().is_some_and(|front| head.number < front.number) {
+            return Ok(ReorgOutcome::Unchanged);
+        }
         if self.stored(head.number).is_some_and(|known| known.hash == head.hash) {
             return Ok(ReorgOutcome::Unchanged);
         }
 
         // Ascending chain of new headers that ends at the head.
         let mut new_chain = vec![head];
-        if head.number > stored_head.number + 1 {
-            let (from, to) = (stored_head.number + 1, head.number - 1);
-            if to - from + 1 > REORG_WINDOW {
+        let missing = head.number.saturating_sub(stored_head.number).saturating_sub(1);
+        if missing > 0 {
+            let (from, to) = (stored_head.number.saturating_add(1), head.number.saturating_sub(1));
+            if missing > REORG_WINDOW {
                 debug!(
                     stored = stored_head.number,
                     head = head.number,
@@ -147,15 +183,17 @@ impl ReorgDetector {
         }
 
         let first = new_chain[0];
-        if first.number == stored_head.number + 1 && first.parent_hash == stored_head.hash {
+        if stored_head.number.checked_add(1) == Some(first.number) && first.parent_hash == stored_head.hash {
             self.window.extend(new_chain);
             self.trim();
             return Ok(ReorgOutcome::Extended);
         }
 
+        let window_len = self.window.len();
         let ancestor = self.walk_back(&mut new_chain, source).await?;
         let event = ReorgEvent {
             ancestor,
+            window_len,
             depth: ancestor.map(|ancestor| stored_head.number.saturating_sub(ancestor.number)),
             old_head: stored_head,
             new_head: head,
@@ -176,26 +214,33 @@ impl ReorgDetector {
 
     /// Prepends fetched headers to `new_chain` until its first header links to a stored block.
     ///
-    /// Returns that stored block, or `None` if the chain goes below the window.
+    /// Returns the shared block, or `None` if the chain goes below the window. The block below the
+    /// first stored header counts too: its hash is the stored parent hash of that header.
     async fn walk_back(
         &self,
         new_chain: &mut Vec<BlockHeaderInfo>,
         source: &dyn TipSource,
-    ) -> Result<Option<BlockHeaderInfo>> {
+    ) -> Result<Option<BlockRef>> {
         let mut prepend: Vec<BlockHeaderInfo> = Vec::new();
         let mut cache: Vec<BlockHeaderInfo> = Vec::new();
         let mut current = new_chain[0];
-        let window_start = self.window.front().map_or(0, |stored| stored.number);
+        let front = self.window.front().copied();
+        let window_start = front.map_or(0, |stored| stored.number);
 
         let ancestor = loop {
             let Some(below) = current.number.checked_sub(1) else {
                 break None;
             };
             let Some(stored) = self.stored(below) else {
-                break None;
+                break front
+                    .filter(|front| front.number == current.number && front.parent_hash == current.parent_hash)
+                    .map(|front| BlockRef {
+                        number: below,
+                        hash: front.parent_hash,
+                    });
             };
             if stored.hash == current.parent_hash {
-                break Some(stored);
+                break Some(stored.into());
             }
 
             let parent = match cache.iter().find(|header| header.number == below) {
@@ -231,6 +276,7 @@ fn short(hash: B256) -> String {
 fn report(event: &ReorgEvent) {
     match (event.ancestor, event.depth) {
         (Some(ancestor), Some(depth)) => warn!(
+            window = event.window_len,
             depth,
             ancestor_number = ancestor.number,
             ancestor_hash = %short(ancestor.hash),
@@ -241,7 +287,7 @@ fn report(event: &ReorgEvent) {
             "chain reorganization detected"
         ),
         _ => warn!(
-            window = REORG_WINDOW,
+            window = event.window_len,
             old_head_number = event.old_head.number,
             old_head_hash = %short(event.old_head.hash),
             new_head_number = event.new_head.number,
@@ -266,10 +312,22 @@ async fn drive(
     loop {
         let head = *heads.borrow_and_update();
         if let Some(head) = head {
-            match detector.observe(head, source.as_ref()).await {
+            let checked = match tokio::time::timeout(CHECK_TIMEOUT, detector.observe(head, source.as_ref())).await {
+                Ok(result) => result,
+                Err(_) => Err(RpcError::Other("block header fetch timed out".to_string())),
+            };
+            match checked {
                 Ok(outcome) => {
                     if failing {
-                        debug!("block header fetches for reorganization detection succeeded again");
+                        if outcome == ReorgOutcome::GapReset {
+                            warn!(
+                                head = head.number,
+                                "block gap exceeded the window after failed checks, a reorganization may have been \
+                                 missed"
+                            );
+                        } else {
+                            debug!("block header fetches for reorganization detection succeeded again");
+                        }
                         failing = false;
                     }
                     if let ReorgOutcome::Reorg(event) = outcome {
@@ -348,7 +406,7 @@ mod tests {
     };
     use tokio::{sync::watch, time::sleep};
 
-    use super::{REORG_WINDOW, ReorgDetector, ReorgEvent, ReorgOutcome, drive};
+    use super::{BlockRef, REORG_WINDOW, ReorgDetector, ReorgEvent, ReorgOutcome, drive};
     use crate::{
         errors::{Result, RpcError},
         rpc::{RpcOperations, RpcOperationsConfig},
@@ -370,6 +428,10 @@ mod tests {
             hash: hash(number, fork_of(number)),
             parent_hash: hash(number.wrapping_sub(1), fork_of(number.wrapping_sub(1))),
         }
+    }
+
+    fn anc(number: u64) -> BlockRef {
+        main(number).into()
     }
 
     fn main(number: u64) -> BlockHeaderInfo {
@@ -454,7 +516,8 @@ mod tests {
         assert_eq!(
             event,
             ReorgEvent {
-                ancestor: Some(main(99)),
+                window_len: 4,
+                ancestor: Some(anc(99)),
                 depth: Some(1),
                 old_head: main(100),
                 new_head: forked(100, 100),
@@ -480,7 +543,8 @@ mod tests {
         assert_eq!(
             event,
             ReorgEvent {
-                ancestor: Some(main(98)),
+                window_len: 4,
+                ancestor: Some(anc(98)),
                 depth: Some(2),
                 old_head: main(100),
                 new_head: forked(101, 99),
@@ -509,7 +573,7 @@ mod tests {
         let mut detector = seeded(&source, 100).await;
 
         let event = reorg(detector.observe(forked(104, 99), &source).await.unwrap());
-        assert_eq!(event.ancestor, Some(main(98)));
+        assert_eq!(event.ancestor, Some(anc(98)));
         assert_eq!(event.depth, Some(2));
         assert_eq!(event.old_head, main(100));
         // One request covers the gap. The walk-back then fetches the blocks below the first fetched header.
@@ -627,7 +691,8 @@ mod tests {
         assert_eq!(
             event,
             ReorgEvent {
-                ancestor: Some(main(97)),
+                window_len: 4,
+                ancestor: Some(anc(97)),
                 depth: Some(3),
                 old_head: main(100),
                 new_head: forked(99, 98),
@@ -650,7 +715,7 @@ mod tests {
 
         // Block 98 on another fork, its parent 97 is stored.
         let event = reorg(detector.observe(forked(98, 98), &source).await.unwrap());
-        assert_eq!(event.ancestor, Some(main(97)));
+        assert_eq!(event.ancestor, Some(anc(97)));
         assert_eq!(event.depth, Some(3));
         assert!(source.fetches().is_empty());
         assert_window_valid(&detector);
@@ -663,19 +728,19 @@ mod tests {
 
         // main -> fork 1 at height 100, depth 1.
         let event = reorg(detector.observe(forked(100, 100), &source).await.unwrap());
-        assert_eq!((event.ancestor, event.depth), (Some(main(99)), Some(1)));
+        assert_eq!((event.ancestor, event.depth), (Some(anc(99)), Some(1)));
         assert_window_valid(&detector);
 
         // Back to the original block 100, depth 1 again.
         let event = reorg(detector.observe(main(100), &source).await.unwrap());
-        assert_eq!((event.ancestor, event.depth), (Some(main(99)), Some(1)));
+        assert_eq!((event.ancestor, event.depth), (Some(anc(99)), Some(1)));
         assert_eq!(event.old_head, forked(100, 100));
         assert_window_valid(&detector);
 
         // Another fork replaces blocks 99 and 100 and extends to 101, fetching what it needs.
         source.set((90..=101).map(|n| header(n, 2, 99)));
         let event = reorg(detector.observe(header(101, 2, 99), &source).await.unwrap());
-        assert_eq!(event.ancestor, Some(main(98)));
+        assert_eq!(event.ancestor, Some(anc(98)));
         assert_eq!(event.depth, Some(2));
         assert_eq!(event.old_head, main(100));
         assert_window_valid(&detector);
@@ -703,7 +768,7 @@ mod tests {
         assert_eq!(detector.window.len() as u64, REORG_WINDOW);
 
         let event = reorg(detector.observe(forked(251, 220), &source).await.unwrap());
-        assert_eq!(event.ancestor, Some(main(219)));
+        assert_eq!(event.ancestor, Some(anc(219)));
         assert_eq!(event.depth, Some(31));
         assert_window_valid(&detector);
     }
@@ -831,8 +896,214 @@ mod tests {
         sleep(Duration::from_millis(10)).await;
         let events = events.lock().unwrap().clone();
         assert_eq!(events.len(), 1);
-        assert_eq!(events[0].ancestor, Some(main(99)));
+        assert_eq!(events[0].ancestor, Some(anc(99)));
         assert_eq!(events[0].depth, Some(1));
+
+        drop(tx);
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_lagging_head_below_the_window_is_never_counted() {
+        let source = MockSource::default();
+        let mut detector = ReorgDetector::default();
+        assert_eq!(
+            detector.observe(main(100), &source).await.unwrap(),
+            ReorgOutcome::Seeded
+        );
+        for number in [99, 100, 98, 100, 97] {
+            let outcome = detector.observe(main(number), &source).await.unwrap();
+            assert_eq!(outcome, ReorgOutcome::Unchanged, "head {number}");
+        }
+        assert_eq!(detector.window.len(), 1);
+
+        // The same after a gap reset.
+        let far = 100 + REORG_WINDOW + 5;
+        assert_eq!(
+            detector.observe(main(far), &source).await.unwrap(),
+            ReorgOutcome::GapReset
+        );
+        assert_eq!(
+            detector.observe(main(far - 1), &source).await.unwrap(),
+            ReorgOutcome::Unchanged
+        );
+        assert_eq!(
+            detector.observe(main(far - 7), &source).await.unwrap(),
+            ReorgOutcome::Unchanged
+        );
+        assert_eq!(detector.window.front().copied(), Some(main(far)));
+    }
+
+    #[tokio::test]
+    async fn test_real_reorg_seen_first_through_a_below_window_head_is_counted_once() {
+        let source = MockSource::default();
+        source.set((90..=110).map(|n| forked(n, 99)));
+        let mut detector = ReorgDetector::default();
+        detector.observe(main(100), &source).await.unwrap();
+
+        // A head of the new fork below the window is ignored.
+        assert_eq!(
+            detector.observe(forked(99, 99), &source).await.unwrap(),
+            ReorgOutcome::Unchanged
+        );
+        // The new fork reaches the window height. Block 99 differs, so the depth is unknown. It counts once.
+        let event = reorg(detector.observe(forked(100, 99), &source).await.unwrap());
+        assert_eq!((event.ancestor, event.depth), (None, None));
+        assert_eq!(
+            detector.observe(forked(101, 99), &source).await.unwrap(),
+            ReorgOutcome::Extended
+        );
+        assert_eq!(
+            detector.observe(forked(100, 99), &source).await.unwrap(),
+            ReorgOutcome::Unchanged
+        );
+    }
+
+    #[tokio::test]
+    async fn test_one_block_reorg_right_after_the_seed_has_a_known_ancestor() {
+        let source = MockSource::default();
+        source.set((90..=110).map(|n| forked(n, 100)));
+        let mut detector = ReorgDetector::default();
+        detector.observe(main(100), &source).await.unwrap();
+
+        // Seen above the head: the walk-back reaches the first stored block.
+        let event = reorg(detector.observe(forked(101, 100), &source).await.unwrap());
+        assert_eq!(
+            event.ancestor,
+            Some(BlockRef {
+                number: 99,
+                hash: hash(99, 0)
+            })
+        );
+        assert_eq!((event.depth, event.window_len), (Some(1), 1));
+        assert_window_valid(&detector);
+    }
+
+    #[tokio::test]
+    async fn test_replacing_all_stored_blocks_is_measured_through_the_first_parent() {
+        let source = MockSource::default();
+        source.set((0..=300).map(|n| forked(n, 137)));
+        let mut detector = ReorgDetector::default();
+        for number in 137..137 + REORG_WINDOW {
+            detector.observe(main(number), &source).await.unwrap();
+        }
+        assert_eq!(detector.window.len() as u64, REORG_WINDOW);
+        let head = 137 + REORG_WINDOW - 1;
+
+        let event = reorg(detector.observe(forked(head, 137), &source).await.unwrap());
+        assert_eq!(
+            event.ancestor,
+            Some(BlockRef {
+                number: 136,
+                hash: hash(136, 0)
+            })
+        );
+        assert_eq!(
+            (event.depth, event.window_len),
+            (Some(REORG_WINDOW), REORG_WINDOW as usize)
+        );
+        assert_window_valid(&detector);
+    }
+
+    #[tokio::test]
+    async fn test_gap_of_the_window_size_is_fetched_and_one_more_resets() {
+        let source = MockSource::default();
+        source.set((90..=300).map(main));
+        let mut detector = seeded(&source, 100).await;
+
+        // 64 missing blocks (101..=164).
+        assert_eq!(
+            detector.observe(main(100 + REORG_WINDOW + 1), &source).await.unwrap(),
+            ReorgOutcome::Extended
+        );
+        assert_eq!(source.fetches(), vec![(101, 164)]);
+
+        // 65 missing blocks.
+        let head = detector.window.back().unwrap().number;
+        assert_eq!(
+            detector.observe(main(head + REORG_WINDOW + 2), &source).await.unwrap(),
+            ReorgOutcome::GapReset
+        );
+        assert_eq!(source.fetches().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_block_numbers_at_the_edge_of_u64_do_not_overflow() {
+        let source = MockSource::default();
+        let mut detector = ReorgDetector::default();
+        detector.observe(main(u64::MAX - 1), &source).await.unwrap();
+        assert_eq!(
+            detector.observe(main(u64::MAX), &source).await.unwrap(),
+            ReorgOutcome::Extended
+        );
+        assert_eq!(
+            detector.observe(main(u64::MAX), &source).await.unwrap(),
+            ReorgOutcome::Unchanged
+        );
+        // Another fork at the maximum height.
+        let event = reorg(detector.observe(forked(u64::MAX, u64::MAX), &source).await.unwrap());
+        assert_eq!(event.depth, Some(1));
+
+        let mut detector = ReorgDetector::default();
+        detector.observe(main(u64::MAX), &source).await.unwrap();
+        assert_eq!(
+            detector.observe(main(0), &source).await.unwrap(),
+            ReorgOutcome::Unchanged
+        );
+        let mut detector = ReorgDetector::default();
+        detector.observe(main(0), &source).await.unwrap();
+        assert_eq!(
+            detector.observe(main(u64::MAX), &source).await.unwrap(),
+            ReorgOutcome::GapReset
+        );
+    }
+
+    struct HangingSource {
+        calls: Mutex<usize>,
+    }
+
+    #[async_trait]
+    impl TipSource for HangingSource {
+        async fn observe(&self) -> Result<TipObservation> {
+            Err(RpcError::Other("unused".to_string()))
+        }
+
+        async fn block_headers(&self, from: u64, to: u64) -> Result<Vec<BlockHeaderInfo>> {
+            let call = {
+                let mut calls = self.calls.lock().unwrap();
+                *calls += 1;
+                *calls
+            };
+            if call == 1 {
+                std::future::pending::<()>().await;
+            }
+            Ok((from..=to).map(main).collect())
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_hung_fetch_times_out_and_the_next_head_is_checked() {
+        let source = Arc::new(HangingSource { calls: Mutex::new(0) });
+        let (tx, rx) = watch::channel(None);
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let sink = events.clone();
+        let task = tokio::spawn(drive(source.clone(), rx, move |event| {
+            sink.lock().unwrap().push(*event)
+        }));
+
+        tx.send_replace(Some(main(100)));
+        sleep(Duration::from_millis(10)).await;
+        // The gap fetch hangs.
+        tx.send_replace(Some(main(103)));
+        sleep(Duration::from_millis(10)).await;
+        assert_eq!(*source.calls.lock().unwrap(), 1);
+        sleep(super::CHECK_TIMEOUT + Duration::from_secs(1)).await;
+
+        // The task is free again: the next head is fetched and extends the window.
+        tx.send_replace(Some(main(104)));
+        sleep(Duration::from_millis(10)).await;
+        assert_eq!(*source.calls.lock().unwrap(), 2);
+        assert!(events.lock().unwrap().is_empty());
 
         drop(tx);
         task.await.unwrap();
