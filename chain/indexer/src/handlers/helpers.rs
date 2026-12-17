@@ -1,4 +1,5 @@
 use blokli_api_types::{Account, Channel, ChannelStatePosition, ChannelUpdate, TokenValueString, UInt64};
+use blokli_db::errors::DbSqlError;
 use blokli_db_entity::{account, conversions::account_aggregation};
 use chrono::{DateTime, Utc};
 use hopr_bindings::exports::alloy::hex;
@@ -39,7 +40,10 @@ fn record_channel_update_failure() {
 /// so a failure here means the database read itself failed.
 ///
 /// # Errors
-/// Returns an error when an account cannot be read or the state values do not fit the API types. The failure is
+/// Returns an error when an account cannot be read or the state values do not fit the API types. A failed account
+/// read is a `DbApiError`, never a `ProcessError`: the block loop skips a log whose replay fails with a
+/// `ProcessError` and moves on, which would lose the state change, whereas a database error makes it panic so the
+/// log is replayed after a restart. The failure is
 /// counted in `blokli_indexer_channel_update_failures_total`. The caller must return it, so that the transaction
 /// that wrote the state is rolled back instead of being committed without its event.
 pub(super) async fn build_channel_update<C>(
@@ -70,8 +74,8 @@ async fn build_channel_update_inner<C>(
 where
     C: ConnectionTrait,
 {
-    let source = construct_account_update(conn, &channel.source).await?;
-    let destination = construct_account_update(conn, &channel.destination).await?;
+    let source = read_account_update(conn, &channel.source).await?;
+    let destination = read_account_update(conn, &channel.destination).await?;
 
     let closure_time = match channel.status {
         ChannelStatus::PendingToClose(time) => Some(DateTime::<Utc>::from(time)),
@@ -125,28 +129,30 @@ pub(super) async fn construct_account_update<C>(conn: &C, address: &Address) -> 
 where
     C: ConnectionTrait,
 {
-    // Convert Address to binary for database query
-    let address_bytes = address.as_ref().to_vec();
+    read_account_update(conn, address)
+        .await
+        .map_err(|error| CoreEthereumIndexerError::ProcessError(error.to_string()))
+}
 
-    // 1. Find the account by chain_key
+/// Reads a complete `Account` and reports a failure as the database error it is.
+async fn read_account_update<C>(conn: &C, address: &Address) -> Result<Account>
+where
+    C: ConnectionTrait,
+{
     let account = account::Entity::find()
-        .filter(account::Column::ChainKey.eq(address_bytes.clone()))
+        .filter(account::Column::ChainKey.eq(address.as_ref().to_vec()))
         .one(conn)
         .await
-        .map_err(|e| CoreEthereumIndexerError::ProcessError(format!("Failed to query account: {}", e)))?
-        .ok_or_else(|| CoreEthereumIndexerError::ProcessError(format!("Account {} not found", address.to_hex())))?;
+        .map_err(DbSqlError::from)?
+        .ok_or_else(|| DbSqlError::EntityNotFound(format!("account {}", address.to_hex())))?;
 
-    // 2. Fetch complete account data using the optimized aggregation function
-    let accounts_result = account_aggregation::fetch_accounts_by_keyids(conn, vec![account.id])
+    let aggregated = account_aggregation::fetch_accounts_by_keyids(conn, vec![account.id])
         .await
-        .map_err(|e| CoreEthereumIndexerError::ProcessError(format!("Failed to fetch account data: {}", e)))?;
-
-    let aggregated = accounts_result
+        .map_err(DbSqlError::from)?
         .into_iter()
         .next()
-        .ok_or_else(|| CoreEthereumIndexerError::ProcessError(format!("Account {} data not found", account.id)))?;
+        .ok_or_else(|| DbSqlError::EntityNotFound(format!("account data {}", account.id)))?;
 
-    // 3. Convert to GraphQL type
     Ok(Account {
         keyid: aggregated.keyid,
         chain_key: aggregated.chain_key,
@@ -255,7 +261,7 @@ mod tests {
             })
             .await;
 
-        assert!(result.is_err());
+        assert!(matches!(result, Err(CoreEthereumIndexerError::DbApiError(_))));
         assert!(db.get_channel_by_id(None, &channel_id).await?.is_none());
         Ok(())
     }
