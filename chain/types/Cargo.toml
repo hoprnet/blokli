@@ -6,10 +6,13 @@ homepage    = "https://hoprnet.org/"
 license     = "GPL-3.0-only"
 name        = "blokli-chain-types"
 repository  = "https://github.com/hoprnet/hoprnet"
-version     = "0.5.0"
+version     = "0.5.1"
 
 [lib]
 crate-type = ["rlib"]
+
+[lints]
+workspace = true
 
 [dependencies]
 curvy-core      = { workspace = true }

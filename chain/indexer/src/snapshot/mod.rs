@@ -374,6 +374,7 @@ async fn archive_snapshot_dir(source_dir: &Path, output_path: &Path) -> Snapshot
 }
 
 #[cfg(test)]
+#[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap, clippy::cast_sign_loss)]
 mod tests {
     use blokli_db::{api::logs::BlokliDbLogOperations, db::BlokliDb, snapshot::SNAPSHOT_SQL_FILE};
     use hopr_types::{

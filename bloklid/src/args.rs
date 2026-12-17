@@ -63,7 +63,7 @@ fn verbosity_from_arg(arg: &OsString) -> u8 {
     }
 
     if arg.starts_with('-') && !arg.starts_with("--") && arg[1..].chars().all(|value| value == 'v') {
-        return (arg.len() - 1) as u8;
+        return u8::try_from(arg.len() - 1).unwrap_or(u8::MAX);
     }
 
     0
@@ -439,6 +439,13 @@ mod tests {
     fn test_chain_expected_block_time_ms_defaults_to_network() {
         let config: Config = toml::from_str("network = \"anvil-localhost\"").expect("config should parse");
         assert_eq!(expected_block_time_ms(&config), 1000);
+    }
+
+    #[test]
+    fn test_verbosity_from_arg_saturates_on_overlong_flag() {
+        let arg = OsString::from(format!("-{}", "v".repeat(300)));
+
+        assert_eq!(verbosity_from_arg(&arg), u8::MAX);
     }
 
     #[test]
