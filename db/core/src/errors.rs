@@ -55,6 +55,9 @@ pub enum DbSqlError {
     #[error("ack validation error: {0}")]
     AcknowledgementValidationError(String),
 
+    #[error("database is locked by another process: {0}")]
+    DatabaseLocked(String),
+
     #[error("invalid data: {0}")]
     InvalidData(String),
 
