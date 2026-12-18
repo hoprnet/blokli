@@ -565,6 +565,8 @@ pub async fn export_logs_snapshot_to_dir(db: &BlokliDb, target_dir: &Path) -> Re
         ))
     })?;
 
+    ensure_logs_db_not_locked(db).await?;
+
     let tx = db.begin_transaction_in_db(TargetDb::Logs).await?;
     let conn = tx.as_ref();
     if conn.get_database_backend() == DatabaseBackend::Postgres {
@@ -613,6 +615,41 @@ pub async fn export_logs_snapshot_to_dir(db: &BlokliDb, target_dir: &Path) -> Re
     tx.commit().await?;
 
     Ok(info)
+}
+
+/// Best-effort check that the SQLite logs database is not write-locked by another process.
+///
+/// Runs a no-op write inside a transaction that is then rolled back; the write
+/// takes the lock (waiting up to the connection's busy timeout) without changing data.
+/// Fails with [`DbSqlError::DatabaseLocked`] when the lock cannot be taken. Skipped on other backends.
+async fn ensure_logs_db_not_locked(db: &BlokliDb) -> Result<()> {
+    if db.conn(TargetDb::Logs).get_database_backend() != DatabaseBackend::Sqlite {
+        return Ok(());
+    }
+
+    let tx = db.begin_transaction_in_db(TargetDb::Logs).await?;
+    let conn = tx.as_ref();
+
+    let probe = conn
+        .execute_raw(Statement::from_string(
+            DatabaseBackend::Sqlite,
+            "DELETE FROM log WHERE 0".to_string(),
+        ))
+        .await;
+    tx.rollback().await?;
+
+    match probe {
+        Ok(_) => Ok(()),
+        Err(error) if is_sqlite_busy(&error.to_string()) => Err(DbSqlError::DatabaseLocked(
+            "the logs database is write-locked by another process; stop bloklid before exporting a snapshot"
+                .to_string(),
+        )),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn is_sqlite_busy(message: &str) -> bool {
+    message.contains("database is locked") || message.contains("database table is locked")
 }
 
 async fn write_log_copy_section<C>(writer: &mut BufWriter<File>, conn: &C) -> Result<()>
@@ -1025,6 +1062,47 @@ mod tests {
         assert!(matches!(error, DbSqlError::BackendError(_)));
         assert_eq!(db.get_logs_count(None, None).await?, 0);
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn export_fails_when_logs_db_is_locked_by_another_connection() -> anyhow::Result<()> {
+        let dir = TempDir::new()?;
+        let index_url = format!("sqlite://{}?mode=rwc", dir.path().join("index.db").display());
+        let logs_url = format!("sqlite://{}?mode=rwc", dir.path().join("logs.db").display());
+        let cfg = || crate::db::BlokliDbConfig {
+            max_connections: 2,
+            ..Default::default()
+        };
+        let exporter_cfg = crate::db::BlokliDbConfig {
+            max_connections: 1,
+            ..Default::default()
+        };
+        let db = BlokliDb::new(&index_url, Some(&logs_url), exporter_cfg).await?;
+        // Single-connection pool: the pragma applies to the connection the probe uses.
+        db.conn(TargetDb::Logs)
+            .execute_raw(Statement::from_string(
+                DatabaseBackend::Sqlite,
+                "PRAGMA busy_timeout = 100".to_string(),
+            ))
+            .await?;
+        let other = BlokliDb::new(&index_url, Some(&logs_url), cfg()).await?;
+
+        let lock_tx = other.begin_transaction_in_db(TargetDb::Logs).await?;
+        lock_tx
+            .as_ref()
+            .execute_raw(Statement::from_string(
+                DatabaseBackend::Sqlite,
+                "DELETE FROM log WHERE 0".to_string(),
+            ))
+            .await?;
+
+        let export_dir = TempDir::new()?;
+        let result = export_logs_snapshot_to_dir(&db, export_dir.path()).await;
+        lock_tx.rollback().await?;
+
+        assert!(matches!(result, Err(DbSqlError::DatabaseLocked(_))), "{result:?}");
+        assert!(!export_dir.path().join(SNAPSHOT_SQL_FILE).exists());
         Ok(())
     }
 }

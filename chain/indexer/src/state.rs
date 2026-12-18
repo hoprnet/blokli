@@ -14,7 +14,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use async_broadcast::{InactiveReceiver, Receiver, Sender, TrySendError, broadcast};
@@ -22,10 +22,52 @@ use blokli_api_types::{
     Account, ChannelUpdate, CurvyCommittedNote, CurvyCommittedNullifier, CurvyPendingNote, RedeemTicketDetails,
     RedemptionResult, ServiceTypeUpdate, ServiceUpdate, TicketParameters, TokenValueString, UInt64,
 };
-use hopr_types::primitive::prelude::Address;
-use tokio::{sync::RwLock, time::error::Elapsed};
+use hopr_types::primitive::prelude::{Address, HoprBalance};
+#[cfg(all(feature = "telemetry", not(test)))]
+use hopr_types::telemetry::SimpleGauge;
+use thiserror::Error;
+use tokio::sync::RwLock;
+#[cfg(all(feature = "telemetry", not(test)))]
+use tracing::error;
 
 use crate::verification::VerificationStatus;
+
+/// Longest a synchronized read waits for the watermark lock.
+///
+/// Block processing normally holds the lock for a few seconds at most, but a transient RPC retry
+/// in a block that keeps the lock - a reorg-corrected block, or the per-log fallback - can hold it
+/// for the whole outage. A read that cannot take the lock within this deadline gives up instead of
+/// hanging until the indexer resumes; the deadline is well above what normal processing needs.
+#[cfg(not(test))]
+const WATERMARK_LOCK_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Test builds use a short wait so the lock-timeout test finishes quickly.
+#[cfg(test)]
+const WATERMARK_LOCK_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// Why a synchronized read gave up.
+///
+/// The two cases carry their own deadline so callers can report which one elapsed: a busy indexer
+/// is not the same as a slow read.
+#[derive(Debug, Error)]
+pub enum SynchronizedReadError {
+    /// The watermark lock could not be taken within its deadline, so the read never ran.
+    #[error("the watermark lock was not available within {0:?}")]
+    LockTimeout(Duration),
+
+    /// The read held the watermark lock but did not complete within its deadline.
+    #[error("the read did not complete within {0:?}")]
+    ReadTimeout(Duration),
+}
+
+#[cfg(all(feature = "telemetry", not(test)))]
+lazy_static::lazy_static! {
+    static ref METRIC_EVENT_BUS_FILL_RATIO: Option<SimpleGauge> =
+        SimpleGauge::new(
+            "blokli_event_bus_fill_ratio",
+            "Fill of the subscription event bus (0 to 1): events not yet read by the slowest subscriber over the bus capacity, sampled only when an event is published, so it can read stale-high while idle after a burst",
+    ).inspect_err(|error| error!(%error, metric = "blokli_event_bus_fill_ratio", "failed to register telemetry metric")).ok();
+}
 
 /// Internal event payload for a ticket redemption observed on-chain.
 ///
@@ -77,6 +119,32 @@ impl From<RedeemTicketDetailsInfo> for RedeemTicketDetails {
     }
 }
 
+/// An [`IndexerEvent`] together with the moment it was published to the event bus
+///
+/// Subscribers use `published_at` to measure how long an event took to reach them.
+#[derive(Clone, Debug)]
+pub struct PublishedEvent {
+    /// When the event was published to the bus
+    pub published_at: Instant,
+    /// The event itself
+    pub event: IndexerEvent,
+}
+
+impl PublishedEvent {
+    /// Stamps `event` with the current time
+    pub fn new(event: IndexerEvent) -> Self {
+        Self {
+            published_at: Instant::now(),
+            event,
+        }
+    }
+
+    /// The event carried by this bus entry
+    pub fn event(&self) -> &IndexerEvent {
+        &self.event
+    }
+}
+
 /// Event type for the subscription event bus
 ///
 /// Represents changes to accounts, channels, and protocol parameters that should be broadcast to subscribers.
@@ -102,6 +170,9 @@ pub enum IndexerEvent {
 
     /// A new safe was deployed
     SafeDeployed(Address),
+
+    /// A tracked Safe approved a new wxHOPR allowance (absolute value) for the Channels contract.
+    SafeHoprAllowanceUpdated { safe: Address, allowance: HoprBalance },
 
     /// Ticket parameters (price or winning probability) were updated
     ///
@@ -154,7 +225,7 @@ pub struct IndexerState {
     ///
     /// Block processing publishes events here after completing each block.
     /// Subscriptions receive events via receivers cloned from this sender.
-    event_bus: Sender<Arc<IndexerEvent>>,
+    event_bus: Sender<Arc<PublishedEvent>>,
 
     /// Shutdown signal sender for reorg handling
     ///
@@ -167,7 +238,7 @@ pub struct IndexerState {
     /// Kept inactive so the channel stays open without counting as a subscriber: an active receiver
     /// that is never read would keep the whole buffer of events alive, and would force every
     /// subscriber to clone each event instead of taking the last copy.
-    _event_bus_rx: Arc<InactiveReceiver<Arc<IndexerEvent>>>,
+    _event_bus_rx: Arc<InactiveReceiver<Arc<PublishedEvent>>>,
 
     /// Initial shutdown receiver kept alive to maintain channel state
     _shutdown_rx: Arc<Receiver<()>>,
@@ -215,9 +286,9 @@ impl std::fmt::Debug for IndexerState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("IndexerState")
             .field("coordination_lock", &"Arc<RwLock<()>>")
-            .field("event_bus", &"Sender<Arc<IndexerEvent>>")
+            .field("event_bus", &"Sender<Arc<PublishedEvent>>")
             .field("shutdown_signal", &"Sender<()>")
-            .field("_event_bus_rx", &"Arc<InactiveReceiver<Arc<IndexerEvent>>>")
+            .field("_event_bus_rx", &"Arc<InactiveReceiver<Arc<PublishedEvent>>>")
             .field("_shutdown_rx", &"Arc<Receiver<()>>")
             .field("safe_filter_epoch", &"Arc<AtomicU64>")
             .field("reorg_epoch", &"Arc<AtomicU64>")
@@ -293,17 +364,26 @@ impl IndexerState {
     /// indexer with it. Bounding the read keeps that wait short: on timeout the read is dropped
     /// and the lock is released.
     ///
-    /// The time spent waiting for the lock itself is not counted.
+    /// Waiting for the lock is bounded too, with a much longer deadline: normal block processing
+    /// can hold it for a few seconds, and a transient RPC retry in a block that keeps the lock can
+    /// hold it for the whole outage. Without that bound the read would hang until the indexer
+    /// resumes.
     ///
     /// # Errors
     ///
-    /// Returns [`Elapsed`] if `read` did not complete within `timeout`
-    pub async fn read_synchronized<F>(&self, timeout: Duration, read: F) -> Result<F::Output, Elapsed>
+    /// Returns [`SynchronizedReadError::LockTimeout`] if the lock could not be taken within the
+    /// lock deadline, so the read never ran, or [`SynchronizedReadError::ReadTimeout`] if `read`
+    /// did not complete within `timeout`
+    pub async fn read_synchronized<F>(&self, timeout: Duration, read: F) -> Result<F::Output, SynchronizedReadError>
     where
         F: Future,
     {
-        let _lock = self.acquire_watermark_lock().await;
-        tokio::time::timeout(timeout, read).await
+        let _lock = tokio::time::timeout(WATERMARK_LOCK_TIMEOUT, self.acquire_watermark_lock())
+            .await
+            .map_err(|_| SynchronizedReadError::LockTimeout(WATERMARK_LOCK_TIMEOUT))?;
+        tokio::time::timeout(timeout, read)
+            .await
+            .map_err(|_| SynchronizedReadError::ReadTimeout(timeout))
     }
 
     /// Publishes an indexer event to the event bus
@@ -319,10 +399,30 @@ impl IndexerState {
     ///
     /// `true` if the event was broadcast or nobody is subscribed, `false` if the channel is closed
     pub fn publish_event(&self, event: IndexerEvent) -> bool {
-        !matches!(
-            self.event_bus.try_broadcast(Arc::new(event)),
+        let published = !matches!(
+            self.event_bus.try_broadcast(Arc::new(PublishedEvent::new(event))),
             Err(TrySendError::Closed(_))
-        )
+        );
+        #[cfg(all(feature = "telemetry", not(test)))]
+        if let Some(metric) = METRIC_EVENT_BUS_FILL_RATIO.as_ref() {
+            metric.set(self.event_bus_fill_ratio());
+        }
+        published
+    }
+
+    /// Number of events on the bus that the slowest subscriber has not read yet
+    pub fn event_bus_len(&self) -> usize {
+        self.event_bus.len()
+    }
+
+    /// Fill of the event bus: [`Self::event_bus_len`] over the bus capacity, between 0 and 1
+    ///
+    /// Reaching 1 means the slowest subscriber is about to lose events.
+    pub fn event_bus_fill_ratio(&self) -> f64 {
+        match self.event_bus.capacity() {
+            0 => 0.0,
+            capacity => self.event_bus.len() as f64 / capacity as f64,
+        }
     }
 
     /// Subscribes to the event bus
@@ -334,7 +434,7 @@ impl IndexerState {
     /// # Returns
     ///
     /// A receiver for indexer events
-    pub fn subscribe_to_events(&self) -> Receiver<Arc<IndexerEvent>> {
+    pub fn subscribe_to_events(&self) -> Receiver<Arc<PublishedEvent>> {
         // Get a fresh receiver from the sender to avoid inheriting backlog
         self.event_bus.new_receiver()
     }
@@ -532,6 +632,8 @@ impl Default for IndexerState {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicBool;
+
     use super::*;
 
     #[tokio::test]
@@ -572,6 +674,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_read_synchronized_gives_up_when_the_processing_lock_is_held() {
+        let state = IndexerState::default();
+        let processing = state.acquire_processing_lock().await;
+        let read_ran = Arc::new(AtomicBool::new(false));
+        let read_ran_in_read = read_ran.clone();
+
+        let result = tokio::time::timeout(
+            WATERMARK_LOCK_TIMEOUT * 2,
+            state.read_synchronized(Duration::from_secs(1), async move {
+                read_ran_in_read.store(true, Ordering::SeqCst);
+            }),
+        )
+        .await
+        .expect("the read must give up on the lock within its deadline");
+
+        assert!(result.is_err(), "a held processing lock must time the read out");
+        assert!(
+            !read_ran.load(Ordering::SeqCst),
+            "the read must not run without the watermark lock"
+        );
+
+        drop(processing);
+    }
+
+    #[tokio::test]
     async fn test_event_bus_publish_subscribe() {
         let state = IndexerState::default();
 
@@ -593,10 +720,45 @@ mod tests {
 
         // Receive the event
         let received = receiver.recv().await.unwrap();
-        match &*received {
+        match received.event() {
             IndexerEvent::AccountUpdated(account) => assert_eq!(account.keyid, 42),
             _ => panic!("Expected AccountUpdated event"),
         }
+    }
+
+    #[tokio::test]
+    async fn test_published_event_carries_its_publish_time() {
+        let state = IndexerState::default();
+        let mut receiver = state.subscribe_to_events();
+
+        let before = Instant::now();
+        state.publish_event(IndexerEvent::KeyBindingFeeUpdated(blokli_api_types::TokenValueString(
+            "1".to_string(),
+        )));
+        let after = Instant::now();
+
+        let received = receiver.recv().await.unwrap();
+        assert!(received.published_at >= before && received.published_at <= after);
+    }
+
+    #[tokio::test]
+    async fn test_event_bus_fill_follows_the_slowest_subscriber() {
+        let state = IndexerState::new(4, 4);
+        let mut receiver = state.subscribe_to_events();
+        assert_eq!(state.event_bus_len(), 0);
+
+        for _ in 0..2 {
+            state.publish_event(IndexerEvent::KeyBindingFeeUpdated(blokli_api_types::TokenValueString(
+                "1".to_string(),
+            )));
+        }
+        assert_eq!(state.event_bus_len(), 2);
+        assert_eq!(state.event_bus_fill_ratio(), 0.5);
+
+        receiver.recv().await.unwrap();
+        receiver.recv().await.unwrap();
+        assert_eq!(state.event_bus_len(), 0);
+        assert_eq!(state.event_bus_fill_ratio(), 0.0);
     }
 
     #[tokio::test]
@@ -669,12 +831,12 @@ mod tests {
         assert!(state.publish_event(event));
 
         // Verify both received the event
-        match &*receiver1.recv().await.unwrap() {
+        match receiver1.recv().await.unwrap().event() {
             IndexerEvent::AccountUpdated(account) => assert_eq!(account.keyid, 123),
             _ => panic!("Expected AccountUpdated event"),
         }
 
-        match &*receiver2.recv().await.unwrap() {
+        match receiver2.recv().await.unwrap().event() {
             IndexerEvent::AccountUpdated(account) => assert_eq!(account.keyid, 123),
             _ => panic!("Expected AccountUpdated event"),
         }

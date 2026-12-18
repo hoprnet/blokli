@@ -6,7 +6,7 @@ homepage    = "https://hoprnet.org/"
 license     = "GPL-3.0-only"
 name        = "bloklid"
 repository  = "https://github.com/hoprnet/hoprnet"
-version     = "0.16.1"
+version     = "0.18.0"
 
 [features]
 curvy-test-deployment = ["dep:curvy-bindings"]
@@ -18,6 +18,9 @@ runtime-tokio = [
   "blokli-db/runtime-tokio",
 ]
 telemetry = ["blokli-api/telemetry"]
+
+[lints]
+workspace = true
 
 [dependencies]
 async-signal = { workspace = true }

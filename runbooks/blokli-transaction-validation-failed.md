@@ -9,10 +9,10 @@ through the Blokli raw transaction API failed local validation (`validation_fail
 `monitoring.prometheusRule.rules.transactionValidationFailed.windowMinutes` (default 15m), sustained for over
 `monitoring.prometheusRule.rules.transactionValidationFailed.for` (default 5m).
 
-Validation happens in `chain/api/src/transaction_validator.rs` before the transaction is ever submitted to the RPC provider — e.g. the
-transaction targets a contract or function not on the allowlist. Because this rejection happens client-side and before broadcast, it almost
-always indicates a caller/integration issue (wrong contract address, outdated allowlist, a bug in the transaction-building code) rather than
-an on-chain or RPC problem.
+Validation happens in `chain/api/src/transaction_policy.rs` (backed by the `blokli-tx` crate) before the transaction is ever submitted to
+the RPC provider — e.g. the transaction targets a contract or function not on the allowlist. Because this rejection happens client-side and
+before broadcast, it almost always indicates a caller/integration issue (wrong contract address, outdated allowlist, a bug in the
+transaction-building code) rather than an on-chain or RPC problem.
 
 `minFailures` is a plain floor, not a failure-ratio threshold like [Blokli Transaction Failed](blokli-transaction-failed.md) uses:
 `validation_failed` is deterministic (a request either matches the allowlist or it doesn't), not RPC-driven, so there's no legitimate
@@ -34,5 +34,6 @@ no gas was spent and no partial state change occurred, but the caller's operatio
 - Identify the calling service from the request pattern/timing and check whether it recently changed the transactions it submits (e.g. a new
   funding flow, a new target contract).
 - If the target should be allowed, update the transaction validator's allowlist configuration and redeploy.
+- CoW ETH-flow orders (`0xba3cb449bd2b4adddbc894d8697f5170800eadec`) are only relayed on Gnosis Chain; a rejection elsewhere is expected.
 - If the target should not be allowed, the fix is on the caller's side — coordinate with the owning team to correct the transaction being
   built.
