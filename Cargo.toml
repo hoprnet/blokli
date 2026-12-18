@@ -197,6 +197,12 @@ cast_possible_truncation = "deny"
 cast_possible_wrap       = "deny"
 cast_sign_loss           = "deny"
 
+[workspace.lints.rust]
+# `chain/indexer/tests/indexer_integration_test.rs` keeps its disabled tests behind this cfg until they are refactored.
+unexpected_cfgs = { level = "warn", check-cfg = [
+  "cfg(disabled_pending_refactor)",
+] }
+
 # faster insta test runs
 [profile.dev.package]
 insta.opt-level   = 3

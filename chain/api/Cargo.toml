@@ -22,6 +22,9 @@ telemetry = [
   "hopr-types/telemetry",
 ]
 
+[lints]
+workspace = true
+
 [dependencies]
 alloy-sol-types = { workspace = true }
 async-broadcast = { workspace = true }

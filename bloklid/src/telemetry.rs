@@ -207,10 +207,9 @@ impl Visit for TracingEventVisitor {
 
     fn record_u64(&mut self, field: &Field, value: u64) {
         self.maybe_record_unix_timestamp_millis(field, value);
-        if value <= i64::MAX as u64 {
-            self.record_body_or_attribute(field, value as i64);
-        } else {
-            self.record_body_or_attribute(field, value.to_string());
+        match i64::try_from(value) {
+            Ok(value) => self.record_body_or_attribute(field, value),
+            Err(_) => self.record_body_or_attribute(field, value.to_string()),
         }
     }
 
@@ -378,7 +377,7 @@ pub fn init(verbosity: u8, config: &TelemetryConfig) -> Result<TelemetryHandles>
             otlp_endpoint = otlp_config.endpoint,
             otlp_protocol = %otlp_config.transport,
             otlp_signals = %format_otlp_signals(otlp_config.signals),
-            metric_export_interval_ms = otlp_config.metric_export_interval.as_millis() as u64,
+            metric_export_interval_ms = u64::try_from(otlp_config.metric_export_interval.as_millis()).unwrap_or(u64::MAX),
             "OpenTelemetry export enabled"
         );
     }

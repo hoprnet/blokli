@@ -2141,7 +2141,7 @@ dependencies = [
 
 [[package]]
 name = "blokli-api-types"
-version = "0.14.0"
+version = "0.14.1"
 dependencies = [
  "async-graphql",
  "blokli-chain-types",
@@ -2270,7 +2270,7 @@ dependencies = [
 
 [[package]]
 name = "blokli-chain-types"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "curvy-core",
  "hex-literal",
@@ -2336,7 +2336,7 @@ dependencies = [
 
 [[package]]
 name = "blokli-db-migration"
-version = "0.13.0"
+version = "0.13.1"
 dependencies = [
  "hopr-types",
  "sea-orm",

@@ -16,6 +16,9 @@ default       = []
 runtime-tokio = ["dep:reqwest"]
 telemetry     = ["hopr-types/telemetry"]
 
+[lints]
+workspace = true
+
 [dependencies]
 alloy                      = { workspace = true }
 async-stream               = { workspace = true }
