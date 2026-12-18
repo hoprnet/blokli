@@ -19,6 +19,9 @@ runtime-tokio = [
 ]
 telemetry = ["blokli-api/telemetry"]
 
+[lints]
+workspace = true
+
 [dependencies]
 async-signal = { workspace = true }
 axum = { workspace = true }

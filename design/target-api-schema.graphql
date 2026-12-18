@@ -2630,6 +2630,10 @@ type SubscriptionRoot {
 	the last cursor it received as `after`. Instead of the snapshot, it then receives the latest state of every
 	channel that changed after that cursor, closed channels included and oldest change first, followed by live
 	updates. No change is lost while the client was disconnected.
+	
+	A cursor from a block this server has not indexed yet is rejected with the error code
+	`CURSOR_AHEAD_OF_INDEX`; the client then subscribes without a cursor to start from a snapshot. A failure
+	while loading the initial state, or a lagging event bus, ends the stream with a terminal error.
 	"""
 	openedChannelGraphUpdated(
 		"""
