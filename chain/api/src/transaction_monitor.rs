@@ -3,7 +3,11 @@
 //! This module provides a background task that monitors submitted transactions
 //! and updates their status based on on-chain confirmation.
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::{Arc, Mutex, PoisonError},
+    time::Duration,
+};
 
 use async_trait::async_trait;
 use futures::{StreamExt, stream};
@@ -19,12 +23,18 @@ use tokio::{
 use tracing::{debug, error, info, warn};
 
 use crate::{
+    fee_recommendation::{GasFeePolicy, RecommendedFees},
     metrics::{
         record_safe_execution, record_safe_inspection_retry, record_trace_failure, record_trace_queue_saturated,
         record_trace_timeout,
     },
-    safe_execution::{decode_transaction_signer_and_nonce, decode_transaction_to_address, inspect_safe_execution_logs},
-    transaction_store::{SafeExecutionResult, TransactionStatus, TransactionStore},
+    safe_execution::{
+        decode_transaction_signer_and_nonce, decode_transaction_summary, decode_transaction_to_address,
+        inspect_safe_execution_logs,
+    },
+    transaction_store::{
+        FeePair, SafeExecutionResult, TransactionDiagnosis, TransactionStatus, TransactionStore, UnminedReason,
+    },
 };
 
 /// A single log entry from a transaction receipt
@@ -85,6 +95,9 @@ pub trait ReceiptProvider: Send + Sync {
     /// Next nonce of `address` counting the transactions the node holds as executable
     /// in its mempool, i.e. the first nonce missing after the contiguous pending run.
     async fn get_pending_nonce(&self, address: [u8; 20]) -> Result<u64, String>;
+
+    /// Fees a transaction should currently be signed with, by the same rule `chainInfo` uses.
+    async fn get_recommended_fees(&self) -> Result<RecommendedFees, String>;
 }
 
 /// Why a submitted transaction has not been mined by the time it times out.
@@ -97,8 +110,16 @@ enum UnminedDiagnosis {
     /// The node holds the transaction, but an earlier nonce of the signer is neither mined
     /// nor pending.
     NonceGap { nonce: u64, missing_nonce: u64 },
-    /// The node holds the transaction and every earlier nonce is mined or pending: it is
-    /// underpriced or queued behind earlier pending transactions.
+    /// The node holds the transaction, every earlier nonce is mined or pending and the
+    /// transaction was signed below the recommended fee.
+    Underpriced,
+    /// The node holds the transaction, an earlier nonce of the signer is still pending and
+    /// the transaction was signed at or above the recommended fee: it waits behind earlier
+    /// pending transactions.
+    Queued,
+    /// The node holds the transaction and every earlier nonce is mined, so nothing waits
+    /// ahead of it, yet it is unmined. Its fees decide whether it is `Underpriced`; otherwise
+    /// no cause can be named.
     Pending,
     /// The transaction was mined after the receipt lookup; the next poll confirms it.
     MinedSinceCheck,
@@ -112,9 +133,24 @@ impl UnminedDiagnosis {
             UnminedDiagnosis::Replaced => "replaced",
             UnminedDiagnosis::Dropped => "dropped",
             UnminedDiagnosis::NonceGap { .. } => "nonce_gap",
+            UnminedDiagnosis::Underpriced => "underpriced",
+            UnminedDiagnosis::Queued => "queued",
             UnminedDiagnosis::Pending => "pending",
             UnminedDiagnosis::MinedSinceCheck => "mined_since_check",
             UnminedDiagnosis::Unknown => "unknown",
+        }
+    }
+
+    fn reason(self) -> UnminedReason {
+        match self {
+            UnminedDiagnosis::Replaced => UnminedReason::Replaced,
+            UnminedDiagnosis::Dropped => UnminedReason::Dropped,
+            UnminedDiagnosis::NonceGap { .. } => UnminedReason::NonceGap,
+            UnminedDiagnosis::Underpriced => UnminedReason::Underpriced,
+            UnminedDiagnosis::Queued => UnminedReason::Queued,
+            UnminedDiagnosis::Pending | UnminedDiagnosis::MinedSinceCheck | UnminedDiagnosis::Unknown => {
+                UnminedReason::Unknown
+            }
         }
     }
 
@@ -130,10 +166,13 @@ impl UnminedDiagnosis {
                 "Transaction was not mined: its nonce {nonce} waits for the signer's nonce {missing_nonce}, which is \
                  neither mined nor pending (nonce gap)"
             ),
-            UnminedDiagnosis::Pending => "Transaction timed out waiting for confirmation: still pending in the \
-                                          mempool (possibly underpriced)"
+            UnminedDiagnosis::Underpriced => "Transaction timed out waiting for confirmation: the RPC node holds it \
+                                              but it was signed below the current recommended fee (underpriced)"
                 .to_string(),
-            UnminedDiagnosis::MinedSinceCheck | UnminedDiagnosis::Unknown => {
+            UnminedDiagnosis::Queued => "Transaction timed out waiting for confirmation: the RPC node holds it and it \
+                                         waits behind earlier pending transactions (queued)"
+                .to_string(),
+            UnminedDiagnosis::Pending | UnminedDiagnosis::MinedSinceCheck | UnminedDiagnosis::Unknown => {
                 "Transaction timed out waiting for confirmation".to_string()
             }
         }
@@ -142,6 +181,10 @@ impl UnminedDiagnosis {
 
 /// Classify an unmined transaction from whether the node still knows it and how its nonce
 /// compares to the signer's mined and pending next nonces.
+///
+/// A transaction the node holds with no nonce problem is reported as `Queued` only when an
+/// earlier nonce of the signer is still pending, and as `Pending` when it is first in line;
+/// the caller refines either to `Underpriced` by comparing fees.
 ///
 /// A nonce ahead of the mined one is only a gap when the pending run does not reach it:
 /// with nonce 5 mined and 5, 6, 7 pending, nonce 7 is merely queued behind 5 and 6.
@@ -153,10 +196,32 @@ fn classify_unmined(known: bool, nonce: u64, mined_nonce: u64, pending_nonce: u6
         (true, false) if nonce > mined_nonce && nonce >= missing_nonce => {
             UnminedDiagnosis::NonceGap { nonce, missing_nonce }
         }
+        // Every nonce from the mined one up to this one is pending, so something waits ahead.
+        (true, false) if nonce > mined_nonce => UnminedDiagnosis::Queued,
         (true, false) => UnminedDiagnosis::Pending,
         (false, true) => UnminedDiagnosis::Replaced,
         (false, false) => UnminedDiagnosis::Dropped,
     }
+}
+
+/// Lowest fees at which a replacement of a transaction signed with `signed` is accepted and
+/// also meets the `recommended` fees: the signed fees raised by 12.5% (an eighth), rounded up.
+/// The increase is computed on its own so the result never falls below the signed fee, and
+/// saturates only when the raised fee exceeds `u128::MAX`.
+fn min_replacement_fees(signed: FeePair, recommended: FeePair) -> FeePair {
+    let bump = |value: u128| value.saturating_add(value.div_ceil(8));
+    FeePair {
+        max_fee_per_gas: bump(signed.max_fee_per_gas).max(recommended.max_fee_per_gas),
+        max_priority_fee_per_gas: bump(signed.max_priority_fee_per_gas).max(recommended.max_priority_fee_per_gas),
+    }
+}
+
+/// Fees a raw transaction was signed with; a legacy gas price counts as both fees.
+fn signed_fee_pair(raw_tx: &[u8]) -> Option<FeePair> {
+    decode_transaction_summary(raw_tx).map(|summary| FeePair {
+        max_fee_per_gas: summary.max_fee_per_gas,
+        max_priority_fee_per_gas: summary.max_priority_fee_per_gas.unwrap_or(summary.max_fee_per_gas),
+    })
 }
 
 /// Trait for resolving a transaction target address to a Safe contract address.
@@ -204,6 +269,10 @@ impl ReceiptProvider for NoSafeEnrichment {
     async fn get_pending_nonce(&self, _address: [u8; 20]) -> Result<u64, String> {
         unreachable!("NoSafeEnrichment is behind Option::None")
     }
+
+    async fn get_recommended_fees(&self) -> Result<RecommendedFees, String> {
+        unreachable!("NoSafeEnrichment is behind Option::None")
+    }
 }
 
 #[async_trait]
@@ -233,15 +302,12 @@ pub enum SafeExecutionInspectionError {
 pub struct TransactionMonitorConfig {
     /// Interval between monitor polls
     pub poll_interval: Duration,
-    /// Maximum time to wait before marking a transaction as timed out
-    pub timeout: Duration,
+    /// Maximum time a submitted transaction may stay unmined before it is marked as timed out
+    pub unmined_timeout: Duration,
     /// How long terminal transaction records remain queryable. `Duration::ZERO` disables TTL eviction.
     pub terminal_transaction_ttl: Duration,
     /// Maximum terminal transaction records to retain. `0` means unbounded.
     pub max_terminal_transactions: usize,
-    /// Delay between RPC calls when checking multiple transactions
-    /// This prevents overwhelming the RPC endpoint with burst requests
-    pub per_transaction_delay: Duration,
     /// Maximum time allowed for one receipt RPC request
     pub request_timeout: Duration,
     /// Maximum time allowed to determine a Safe transaction's inner outcome
@@ -257,6 +323,36 @@ pub struct TransactionMonitorConfig {
     pub max_concurrent_trace_jobs: usize,
     /// Disable optional debug tracing while retaining Safe failure publication.
     pub enable_revert_reason_tracing: bool,
+    /// Expected block time, reported as the retry hint of an unmined transaction
+    pub expected_block_time: Duration,
+    /// Multiplier applied to the node's fee estimate to obtain the recommended fee
+    pub gas_multiplier: f64,
+    /// Lower bounds applied to the recommended fee
+    pub gas_fee_policy: GasFeePolicy,
+}
+
+impl TransactionMonitorConfig {
+    /// Rejects values that would make every check time out or stall the monitor.
+    ///
+    /// # Errors
+    /// Returns a message naming the offending `[api.transactions]` key.
+    pub fn validate(&self) -> Result<(), String> {
+        let durations = [
+            ("unmined_timeout", self.unmined_timeout),
+            ("request_timeout", self.request_timeout),
+            ("safe_inspection_timeout", self.safe_inspection_timeout),
+            ("revert_reason_timeout", self.revert_reason_timeout),
+        ];
+        for (key, value) in durations {
+            if value.is_zero() {
+                return Err(format!("api.transactions.{key} must be greater than zero"));
+            }
+        }
+        if self.max_concurrent_checks == 0 {
+            return Err("api.transactions.max_concurrent_checks must be greater than zero".to_string());
+        }
+        Ok(())
+    }
 }
 
 /// Translate a `0` limit into an effectively unbounded one.
@@ -278,10 +374,9 @@ impl Default for TransactionMonitorConfig {
     fn default() -> Self {
         Self {
             poll_interval: Duration::from_secs(5),
-            timeout: Duration::from_secs(300), // 5 minutes
+            unmined_timeout: Duration::from_secs(45), // 9 blocks on Gnosis
             terminal_transaction_ttl: Duration::from_secs(24 * 60 * 60),
             max_terminal_transactions: 10_000,
-            per_transaction_delay: Duration::from_millis(100),
             request_timeout: Duration::from_secs(30),
             safe_inspection_timeout: Duration::from_secs(30),
             revert_reason_timeout: Duration::from_secs(30),
@@ -289,6 +384,9 @@ impl Default for TransactionMonitorConfig {
             max_queued_trace_jobs: 128,
             max_concurrent_trace_jobs: 2,
             enable_revert_reason_tracing: true,
+            expected_block_time: Duration::from_secs(5),
+            gas_multiplier: 1.0,
+            gas_fee_policy: GasFeePolicy::default(),
         }
     }
 }
@@ -300,6 +398,78 @@ pub struct TransactionMonitor<R: ReceiptProvider, S: SafeAddressChecker> {
     safe_checker: Option<Arc<S>>,
     config: TransactionMonitorConfig,
     trace_jobs: mpsc::Sender<TraceJob>,
+    schedule: CheckSchedule,
+}
+
+/// Age step after which the check interval of a pending transaction doubles.
+const BACKOFF_AGE_STEP: Duration = Duration::from_secs(30);
+/// Longest interval between two checks of a pending transaction caused by its age alone.
+const MAX_BACKOFF_INTERVAL: Duration = Duration::from_secs(30);
+/// Upper bound for receipt checks per second issued by the monitor, however many transactions are in flight.
+///
+/// The check interval of every record is stretched to at least `in_flight / MAX_CHECKS_PER_SEC`. With the default
+/// 5 s poll interval this only takes effect above 200 in-flight transactions. The limit is below the ceiling of
+/// the former fixed per-check sleep (16 slots / (100 ms + RTT)) for round trips up to about 300 ms, so removing the
+/// sleep does not raise the monitor's RPC load.
+const MAX_CHECKS_PER_SEC: u32 = 40;
+
+/// Time between two checks of a pending transaction.
+///
+/// The interval starts at `poll_interval` and doubles every [`BACKOFF_AGE_STEP`] of age, capped at
+/// [`MAX_BACKOFF_INTERVAL`] (or `poll_interval` if that is larger). It is then stretched so that `in_flight`
+/// transactions cannot produce more than [`MAX_CHECKS_PER_SEC`] checks per second.
+fn check_interval(poll_interval: Duration, age: Duration, in_flight: usize) -> Duration {
+    let doublings = u32::try_from(age.as_secs() / BACKOFF_AGE_STEP.as_secs()).unwrap_or(u32::MAX);
+    let cap = MAX_BACKOFF_INTERVAL.max(poll_interval);
+    let aged = poll_interval
+        .checked_mul(2u32.saturating_pow(doublings.min(16)))
+        .map_or(cap, |interval| interval.min(cap));
+    let load_floor = Duration::from_secs_f64(in_flight as f64 / f64::from(MAX_CHECKS_PER_SEC));
+    aged.max(load_floor)
+}
+
+/// Next-check times of pending transactions, kept outside the transaction store.
+#[derive(Debug, Default)]
+struct CheckSchedule {
+    due: Mutex<HashMap<uuid::Uuid, Instant>>,
+}
+
+impl CheckSchedule {
+    /// Drops entries of records that are no longer pending, then returns the records that are due at `now` and
+    /// schedules their next check. Records that were never seen are due immediately.
+    fn take_due(
+        &self,
+        pending: Vec<crate::transaction_store::TransactionRecord>,
+        poll_interval: Duration,
+        now: Instant,
+    ) -> Vec<crate::transaction_store::TransactionRecord> {
+        let in_flight = pending.len();
+        let now_utc = chrono::Utc::now();
+        let mut due = self.due.lock().unwrap_or_else(PoisonError::into_inner);
+
+        let pending_ids: HashSet<uuid::Uuid> = pending.iter().map(|record| record.id).collect();
+        due.retain(|id, _| pending_ids.contains(id));
+
+        pending
+            .into_iter()
+            .filter(|record| {
+                if due.get(&record.id).is_some_and(|next| *next > now) {
+                    return false;
+                }
+                let age = now_utc
+                    .signed_duration_since(record.timeout_clock_start())
+                    .to_std()
+                    .unwrap_or_default();
+                due.insert(record.id, now + check_interval(poll_interval, age, in_flight));
+                true
+            })
+            .collect()
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.due.lock().unwrap_or_else(PoisonError::into_inner).len()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -367,6 +537,7 @@ impl<R: ReceiptProvider + 'static, S: SafeAddressChecker> TransactionMonitor<R, 
                 safe_checker,
                 config,
                 trace_jobs,
+                schedule: CheckSchedule::default(),
             }
         } else {
             Self {
@@ -375,6 +546,7 @@ impl<R: ReceiptProvider + 'static, S: SafeAddressChecker> TransactionMonitor<R, 
                 safe_checker,
                 config,
                 trace_jobs,
+                schedule: CheckSchedule::default(),
             }
         }
     }
@@ -395,11 +567,15 @@ impl<R: ReceiptProvider + 'static, S: SafeAddressChecker> TransactionMonitor<R, 
         }
     }
 
-    /// Perform a single poll of all submitted transactions
+    /// Perform a single poll: check the submitted transactions that are due
     async fn poll_once(&self) -> Result<(), String> {
         let submitted = self.transaction_store.list_submitted_fair();
+        let total = submitted.len();
+        let submitted = self
+            .schedule
+            .take_due(submitted, self.config.poll_interval, Instant::now());
 
-        debug!("Polling {} submitted transactions", submitted.len());
+        debug!(total, due = submitted.len(), "Polling submitted transactions");
 
         stream::iter(submitted)
             .for_each_concurrent(self.config.max_concurrent_checks.max(1), |record| async move {
@@ -508,9 +684,9 @@ impl<R: ReceiptProvider + 'static, S: SafeAddressChecker> TransactionMonitor<R, 
                 }
             }
             Ok(Ok(None)) => {
-                let elapsed = chrono::Utc::now().signed_duration_since(record.submitted_at);
-                if elapsed.to_std().ok() > Some(self.config.timeout) {
-                    let diagnosis = self.diagnose_unmined(&record).await;
+                let elapsed = chrono::Utc::now().signed_duration_since(record.timeout_clock_start());
+                if elapsed.to_std().ok() > Some(self.config.unmined_timeout) {
+                    let (diagnosis, recommended_fees) = self.diagnose_unmined(&record).await;
                     if diagnosis == UnminedDiagnosis::MinedSinceCheck {
                         debug!(id = %record.id, tx_hash = %tx_hash, "Transaction mined since the receipt lookup");
                         return;
@@ -522,17 +698,28 @@ impl<R: ReceiptProvider + 'static, S: SafeAddressChecker> TransactionMonitor<R, 
                         "Transaction timed out: {}",
                         diagnosis.message()
                     );
-                    if let Err(e) = self.transaction_store.update_status(
+                    match self.transaction_store.mark_timeout_if_unchanged(
                         record.id,
-                        TransactionStatus::Timeout,
+                        record.resume_generation,
                         Some(diagnosis.message()),
+                        Some(self.build_diagnosis(&record, diagnosis, recommended_fees)),
                     ) {
-                        error!(
-                            id = %record.id,
-                            tx_hash = %tx_hash,
-                            error = %e,
-                            "Failed to update transaction status to Timeout"
-                        );
+                        Ok(true) => {}
+                        Ok(false) => {
+                            debug!(
+                                id = %record.id,
+                                tx_hash = %tx_hash,
+                                "Transaction was resubmitted during the check; skipping the timeout"
+                            );
+                        }
+                        Err(e) => {
+                            error!(
+                                id = %record.id,
+                                tx_hash = %tx_hash,
+                                error = %e,
+                                "Failed to update transaction status to Timeout"
+                            );
+                        }
                     }
                 } else {
                     debug!(id = %record.id, tx_hash = %tx_hash, "Transaction still pending");
@@ -550,9 +737,6 @@ impl<R: ReceiptProvider + 'static, S: SafeAddressChecker> TransactionMonitor<R, 
                 );
             }
         }
-
-        // Retain a small delay per check in addition to the RPC client's global rate limiter.
-        sleep(self.config.per_transaction_delay).await;
     }
 
     async fn try_inspect_safe_execution(
@@ -568,9 +752,15 @@ impl<R: ReceiptProvider + 'static, S: SafeAddressChecker> TransactionMonitor<R, 
 
     /// Explain why a timed-out transaction was not mined, from the node's view of the
     /// transaction and of the signer's nonce. Any lookup failure yields `Unknown`.
-    async fn diagnose_unmined(&self, record: &crate::transaction_store::TransactionRecord) -> UnminedDiagnosis {
+    ///
+    /// Also returns the recommended fees, when they could be fetched. `Unknown` carries no fees. They tell an
+    /// underpriced transaction from a queued one and give a client the fee to resubmit with.
+    async fn diagnose_unmined(
+        &self,
+        record: &crate::transaction_store::TransactionRecord,
+    ) -> (UnminedDiagnosis, Option<RecommendedFees>) {
         let Some((signer, nonce)) = decode_transaction_signer_and_nonce(&record.raw_transaction) else {
-            return UnminedDiagnosis::Unknown;
+            return (UnminedDiagnosis::Unknown, None);
         };
 
         let known = timeout(
@@ -586,7 +776,7 @@ impl<R: ReceiptProvider + 'static, S: SafeAddressChecker> TransactionMonitor<R, 
             self.receipt_provider.get_pending_nonce(signer),
         );
 
-        match tokio::join!(known, mined_nonce, pending_nonce) {
+        let diagnosis = match tokio::join!(known, mined_nonce, pending_nonce) {
             (Ok(Ok(known)), Ok(Ok(mined_nonce)), Ok(Ok(pending_nonce))) => {
                 classify_unmined(known, nonce, mined_nonce, pending_nonce)
             }
@@ -599,8 +789,65 @@ impl<R: ReceiptProvider + 'static, S: SafeAddressChecker> TransactionMonitor<R, 
                     ?pending_nonce,
                     "Could not diagnose why the transaction was not mined"
                 );
-                UnminedDiagnosis::Unknown
+                return (UnminedDiagnosis::Unknown, None);
             }
+        };
+
+        if diagnosis == UnminedDiagnosis::MinedSinceCheck {
+            return (diagnosis, None);
+        }
+        let recommended = match timeout(
+            self.config.request_timeout,
+            self.receipt_provider.get_recommended_fees(),
+        )
+        .await
+        {
+            Ok(Ok(recommended)) => Some(recommended),
+            failure => {
+                warn!(
+                    id = %record.id,
+                    tx_hash = %record.transaction_hash,
+                    ?failure,
+                    "Could not fetch the recommended fee for the unmined transaction"
+                );
+                None
+            }
+        };
+
+        let underpriced = matches!(diagnosis, UnminedDiagnosis::Queued | UnminedDiagnosis::Pending)
+            && signed_fee_pair(&record.raw_transaction)
+                .zip(recommended)
+                .is_some_and(|(signed, recommended)| {
+                    signed.max_fee_per_gas < recommended.max_fee_per_gas
+                        || signed.max_priority_fee_per_gas < recommended.max_priority_fee_per_gas
+                });
+        if underpriced {
+            (UnminedDiagnosis::Underpriced, recommended)
+        } else {
+            (diagnosis, recommended)
+        }
+    }
+
+    /// Assemble the structured diagnosis stored with a timed-out transaction.
+    fn build_diagnosis(
+        &self,
+        record: &crate::transaction_store::TransactionRecord,
+        diagnosis: UnminedDiagnosis,
+        recommended: Option<RecommendedFees>,
+    ) -> TransactionDiagnosis {
+        let signed_fees = signed_fee_pair(&record.raw_transaction);
+        let recommended_fees = recommended.map(|fees| FeePair {
+            max_fee_per_gas: fees.max_fee_per_gas,
+            max_priority_fee_per_gas: fees.max_priority_fee_per_gas,
+        });
+        TransactionDiagnosis {
+            reason: diagnosis.reason(),
+            signed_fees,
+            recommended_fees,
+            min_replacement_fees: signed_fees
+                .zip(recommended_fees)
+                .map(|(signed, recommended)| min_replacement_fees(signed, recommended)),
+            retry_after: self.config.expected_block_time,
         }
     }
 
@@ -733,7 +980,7 @@ mod tests {
     use chrono::{DateTime, Utc};
     use dashmap::DashMap;
     use hopr_bindings::exports::alloy::{
-        consensus::{SignableTransaction, TxLegacy},
+        consensus::{SignableTransaction, TxEip1559, TxLegacy},
         eips::eip2718::Encodable2718,
         primitives::{Address as AlloyAddress, TxKind, U256},
         signers::{Signer, local::PrivateKeySigner},
@@ -745,6 +992,9 @@ mod tests {
         safe_execution::{ExecutionFailure, ExecutionFromModuleSuccess, ExecutionSuccess},
         transaction_store::TransactionRecord,
     };
+
+    /// Receipt lookup result of the mock: `Ok(Some(logs))` found, `Ok(None)` pending, `Err` RPC error.
+    type ReceiptLogsResult = Result<Option<Vec<ReceiptLog>>, String>;
 
     const TEST_UUID: Uuid = Uuid::from_bytes([
         0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F, 0x10,
@@ -764,7 +1014,7 @@ mod tests {
         statuses: Arc<DashMap<Hash, Option<bool>>>,
         // Map from tx_hash to receipt logs (or error).
         // Some(Ok(logs)) = receipt found with logs, Some(Err(..)) = RPC error, None = pending
-        receipt_logs: Arc<DashMap<Hash, Result<Option<Vec<ReceiptLog>>, String>>>,
+        receipt_logs: Arc<DashMap<Hash, ReceiptLogsResult>>,
         // Map from tx_hash to revert reason result
         revert_reasons: Arc<DashMap<Hash, Result<Option<String>, String>>>,
         // Transactions whose revert-reason trace never completes
@@ -777,7 +1027,13 @@ mod tests {
         mined_nonces: Arc<DashMap<[u8; 20], u64>>,
         // Next nonce per signer including the mempool (absent = mined nonce)
         pending_nonces: Arc<DashMap<[u8; 20], u64>>,
+        // Fee recommendation (absent = the estimate is unavailable)
+        recommended_fees: Arc<DashMap<(), RecommendedFees>>,
+        // Record resumed by a resubmission while the diagnosis runs
+        resume_during_diagnosis: Arc<DashMap<(), (Arc<TransactionStore>, Uuid)>>,
         receipt_calls: Arc<AtomicUsize>,
+        // Artificial latency of every receipt lookup
+        receipt_latency: Duration,
     }
 
     impl MockReceiptProvider {
@@ -791,8 +1047,16 @@ mod tests {
                 known_transactions: Arc::new(DashMap::new()),
                 mined_nonces: Arc::new(DashMap::new()),
                 pending_nonces: Arc::new(DashMap::new()),
+                recommended_fees: Arc::new(DashMap::new()),
+                resume_during_diagnosis: Arc::new(DashMap::new()),
                 receipt_calls: Arc::new(AtomicUsize::new(0)),
+                receipt_latency: Duration::ZERO,
             }
+        }
+
+        fn with_receipt_latency(mut self, latency: Duration) -> Self {
+            self.receipt_latency = latency;
+            self
         }
 
         fn set_known(&self, tx_hash: Hash) {
@@ -801,6 +1065,16 @@ mod tests {
 
         fn set_mined_nonce(&self, address: [u8; 20], nonce: u64) {
             self.mined_nonces.insert(address, nonce);
+        }
+
+        fn set_recommended_fees(&self, max_fee_per_gas: u128, max_priority_fee_per_gas: u128) {
+            self.recommended_fees.insert(
+                (),
+                RecommendedFees {
+                    max_fee_per_gas,
+                    max_priority_fee_per_gas,
+                },
+            );
         }
 
         fn set_pending_nonce(&self, address: [u8; 20], nonce: u64) {
@@ -831,6 +1105,10 @@ mod tests {
             self.hanging_revert_reasons.insert(tx_hash, ());
         }
 
+        fn receipt_call_counter(&self) -> Arc<AtomicUsize> {
+            self.receipt_calls.clone()
+        }
+
         fn receipt_call_count(&self) -> usize {
             self.receipt_calls.load(Ordering::Relaxed)
         }
@@ -840,6 +1118,9 @@ mod tests {
     impl ReceiptProvider for MockReceiptProvider {
         async fn get_transaction_receipt(&self, tx_hash: Hash) -> Result<Option<TransactionReceipt>, String> {
             self.receipt_calls.fetch_add(1, Ordering::Relaxed);
+            if !self.receipt_latency.is_zero() {
+                sleep(self.receipt_latency).await;
+            }
             if self.hanging_statuses.contains_key(&tx_hash) {
                 return pending().await;
             }
@@ -885,6 +1166,21 @@ mod tests {
                 Some(entry) => Ok(*entry.value()),
                 None => self.get_mined_nonce(address).await,
             }
+        }
+
+        async fn get_recommended_fees(&self) -> Result<RecommendedFees, String> {
+            if let Some(entry) = self.resume_during_diagnosis.get(&()) {
+                let (store, id) = entry.value();
+                // Another timeout and an identical resubmission land while the diagnosis runs.
+                store
+                    .update_status_with_diagnosis(*id, TransactionStatus::Timeout, None, None)
+                    .unwrap();
+                store.resume_tracking(*id).unwrap();
+            }
+            self.recommended_fees
+                .get(&())
+                .map(|entry| *entry.value())
+                .ok_or_else(|| "no fee estimate".to_string())
         }
     }
 
@@ -944,11 +1240,36 @@ mod tests {
 
     /// Create a raw signed transaction targeting a specific address with a given nonce
     async fn create_raw_tx_with_nonce(target: &[u8; 20], nonce: u64) -> Vec<u8> {
+        create_raw_tx_with_gas_price(target, nonce, 1_000_000_000).await
+    }
+
+    /// Create a raw signed EIP-1559 transaction with the given fees
+    async fn create_raw_eip1559_tx(target: &[u8; 20], max_fee: u128, priority_fee: u128) -> Vec<u8> {
+        let signer = PrivateKeySigner::random();
+        let tx = TxEip1559 {
+            chain_id: 1,
+            nonce: 0,
+            max_fee_per_gas: max_fee,
+            max_priority_fee_per_gas: priority_fee,
+            gas_limit: 21_000,
+            to: TxKind::Call(AlloyAddress::from_slice(target)),
+            value: U256::ZERO,
+            ..Default::default()
+        };
+
+        let signature = signer.sign_hash(&tx.signature_hash()).await.expect("signing failed");
+        let mut encoded = Vec::new();
+        tx.into_signed(signature).encode_2718(&mut encoded);
+        encoded
+    }
+
+    /// Create a raw signed legacy transaction with the given gas price
+    async fn create_raw_tx_with_gas_price(target: &[u8; 20], nonce: u64, gas_price: u128) -> Vec<u8> {
         let signer = PrivateKeySigner::random();
         let tx = TxLegacy {
             chain_id: Some(1),
             nonce,
-            gas_price: 1_000_000_000,
+            gas_price,
             gas_limit: 21_000,
             to: TxKind::Call(AlloyAddress::from_slice(target)),
             value: U256::ZERO,
@@ -962,6 +1283,262 @@ mod tests {
         let mut encoded = Vec::new();
         signed_tx.encode_2718(&mut encoded);
         encoded
+    }
+
+    fn submitted_record(id: u128, age: Duration) -> TransactionRecord {
+        TransactionRecord {
+            id: Uuid::from_u128(id),
+            raw_transaction: vec![0x01],
+            transaction_hash: Hash::from(
+                Uuid::from_u128(id)
+                    .as_u128()
+                    .to_be_bytes()
+                    .repeat(2)
+                    .try_into()
+                    .unwrap_or([0u8; 32]),
+            ),
+            status: TransactionStatus::Submitted,
+            submitted_at: Utc::now() - chrono::Duration::from_std(age).unwrap(),
+            confirmed_at: None,
+            error_message: None,
+            safe_execution: None,
+            diagnosis: None,
+            resume_generation: 0,
+            last_resumed_at: None,
+        }
+    }
+
+    const POLL: Duration = Duration::from_secs(5);
+
+    #[test]
+    fn check_interval_backs_off_with_age_and_is_capped() {
+        let intervals: Vec<u64> = [0u64, 29, 30, 59, 60, 90, 600, 100_000]
+            .iter()
+            .map(|age| check_interval(POLL, Duration::from_secs(*age), 1).as_secs())
+            .collect();
+        insta::assert_yaml_snapshot!(intervals);
+    }
+
+    #[test]
+    fn check_interval_cap_never_below_poll_interval() {
+        let poll = Duration::from_secs(60);
+        assert_eq!(check_interval(poll, Duration::ZERO, 1), poll);
+        assert_eq!(check_interval(poll, Duration::from_secs(3600), 1), poll);
+    }
+
+    #[test]
+    fn check_interval_scales_with_in_flight_count() {
+        let intervals: Vec<f64> = [1usize, 200, 201, 500, 1024]
+            .iter()
+            .map(|n| check_interval(POLL, Duration::ZERO, *n).as_secs_f64())
+            .collect();
+        insta::assert_yaml_snapshot!(intervals);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn schedule_selects_only_due_records() {
+        let schedule = CheckSchedule::default();
+        let records = vec![submitted_record(1, Duration::ZERO), submitted_record(2, Duration::ZERO)];
+        let now = Instant::now();
+
+        // Unknown records are due immediately.
+        assert_eq!(schedule.take_due(records.clone(), POLL, now).len(), 2);
+        // Right after, nothing is due.
+        assert!(schedule.take_due(records.clone(), POLL, now).is_empty());
+        assert!(
+            schedule
+                .take_due(records.clone(), POLL, now + POLL - Duration::from_millis(1))
+                .is_empty()
+        );
+        // At the due time both are due again.
+        assert_eq!(schedule.take_due(records.clone(), POLL, now + POLL).len(), 2);
+
+        // A record first seen later is due immediately while the others are not.
+        let mut with_new = records;
+        with_new.push(submitted_record(3, Duration::ZERO));
+        let due: Vec<Uuid> = schedule
+            .take_due(with_new, POLL, now + POLL + Duration::from_secs(1))
+            .iter()
+            .map(|r| r.id)
+            .collect();
+        assert_eq!(due, vec![Uuid::from_u128(3)]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn schedule_backs_off_older_records() {
+        let schedule = CheckSchedule::default();
+        let young = submitted_record(1, Duration::ZERO);
+        let old = submitted_record(2, Duration::from_secs(600));
+        let now = Instant::now();
+        let records = vec![young, old];
+
+        assert_eq!(schedule.take_due(records.clone(), POLL, now).len(), 2);
+        let due: Vec<Uuid> = schedule
+            .take_due(records.clone(), POLL, now + POLL)
+            .iter()
+            .map(|r| r.id)
+            .collect();
+        assert_eq!(due, vec![Uuid::from_u128(1)]);
+        // The old record waits for the 30 s cap.
+        let due: Vec<Uuid> = schedule
+            .take_due(records, POLL, now + MAX_BACKOFF_INTERVAL)
+            .iter()
+            .map(|r| r.id)
+            .collect();
+        assert!(due.contains(&Uuid::from_u128(2)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn schedule_prunes_departed_records() {
+        let schedule = CheckSchedule::default();
+        let records: Vec<TransactionRecord> = (1..=10).map(|id| submitted_record(id, Duration::ZERO)).collect();
+        let now = Instant::now();
+
+        schedule.take_due(records.clone(), POLL, now);
+        assert_eq!(schedule.len(), 10);
+
+        schedule.take_due(records[..3].to_vec(), POLL, now);
+        assert_eq!(schedule.len(), 3);
+
+        schedule.take_due(Vec::new(), POLL, now);
+        assert_eq!(schedule.len(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn poll_once_does_not_recheck_records_that_are_not_due() {
+        let store = Arc::new(TransactionStore::new());
+        let provider = MockReceiptProvider::new();
+        let calls = provider.receipt_call_counter();
+        store.insert(submitted_record(1, Duration::ZERO)).unwrap();
+        let monitor = create_monitor(store.clone(), provider);
+
+        monitor.poll_once().await.unwrap();
+        monitor.poll_once().await.unwrap();
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+        tokio::time::advance(POLL).await;
+        monitor.poll_once().await.unwrap();
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn poll_once_prunes_schedule_for_confirmed_records() {
+        let store = Arc::new(TransactionStore::new());
+        let provider = MockReceiptProvider::new();
+        let record = submitted_record(1, Duration::ZERO);
+        provider.set_status(record.transaction_hash, Some(true));
+        store.insert(record).unwrap();
+        let monitor = create_monitor(store.clone(), provider);
+
+        monitor.poll_once().await.unwrap();
+        assert_eq!(
+            store.get(Uuid::from_u128(1)).unwrap().status,
+            TransactionStatus::Confirmed
+        );
+        assert_eq!(monitor.schedule.len(), 1);
+
+        tokio::time::advance(POLL).await;
+        monitor.poll_once().await.unwrap();
+        assert_eq!(monitor.schedule.len(), 0);
+    }
+
+    /// Scenario from #642: 1024 submitted transactions behind a 200 ms receipt provider.
+    ///
+    /// One receipt becomes available mid-run; it must be noticed within the bounded delay, and the monitor must not
+    /// issue more receipt calls than the former implementation (fixed 100 ms sleep per check, 16 concurrent checks).
+    #[tokio::test(start_paused = true)]
+    async fn many_submitted_records_are_confirmed_within_bounded_delay_at_bounded_load() {
+        const RECORDS: u128 = 1024;
+        const LATENCY: Duration = Duration::from_millis(200);
+        const WINDOW: Duration = Duration::from_secs(120);
+
+        let store = Arc::new(TransactionStore::new());
+        let provider = MockReceiptProvider::new().with_receipt_latency(LATENCY);
+        let calls = provider.receipt_call_counter();
+        let statuses = provider.statuses.clone();
+        let mut watched_hash = Hash::default();
+        for id in 1..=RECORDS {
+            let record = submitted_record(id, Duration::ZERO);
+            if id == RECORDS / 2 {
+                watched_hash = record.transaction_hash;
+            }
+            store.insert(record).unwrap();
+        }
+
+        let monitor = Arc::new(TransactionMonitor::new(
+            store.clone(),
+            provider,
+            TransactionMonitorConfig::default(),
+            None::<Arc<NoSafeEnrichment>>,
+        ));
+        let task = tokio::spawn(monitor.clone().start());
+
+        // Let the first full round finish, then make the receipt available.
+        sleep(Duration::from_secs(40)).await;
+        statuses.insert(watched_hash, Some(true));
+        let available_at = Instant::now();
+
+        let watched_id = Uuid::from_u128(RECORDS / 2);
+        let noticed_after = loop {
+            if store.get(watched_id).unwrap().status == TransactionStatus::Confirmed {
+                break available_at.elapsed();
+            }
+            assert!(
+                available_at.elapsed() < Duration::from_secs(40),
+                "receipt was never noticed"
+            );
+            sleep(Duration::from_millis(100)).await;
+        };
+        assert!(
+            noticed_after <= Duration::from_secs(30),
+            "noticed after {noticed_after:?}"
+        );
+
+        let remaining = WINDOW.saturating_sub(Duration::from_secs(40) + noticed_after);
+        sleep(remaining).await;
+        task.abort();
+
+        // Old behaviour: a full pass over N records takes N / 16 * (RTT + 100 ms) plus the 5 s poll interval.
+        let old_pass = 5.0 + (RECORDS as f64 / 16.0) * (LATENCY.as_secs_f64() + 0.1);
+        let old_calls = (WINDOW.as_secs_f64() / old_pass * RECORDS as f64).ceil() as usize;
+        let new_calls = calls.load(Ordering::Relaxed);
+        assert!(
+            new_calls <= old_calls,
+            "{new_calls} calls in window exceeds old estimate {old_calls}"
+        );
+    }
+
+    #[test]
+    fn config_validation_accepts_defaults() {
+        assert!(TransactionMonitorConfig::default().validate().is_ok());
+    }
+
+    #[test]
+    fn config_validation_rejects_zero_values() {
+        let configs = [
+            TransactionMonitorConfig {
+                unmined_timeout: Duration::ZERO,
+                ..Default::default()
+            },
+            TransactionMonitorConfig {
+                request_timeout: Duration::ZERO,
+                ..Default::default()
+            },
+            TransactionMonitorConfig {
+                safe_inspection_timeout: Duration::ZERO,
+                ..Default::default()
+            },
+            TransactionMonitorConfig {
+                revert_reason_timeout: Duration::ZERO,
+                ..Default::default()
+            },
+            TransactionMonitorConfig {
+                max_concurrent_checks: 0,
+                ..Default::default()
+            },
+        ];
+        let errors: Vec<String> = configs.iter().map(|c| c.validate().unwrap_err()).collect();
+        insta::assert_yaml_snapshot!(errors);
     }
 
     fn create_monitor(
@@ -1022,6 +1599,9 @@ mod tests {
             confirmed_at: None,
             error_message: None,
             safe_execution: None,
+            diagnosis: None,
+            resume_generation: 0,
+            last_resumed_at: None,
         };
 
         let id = record.id;
@@ -1056,6 +1636,9 @@ mod tests {
             confirmed_at: None,
             error_message: None,
             safe_execution: None,
+            diagnosis: None,
+            resume_generation: 0,
+            last_resumed_at: None,
         };
 
         let id = record.id;
@@ -1089,6 +1672,9 @@ mod tests {
             confirmed_at: None,
             error_message: None,
             safe_execution: None,
+            diagnosis: None,
+            resume_generation: 0,
+            last_resumed_at: None,
         };
 
         let id = record.id;
@@ -1121,6 +1707,9 @@ mod tests {
             confirmed_at: None,
             error_message: None,
             safe_execution: None,
+            diagnosis: None,
+            resume_generation: 0,
+            last_resumed_at: None,
         };
 
         let id = record.id;
@@ -1136,13 +1725,60 @@ mod tests {
     }
 
     #[test]
+    fn test_default_unmined_timeout_is_nine_gnosis_blocks() {
+        assert_eq!(
+            TransactionMonitorConfig::default().unmined_timeout,
+            Duration::from_secs(45)
+        );
+    }
+
+    #[tokio::test]
+    async fn test_monitor_uses_configured_unmined_timeout() {
+        let store = Arc::new(TransactionStore::new());
+        let tx_hash = test_tx_hash();
+        let record = TransactionRecord {
+            id: TEST_UUID,
+            raw_transaction: vec![0x01],
+            transaction_hash: tx_hash,
+            status: TransactionStatus::Submitted,
+            submitted_at: chrono::Utc::now() - chrono::Duration::try_seconds(10).unwrap(),
+            confirmed_at: None,
+            error_message: None,
+            safe_execution: None,
+            diagnosis: None,
+            resume_generation: 0,
+            last_resumed_at: None,
+        };
+        let id = record.id;
+        store.insert(record).unwrap();
+
+        // Ten seconds old is well inside the 45s default, so the transaction stays submitted.
+        let monitor = create_monitor(store.clone(), MockReceiptProvider::new());
+        monitor.poll_once().await.unwrap();
+        assert_eq!(store.get(id).unwrap().status, TransactionStatus::Submitted);
+
+        // A shorter configured timeout marks the same transaction as timed out.
+        let config = TransactionMonitorConfig {
+            unmined_timeout: Duration::from_secs(5),
+            ..Default::default()
+        };
+        let monitor: TransactionMonitor<MockReceiptProvider, NoSafeEnrichment> =
+            TransactionMonitor::new(store.clone(), MockReceiptProvider::new(), config, None);
+        monitor.poll_once().await.unwrap();
+        assert_eq!(store.get(id).unwrap().status, TransactionStatus::Timeout);
+    }
+
+    #[test]
     fn test_classify_unmined() {
         assert_eq!(classify_unmined(false, 4, 5, 5), UnminedDiagnosis::Replaced);
         assert_eq!(classify_unmined(false, 5, 5, 5), UnminedDiagnosis::Dropped);
         assert_eq!(classify_unmined(false, 7, 5, 5), UnminedDiagnosis::Dropped);
+        // Nonce 5 is the next one to mine: nothing waits ahead of it.
         assert_eq!(classify_unmined(true, 5, 5, 6), UnminedDiagnosis::Pending);
+        // Nonce 6 waits behind the pending nonce 5.
+        assert_eq!(classify_unmined(true, 6, 5, 7), UnminedDiagnosis::Queued);
         // Nonces 5, 6 and 7 are all pending: 7 is queued, not gapped.
-        assert_eq!(classify_unmined(true, 7, 5, 8), UnminedDiagnosis::Pending);
+        assert_eq!(classify_unmined(true, 7, 5, 8), UnminedDiagnosis::Queued);
         // Node not reporting mempool nonces: pending equals mined.
         assert_eq!(classify_unmined(true, 5, 5, 5), UnminedDiagnosis::Pending);
         assert_eq!(
@@ -1176,6 +1812,9 @@ mod tests {
                 confirmed_at: None,
                 error_message: None,
                 safe_execution: None,
+                diagnosis: None,
+                resume_generation: 0,
+                last_resumed_at: None,
             })
             .unwrap();
         tx_hash
@@ -1197,6 +1836,7 @@ mod tests {
         let updated = store.get(TEST_UUID).unwrap();
         assert_eq!(updated.status, TransactionStatus::Timeout);
         assert_eq!(updated.error_message, Some(UnminedDiagnosis::Replaced.message()));
+        assert_eq!(updated.diagnosis.unwrap().reason, UnminedReason::Replaced);
     }
 
     #[tokio::test]
@@ -1212,15 +1852,40 @@ mod tests {
         let updated = store.get(TEST_UUID).unwrap();
         assert_eq!(updated.status, TransactionStatus::Timeout);
         assert_eq!(updated.error_message, Some(UnminedDiagnosis::Dropped.message()));
+        assert_eq!(updated.diagnosis.unwrap().reason, UnminedReason::Dropped);
     }
 
     #[tokio::test]
-    async fn test_monitor_timeout_reports_pending_transaction() {
+    async fn test_monitor_timeout_reports_queued_transaction() {
         let store = Arc::new(TransactionStore::new());
         let provider = MockReceiptProvider::new();
 
-        let tx_hash = test_tx_hash();
-        provider.set_known(tx_hash);
+        // Signed with a 1 gwei gas price, which covers the recommendation, behind pending nonce 0.
+        let raw_tx = create_raw_tx_with_nonce(&[0x11; 20], 1).await;
+        let (signer, _) = decode_transaction_signer_and_nonce(&raw_tx).unwrap();
+        provider.set_known(test_tx_hash());
+        provider.set_recommended_fees(900_000_000, 100_000_000);
+        provider.set_mined_nonce(signer, 0);
+        provider.set_pending_nonce(signer, 2);
+        insert_expired_record(&store, raw_tx);
+
+        let monitor = create_monitor(store.clone(), provider);
+        monitor.poll_once().await.unwrap();
+
+        let updated = store.get(TEST_UUID).unwrap();
+        assert_eq!(updated.status, TransactionStatus::Timeout);
+        assert_eq!(updated.error_message, Some(UnminedDiagnosis::Queued.message()));
+        insta::assert_yaml_snapshot!(updated.diagnosis);
+    }
+
+    #[tokio::test]
+    async fn test_monitor_timeout_reports_underpriced_transaction() {
+        let store = Arc::new(TransactionStore::new());
+        let provider = MockReceiptProvider::new();
+
+        // The recommendation is above the 1 gwei the transaction was signed with.
+        provider.set_known(test_tx_hash());
+        provider.set_recommended_fees(2_000_000_000, 100_000_000);
         insert_expired_record(&store, create_raw_tx_to(&[0x11; 20]).await);
 
         let monitor = create_monitor(store.clone(), provider);
@@ -1228,11 +1893,201 @@ mod tests {
 
         let updated = store.get(TEST_UUID).unwrap();
         assert_eq!(updated.status, TransactionStatus::Timeout);
-        assert_eq!(updated.error_message, Some(UnminedDiagnosis::Pending.message()));
+        assert_eq!(updated.error_message, Some(UnminedDiagnosis::Underpriced.message()));
+        insta::assert_yaml_snapshot!(updated.diagnosis);
     }
 
     #[tokio::test]
-    async fn test_monitor_timeout_reports_queued_transaction_as_pending() {
+    async fn test_monitor_timeout_underpriced_replacement_is_bumped_by_an_eighth() {
+        let store = Arc::new(TransactionStore::new());
+        let provider = MockReceiptProvider::new();
+
+        // The recommendation is only just above the signed fee, so the 12.5% bump dominates.
+        provider.set_known(test_tx_hash());
+        provider.set_recommended_fees(1_050_000_000, 50_000_000);
+        insert_expired_record(
+            &store,
+            create_raw_eip1559_tx(&[0x11; 20], 1_000_000_000, 10_000_000).await,
+        );
+
+        let monitor = create_monitor(store.clone(), provider);
+        monitor.poll_once().await.unwrap();
+
+        let diagnosis = store.get(TEST_UUID).unwrap().diagnosis.unwrap();
+        assert_eq!(diagnosis.reason, UnminedReason::Underpriced);
+        insta::assert_yaml_snapshot!(diagnosis);
+    }
+
+    #[tokio::test]
+    async fn test_monitor_timeout_keeps_queued_when_fee_estimate_fails() {
+        let store = Arc::new(TransactionStore::new());
+        let provider = MockReceiptProvider::new();
+
+        let raw_tx = create_raw_tx_with_nonce(&[0x11; 20], 1).await;
+        let (signer, _) = decode_transaction_signer_and_nonce(&raw_tx).unwrap();
+        provider.set_known(test_tx_hash());
+        provider.set_mined_nonce(signer, 0);
+        provider.set_pending_nonce(signer, 2);
+        insert_expired_record(&store, raw_tx);
+
+        let monitor = create_monitor(store.clone(), provider);
+        monitor.poll_once().await.unwrap();
+
+        let updated = store.get(TEST_UUID).unwrap();
+        assert_eq!(updated.status, TransactionStatus::Timeout);
+        let diagnosis = updated.diagnosis.unwrap();
+        assert_eq!(diagnosis.reason, UnminedReason::Queued);
+        assert!(diagnosis.signed_fees.is_some());
+        assert_eq!(diagnosis.recommended_fees, None);
+        assert_eq!(diagnosis.min_replacement_fees, None);
+    }
+
+    #[tokio::test]
+    async fn test_monitor_timeout_reports_underpriced_when_only_the_priority_fee_is_low() {
+        let store = Arc::new(TransactionStore::new());
+        let provider = MockReceiptProvider::new();
+
+        // The max fee covers the recommendation, the priority fee does not.
+        provider.set_known(test_tx_hash());
+        provider.set_recommended_fees(900_000_000, 50_000_000);
+        insert_expired_record(
+            &store,
+            create_raw_eip1559_tx(&[0x11; 20], 1_000_000_000, 10_000_000).await,
+        );
+
+        let monitor = create_monitor(store.clone(), provider);
+        monitor.poll_once().await.unwrap();
+
+        let diagnosis = store.get(TEST_UUID).unwrap().diagnosis.unwrap();
+        assert_eq!(diagnosis.reason, UnminedReason::Underpriced);
+    }
+
+    #[tokio::test]
+    async fn test_monitor_timeout_dropped_transaction_carries_recommended_fees() {
+        let store = Arc::new(TransactionStore::new());
+        let provider = MockReceiptProvider::new();
+
+        provider.set_recommended_fees(2_000_000_000, 100_000_000);
+        insert_expired_record(&store, create_raw_tx_to(&[0x11; 20]).await);
+
+        let monitor = create_monitor(store.clone(), provider);
+        monitor.poll_once().await.unwrap();
+
+        insta::assert_yaml_snapshot!(store.get(TEST_UUID).unwrap().diagnosis);
+    }
+
+    #[tokio::test]
+    async fn test_monitor_timeout_is_skipped_when_resubmitted_during_the_check() {
+        let store = Arc::new(TransactionStore::new());
+        let provider = MockReceiptProvider::new();
+
+        provider.set_known(test_tx_hash());
+        provider.set_recommended_fees(900_000_000, 100_000_000);
+        provider.resume_during_diagnosis.insert((), (store.clone(), TEST_UUID));
+        insert_expired_record(&store, create_raw_tx_to(&[0x11; 20]).await);
+
+        let monitor = create_monitor(store.clone(), provider);
+        monitor.poll_once().await.unwrap();
+
+        let updated = store.get(TEST_UUID).unwrap();
+        assert_eq!(updated.status, TransactionStatus::Submitted);
+        assert_eq!(updated.diagnosis, None);
+        assert_eq!(store.list_submitted_fair().len(), 1);
+    }
+
+    #[test]
+    fn test_min_replacement_fees_round_up_and_respect_recommendation() {
+        let fees = |max_fee_per_gas, max_priority_fee_per_gas| FeePair {
+            max_fee_per_gas,
+            max_priority_fee_per_gas,
+        };
+        assert_eq!(min_replacement_fees(fees(1_000, 8), fees(0, 0)), fees(1_125, 9));
+        assert_eq!(min_replacement_fees(fees(1_000, 8), fees(2_000, 100)), fees(2_000, 100));
+        assert_eq!(min_replacement_fees(fees(1, 1), fees(0, 0)), fees(2, 2));
+        assert_eq!(min_replacement_fees(fees(0, 0), fees(0, 0)), fees(0, 0));
+    }
+
+    #[test]
+    fn test_min_replacement_fees_never_fall_below_the_signed_fee_at_the_u128_range() {
+        let fees = |max_fee_per_gas, max_priority_fee_per_gas| FeePair {
+            max_fee_per_gas,
+            max_priority_fee_per_gas,
+        };
+        let large = 1u128 << 120;
+        assert_eq!(
+            min_replacement_fees(fees(large, large), fees(0, 0)),
+            fees(large + (large >> 3), large + (large >> 3))
+        );
+        // The raised fee still fits just below the top of the range.
+        let fits = u128::MAX - (u128::MAX >> 3) - 1;
+        let expected = fits + fits.div_ceil(8);
+        assert_eq!(
+            min_replacement_fees(fees(fits, fits), fees(0, 0)),
+            fees(expected, expected)
+        );
+        // One above it no longer fits and saturates.
+        let over = fits + 1;
+        assert_eq!(
+            min_replacement_fees(fees(over, over), fees(0, 0)),
+            fees(
+                over.saturating_add(over.div_ceil(8)),
+                over.saturating_add(over.div_ceil(8))
+            )
+        );
+        assert_eq!(min_replacement_fees(fees(u128::MAX, 1), fees(0, 0)), fees(u128::MAX, 2));
+        assert_eq!(
+            min_replacement_fees(fees(u128::MAX - 1, u128::MAX), fees(0, 0)),
+            fees(u128::MAX, u128::MAX)
+        );
+    }
+
+    #[tokio::test]
+    async fn test_monitor_timeout_first_in_line_with_adequate_fees_is_not_reported_as_queued() {
+        let store = Arc::new(TransactionStore::new());
+        let provider = MockReceiptProvider::new();
+
+        // Nonces 0 to 4 are mined and nonce 5 is pending: nothing waits ahead of it.
+        let raw_tx = create_raw_tx_with_nonce(&[0x11; 20], 5).await;
+        let (signer, _) = decode_transaction_signer_and_nonce(&raw_tx).unwrap();
+        provider.set_known(test_tx_hash());
+        provider.set_recommended_fees(900_000_000, 100_000_000);
+        provider.set_mined_nonce(signer, 5);
+        provider.set_pending_nonce(signer, 6);
+        insert_expired_record(&store, raw_tx);
+
+        let monitor = create_monitor(store.clone(), provider);
+        monitor.poll_once().await.unwrap();
+
+        let updated = store.get(TEST_UUID).unwrap();
+        assert_eq!(updated.status, TransactionStatus::Timeout);
+        assert_eq!(updated.error_message, Some(UnminedDiagnosis::Pending.message()));
+        assert_eq!(updated.diagnosis.unwrap().reason, UnminedReason::Unknown);
+    }
+
+    #[tokio::test]
+    async fn test_monitor_timeout_first_in_line_below_the_recommended_fee_is_underpriced() {
+        let store = Arc::new(TransactionStore::new());
+        let provider = MockReceiptProvider::new();
+
+        let raw_tx = create_raw_tx_with_nonce(&[0x11; 20], 5).await;
+        let (signer, _) = decode_transaction_signer_and_nonce(&raw_tx).unwrap();
+        provider.set_known(test_tx_hash());
+        provider.set_recommended_fees(2_000_000_000, 100_000_000);
+        provider.set_mined_nonce(signer, 5);
+        provider.set_pending_nonce(signer, 6);
+        insert_expired_record(&store, raw_tx);
+
+        let monitor = create_monitor(store.clone(), provider);
+        monitor.poll_once().await.unwrap();
+
+        assert_eq!(
+            store.get(TEST_UUID).unwrap().diagnosis.unwrap().reason,
+            UnminedReason::Underpriced
+        );
+    }
+
+    #[tokio::test]
+    async fn test_monitor_timeout_reports_transaction_behind_pending_nonces_as_queued() {
         let store = Arc::new(TransactionStore::new());
         let provider = MockReceiptProvider::new();
 
@@ -1240,6 +2095,7 @@ mod tests {
         let raw_tx = create_raw_tx_with_nonce(&[0x11; 20], 7).await;
         let (signer, _) = decode_transaction_signer_and_nonce(&raw_tx).unwrap();
         provider.set_known(test_tx_hash());
+        provider.set_recommended_fees(900_000_000, 100_000_000);
         provider.set_mined_nonce(signer, 5);
         provider.set_pending_nonce(signer, 8);
         insert_expired_record(&store, raw_tx);
@@ -1249,7 +2105,8 @@ mod tests {
 
         let updated = store.get(TEST_UUID).unwrap();
         assert_eq!(updated.status, TransactionStatus::Timeout);
-        assert_eq!(updated.error_message, Some(UnminedDiagnosis::Pending.message()));
+        assert_eq!(updated.error_message, Some(UnminedDiagnosis::Queued.message()));
+        assert_eq!(updated.diagnosis.unwrap().reason, UnminedReason::Queued);
     }
 
     #[tokio::test]
@@ -1280,6 +2137,7 @@ mod tests {
                 .message()
             )
         );
+        assert_eq!(updated.diagnosis.unwrap().reason, UnminedReason::NonceGap);
     }
 
     #[tokio::test]
@@ -1317,6 +2175,9 @@ mod tests {
             confirmed_at: None,
             error_message: None,
             safe_execution: None,
+            diagnosis: None,
+            resume_generation: 0,
+            last_resumed_at: None,
         };
 
         let record2 = TransactionRecord {
@@ -1328,6 +2189,9 @@ mod tests {
             confirmed_at: None,
             error_message: None,
             safe_execution: None,
+            diagnosis: None,
+            resume_generation: 0,
+            last_resumed_at: None,
         };
 
         let id1 = record1.id;
@@ -1371,6 +2235,9 @@ mod tests {
                     confirmed_at: None,
                     error_message: None,
                     safe_execution: None,
+                    diagnosis: None,
+                    resume_generation: 0,
+                    last_resumed_at: None,
                 })
                 .unwrap();
         }
@@ -1380,7 +2247,6 @@ mod tests {
 
         let config = TransactionMonitorConfig {
             request_timeout: Duration::from_millis(50),
-            per_transaction_delay: Duration::ZERO,
             max_concurrent_checks: 2,
             ..Default::default()
         };
@@ -1412,12 +2278,14 @@ mod tests {
                 confirmed_at: None,
                 error_message: None,
                 safe_execution: None,
+                diagnosis: None,
+                resume_generation: 0,
+                last_resumed_at: None,
             })
             .unwrap();
 
         let config = TransactionMonitorConfig {
             safe_inspection_timeout: Duration::from_millis(50),
-            per_transaction_delay: Duration::ZERO,
             ..Default::default()
         };
         let monitor = TransactionMonitor::new(
@@ -1460,6 +2328,9 @@ mod tests {
                 confirmed_at: None,
                 error_message: None,
                 safe_execution: None,
+                diagnosis: None,
+                resume_generation: 0,
+                last_resumed_at: None,
             })
             .unwrap();
 
@@ -1500,6 +2371,9 @@ mod tests {
                 confirmed_at: None,
                 error_message: None,
                 safe_execution: None,
+                diagnosis: None,
+                resume_generation: 0,
+                last_resumed_at: None,
             })
             .unwrap();
 
@@ -1507,7 +2381,6 @@ mod tests {
         safe_checker.add_safe(safe_address);
         let config = TransactionMonitorConfig {
             revert_reason_timeout: Duration::from_millis(50),
-            per_transaction_delay: Duration::ZERO,
             ..Default::default()
         };
         let monitor = TransactionMonitor::new(store.clone(), provider, config, Some(Arc::new(safe_checker)));
@@ -1563,6 +2436,9 @@ mod tests {
             confirmed_at: None,
             error_message: None,
             safe_execution: None,
+            diagnosis: None,
+            resume_generation: 0,
+            last_resumed_at: None,
         };
 
         store.insert(record.clone()).unwrap();
@@ -1597,6 +2473,9 @@ mod tests {
             confirmed_at: None,
             error_message: None,
             safe_execution: None,
+            diagnosis: None,
+            resume_generation: 0,
+            last_resumed_at: None,
         };
 
         store.insert(record.clone()).unwrap();
@@ -1628,6 +2507,9 @@ mod tests {
             confirmed_at: None,
             error_message: None,
             safe_execution: None,
+            diagnosis: None,
+            resume_generation: 0,
+            last_resumed_at: None,
         };
 
         store.insert(record.clone()).unwrap();
@@ -1652,6 +2534,9 @@ mod tests {
             confirmed_at: None,
             error_message: None,
             safe_execution: None,
+            diagnosis: None,
+            resume_generation: 0,
+            last_resumed_at: None,
         };
 
         store.insert(record.clone()).unwrap();
@@ -1700,6 +2585,9 @@ mod tests {
             confirmed_at: None,
             error_message: None,
             safe_execution: None,
+            diagnosis: None,
+            resume_generation: 0,
+            last_resumed_at: None,
         };
 
         let id = record.id;
@@ -1755,6 +2643,9 @@ mod tests {
             confirmed_at: None,
             error_message: None,
             safe_execution: None,
+            diagnosis: None,
+            resume_generation: 0,
+            last_resumed_at: None,
         };
 
         store.insert(record.clone()).unwrap();
@@ -1807,6 +2698,9 @@ mod tests {
             confirmed_at: None,
             error_message: None,
             safe_execution: None,
+            diagnosis: None,
+            resume_generation: 0,
+            last_resumed_at: None,
         };
 
         store.insert(record.clone()).unwrap();
@@ -1854,6 +2748,9 @@ mod tests {
             confirmed_at: None,
             error_message: None,
             safe_execution: None,
+            diagnosis: None,
+            resume_generation: 0,
+            last_resumed_at: None,
         };
 
         store.insert(record.clone()).unwrap();
@@ -1901,6 +2798,9 @@ mod tests {
             confirmed_at: None,
             error_message: None,
             safe_execution: None,
+            diagnosis: None,
+            resume_generation: 0,
+            last_resumed_at: None,
         };
 
         store.insert(record.clone()).unwrap();
@@ -1949,6 +2849,9 @@ mod tests {
             confirmed_at: None,
             error_message: None,
             safe_execution: None,
+            diagnosis: None,
+            resume_generation: 0,
+            last_resumed_at: None,
         };
 
         store.insert(record.clone()).unwrap();

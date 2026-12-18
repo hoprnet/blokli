@@ -29,13 +29,21 @@ use hopr_bindings::exports::alloy::{
 };
 use hopr_types::{crypto::types::Hash, internal::prelude::WinningProbability, primitive::prelude::*};
 use serde::{Deserialize, Serialize};
+use tokio::sync::watch;
 
-use crate::{RetryAction::NoRetry, errors::Result};
+use crate::{
+    RetryAction::NoRetry,
+    errors::{Result, RpcError},
+    tip::ChainTip,
+};
 
 pub mod client;
 pub mod errors;
+pub mod head;
 pub mod indexer;
+pub mod rate_limit;
 pub mod rpc;
+pub mod tip;
 pub mod transport;
 
 #[cfg(feature = "runtime-tokio")]
@@ -231,8 +239,9 @@ pub struct HttpPostRequestorConfig {
     pub max_redirects: u8,
 
     /// Maximum number of requests per second.
-    /// If set to Some(0) or `None`, there will be no limit.
     ///
+    /// Not read by the shared RPC client: its request rate is enforced by
+    /// [`rate_limit::RateLimitLayer`], built from `ChainConfig::max_requests_per_sec`.
     /// Defaults to 10
     #[default(Some(10))]
     pub max_requests_per_sec: Option<u32>,
@@ -253,11 +262,15 @@ impl NodeSafeModuleStatus {
     }
 }
 
-/// EIP-1559 gas fee estimates in wei.
+/// Raw fee market snapshot, in wei.
+///
+/// Derived from `eth_feeHistory`, or from the latest block and a node tip estimate when that method is unavailable.
 #[derive(Clone, Debug, Copy, PartialEq, Eq)]
-pub struct Eip1559FeeEstimation {
-    pub max_fee_per_gas: u128,
-    pub max_priority_fee_per_gas: u128,
+pub struct FeeHistorySnapshot {
+    /// Base fee per gas of the next block as derived by the node, or the latest block's when read without fee history.
+    pub next_base_fee_per_gas: u128,
+    /// Median over the recent blocks of the per-block median priority fee per gas.
+    pub median_priority_fee_per_gas: u128,
 }
 
 /// Current Curvy Aggregator state returned by typed RPC operations.
@@ -339,8 +352,14 @@ pub trait HoprRpcOperations {
     /// Retrieves the current network gas price estimate (wei) for legacy transactions.
     async fn get_gas_price(&self) -> Result<u128>;
 
-    /// Retrieves EIP-1559 gas fee estimates (wei).
-    async fn estimate_eip1559_fees(&self) -> Result<Eip1559FeeEstimation>;
+    /// Reads a fee snapshot without `eth_feeHistory`, for nodes that do not serve it.
+    ///
+    /// The base fee is the latest block's, the tip is `eth_maxPriorityFeePerGas` or, when that is unavailable,
+    /// `eth_gasPrice` minus the base fee.
+    async fn get_node_fee_snapshot(&self) -> Result<FeeHistorySnapshot>;
+
+    /// Reads the next-block base fee and the recent median priority fee from `eth_feeHistory`.
+    async fn get_fee_history_snapshot(&self) -> Result<FeeHistorySnapshot>;
 
     /// Retrieves the current notes root and dense indices from the Curvy Aggregator.
     async fn get_curvy_aggregator_state(&self) -> Result<CurvyAggregatorState>;
@@ -417,11 +436,33 @@ impl BlockWithLogs {
     }
 }
 
+/// Owners and threshold of a Safe as read from the chain at a specific block.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SafeOwnersSnapshot {
+    /// Current owners of the Safe (`getOwners()`).
+    pub owners: Vec<Address>,
+    /// Current signature threshold of the Safe (`getThreshold()`).
+    pub threshold: u64,
+}
+
 /// Trait with RPC provider functionality required by the Indexer.
 #[async_trait]
 pub trait HoprIndexerRpcOperations {
     /// Retrieves the latest block number.
     async fn block_number(&self) -> Result<u64>;
+
+    /// Returns the hash of the block at `block`, or `None` if the endpoint does not have the block.
+    async fn block_hash(&self, block: u64) -> Result<Option<Hash>>;
+
+    /// Last published confirmed height. The tracker does not refresh.
+    fn cached_confirmed_block(&self) -> Option<u64> {
+        None
+    }
+
+    /// Timestamp of a recently observed header. There is no network lookup.
+    fn cached_header_timestamp(&self, _block: u64) -> Option<u64> {
+        None
+    }
 
     /// Get transaction sender (from address) by transaction hash
     ///
@@ -455,6 +496,47 @@ pub trait HoprIndexerRpcOperations {
     /// This is used by indexer-side Safe failure handling to decode the original
     /// outer module transaction and determine which inner HOPR action rejected.
     async fn get_transaction_bytes(&self, tx_hash: Hash) -> Result<Vec<u8>>;
+
+    /// Retrieves the encoded signed transaction bytes for several transaction hashes at once.
+    ///
+    /// Returns exactly one result per input hash, in the same order, so a single missing or
+    /// malformed transaction does not discard the successfully retrieved ones.
+    ///
+    /// The default implementation simply issues one [`Self::get_transaction_bytes`] request per
+    /// hash. Implementations backed by a JSON-RPC provider should override it to send the lookups
+    /// as one batched request, which saves a round-trip per hash on high-latency endpoints.
+    ///
+    /// # Arguments
+    ///
+    /// * `tx_hashes` - The transaction hashes to look up. An empty slice yields an empty result.
+    ///
+    /// # Returns
+    ///
+    /// One [`Result`] per input hash, in input order. A hash that is not found yields
+    /// `Err(RpcError::TransactionNotFound)` without affecting the others.
+    ///
+    /// # Examples
+    ///
+    /// ```ignore
+    /// # async fn example(rpc: &impl HoprIndexerRpcOperations, hashes: &[Hash]) {
+    /// for (hash, result) in hashes.iter().zip(rpc.get_transaction_bytes_batch(hashes).await) {
+    ///     match result {
+    ///         Ok(bytes) => println!("{hash}: {} bytes", bytes.len()),
+    ///         Err(error) => eprintln!("{hash}: {error}"),
+    ///     }
+    /// }
+    /// # }
+    /// ```
+    async fn get_transaction_bytes_batch(&self, tx_hashes: &[Hash]) -> Vec<Result<Vec<u8>>>
+    where
+        Self: Sync,
+    {
+        let mut results = Vec::with_capacity(tx_hashes.len());
+        for tx_hash in tx_hashes {
+            results.push(self.get_transaction_bytes(*tx_hash).await);
+        }
+        results
+    }
 
     /// Streams blockchain logs using selective filtering based on synchronization state.
     ///
@@ -492,6 +574,58 @@ pub trait HoprIndexerRpcOperations {
         from_block: u64,
         to_block: u64,
     ) -> Result<Vec<Log>>;
+
+    /// Reads `getOwners()` and `getThreshold()` of a Safe, both pinned at `block`.
+    ///
+    /// Both calls use the same block, so the result is a consistent view of the Safe
+    /// as of the end of that block.
+    async fn get_safe_owners_and_threshold(&self, safe_address: Address, block: u64) -> Result<SafeOwnersSnapshot>;
+
+    /// Reads owners and threshold of several Safes pinned at `block`, one result per Safe in input order.
+    ///
+    /// Implementations may batch the reads (Multicall3). A failing Safe (not a Safe, reverting call)
+    /// only fails its own entry; an error of the whole call (RPC failure, pruned state) is the outer
+    /// `Err`. The default reads the Safes one by one.
+    async fn get_safe_owners_and_thresholds(
+        &self,
+        safe_addresses: Vec<Address>,
+        block: u64,
+    ) -> Result<Vec<Result<SafeOwnersSnapshot>>> {
+        let mut snapshots = Vec::with_capacity(safe_addresses.len());
+        for safe_address in safe_addresses {
+            snapshots.push(self.get_safe_owners_and_threshold(safe_address, block).await);
+        }
+        Ok(snapshots)
+    }
+
+    /// Subscribes to the chain tip updates that drive post-finality verification.
+    ///
+    /// The indexer indexes some blocks before they are final. When the chain tip tracker publishes
+    /// that these blocks are final, the indexer checks them again. An implementation that does not
+    /// track the chain tip returns `None`, and post-finality verification stays off.
+    fn subscribe_tip(&self) -> Option<watch::Receiver<Option<ChainTip>>> {
+        None
+    }
+
+    /// Fetches the canonical logs of an inclusive block range with the given filters.
+    ///
+    /// This is the range version of [`Self::try_stream_logs`]. It uses the same filters and the same
+    /// `eth_getLogs` request path, with the same block range chunking. But it does not wait for the
+    /// tip to advance.
+    ///
+    /// # Errors
+    ///
+    /// Returns an [`RpcError`] if a log request fails. The default implementation always returns
+    /// [`RpcError::Other`], because it cannot fetch the range.
+    async fn get_logs_for_block_range(
+        &self,
+        filters: Vec<Filter>,
+        from_block: u64,
+        to_block: u64,
+    ) -> Result<Vec<SerializableLog>> {
+        let _ = (filters, from_block, to_block);
+        Err(RpcError::Other("log range fetch is not supported".to_string()))
+    }
 
     /// Retrieves on-chain xdai balance of the given address.
     async fn get_xdai_balance(&self, address: Address) -> Result<XDaiBalance>;

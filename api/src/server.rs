@@ -25,11 +25,10 @@ use blokli_chain_api::{
 use blokli_chain_indexer::IndexerState;
 use blokli_chain_rpc::{rpc::RpcOperations, transport::ReqwestClient};
 use blokli_db::{BlokliDbGeneralModelOperations, TargetDb, db::BlokliDb};
-use blokli_db_entity::prelude::ChainInfo;
 use futures::stream::{Stream, StreamExt};
 #[cfg(feature = "telemetry")]
 use hopr_types::telemetry as hopr_metrics;
-use sea_orm::{DatabaseConnection, EntityTrait};
+use sea_orm::DatabaseConnection;
 use serde::Serialize;
 use serde_json::Value;
 use tower_http::{
@@ -47,8 +46,9 @@ use crate::{
     config::{ApiConfig, HealthConfig},
     errors::ApiResult,
     metrics,
-    readiness::{ReadinessChecker, ReadinessState},
+    readiness::{ReadinessChecker, ReadinessChecks, ReadinessReport, ReadinessState},
     schema::{ErasedSchema, LATEST_SCHEMA_VERSION, build_version_registry},
+    snapshot::SubscriptionSnapshots,
     sse_connection::{SseConnectionLog, subscription_events},
 };
 
@@ -56,53 +56,15 @@ use crate::{
 #[derive(Serialize)]
 struct HealthResponse {
     status: String,
-    version: &'static str,
+    version: String,
 }
 
 /// Readiness check response
 #[derive(Serialize)]
 struct ReadinessResponse {
     status: String,
-    version: &'static str,
+    version: String,
     checks: ReadinessChecks,
-}
-
-/// Individual readiness checks
-#[derive(Serialize)]
-struct ReadinessChecks {
-    database: CheckStatus,
-    rpc: RpcCheckStatus,
-    indexer: IndexerCheckStatus,
-}
-
-/// Generic check status
-#[derive(Serialize)]
-struct CheckStatus {
-    status: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    error: Option<String>,
-}
-
-/// RPC check status with block number
-#[derive(Serialize)]
-struct RpcCheckStatus {
-    status: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    block_number: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    error: Option<String>,
-}
-
-/// Indexer check status with lag information
-#[derive(Serialize)]
-struct IndexerCheckStatus {
-    status: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    last_indexed_block: Option<i64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    lag: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    error: Option<String>,
 }
 
 /// Predicate that excludes Server-Sent Events from compression
@@ -128,41 +90,62 @@ impl Predicate for NotSse {
     }
 }
 
-/// Extracts the subscription name from a GraphQL query string.
-/// Converts to kebab-case format for consistency.
+/// Converts a PascalCase/camelCase operation name to kebab-case.
 ///
-/// # Arguments
-/// * `query` - The GraphQL query string
-///
-/// # Returns
-/// The subscription name in kebab-case, or "unknown" if not found
+/// Unnamed operations map to "unknown".
 ///
 /// # Examples
-/// - "subscription SafeDeployed { ... }" → "safe-deployed"
-/// - "subscription ChannelUpdated { ... }" → "channel-updated"
-/// - "subscription { ... }" → "unknown"
-fn extract_subscription_name(query: &str) -> String {
-    let trimmed = query.trim();
-    if let Some(start) = trimmed.find("subscription") {
-        let after_keyword = &trimmed[start + "subscription".len()..];
-        if let Some(name) = after_keyword
-            .trim_start()
-            .split(|c: char| c.is_whitespace() || c == '{' || c == '(')
-            .next()
-            .filter(|s| !s.is_empty())
-        {
-            // Convert PascalCase/camelCase to kebab-case
-            let mut kebab = String::with_capacity(name.len() + 5);
-            for (i, ch) in name.chars().enumerate() {
-                if ch.is_uppercase() && i > 0 {
-                    kebab.push('-');
-                }
-                kebab.push(ch.to_ascii_lowercase());
-            }
-            return kebab;
+/// - `Some("SafeDeployed")` → "safe-deployed"
+/// - `None` → "unknown"
+fn kebab_case_operation_name(name: Option<&str>) -> String {
+    let Some(name) = name.filter(|n| !n.is_empty()) else {
+        return "unknown".to_string();
+    };
+    let mut kebab = String::with_capacity(name.len() + 5);
+    for (i, ch) in name.chars().enumerate() {
+        if ch.is_uppercase() && i > 0 {
+            kebab.push('-');
+        }
+        kebab.push(ch.to_ascii_lowercase());
+    }
+    kebab
+}
+
+/// Type and name of the operation a request selects, derived from the parsed document.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SelectedOperationInfo {
+    ty: OperationType,
+    name: Option<String>,
+}
+
+impl SelectedOperationInfo {
+    /// Metrics label for the request type.
+    fn request_type(&self) -> &'static str {
+        match self.ty {
+            OperationType::Subscription => "subscription",
+            OperationType::Mutation => "mutation",
+            OperationType::Query => "query",
         }
     }
-    "unknown".to_string()
+}
+
+/// Parse the query and return the type and name of the selected operation.
+///
+/// Returns `None` when the document does not parse or no operation can be selected.
+fn selected_operation_info(query: &str, operation_name: Option<&str>) -> Option<SelectedOperationInfo> {
+    let doc = async_graphql::parser::parse_query(query).ok()?;
+    let operation = selected_operation(&doc, operation_name)?;
+    let name = match &doc.operations {
+        DocumentOperations::Single(_) => None,
+        DocumentOperations::Multiple(operations) => operation_name.map(str::to_string).or_else(|| {
+            operations
+                .keys()
+                .next()
+                .map(|n| n.to_string())
+                .filter(|_| operations.len() == 1)
+        }),
+    };
+    Some(SelectedOperationInfo { ty: operation.ty, name })
 }
 
 /// Resolve the operation that the request is actually targeting.
@@ -262,6 +245,8 @@ pub struct AppState {
     pub db: DatabaseConnection,
     pub rpc_operations: Arc<RpcOperations<ReqwestClient>>,
     pub health_config: HealthConfig,
+    /// Version of the running service (bloklid), reported by the health endpoints.
+    pub app_version: String,
     pub readiness_checker: ReadinessChecker,
     pub sse_keepalive: crate::config::SseKeepAliveConfig,
 }
@@ -306,23 +291,30 @@ pub async fn build_app(
 ) -> ApiResult<Router> {
     let db = databases.index;
     let logs_db = databases.logs;
-    let readiness_checker = ReadinessChecker::new(db.clone(), rpc_operations.clone(), config.health.clone());
+    let readiness_checker = ReadinessChecker::new(db.clone(), rpc_operations.clone(), config.health.clone())
+        .with_verification_status(indexer_state.verification_status());
+    // One instance for every schema: the limit on snapshot loads protects the connection pool,
+    // which all schema versions share.
+    let subscription_snapshots =
+        SubscriptionSnapshots::new(config.max_concurrent_snapshots, config.snapshot_queue_timeout);
 
     let schemas = build_version_registry(
         db.clone(),
         logs_db.clone(),
         config.chain_id,
         network.clone(),
+        config.app_version.clone(),
         config.contract_addresses,
         expected_block_time,
         finality,
         config.gas_multiplier,
-        config.gas_fee_floors(),
+        config.gas_fee_policy(),
         indexer_state.clone(),
         transaction_executor.clone(),
         transaction_store.clone(),
         rpc_operations.clone(),
         readiness_checker.clone(),
+        subscription_snapshots.clone(),
         Some((config.max_query_depth, config.max_query_complexity)),
     );
 
@@ -331,16 +323,18 @@ pub async fn build_app(
         logs_db,
         config.chain_id,
         network,
+        config.app_version.clone(),
         config.contract_addresses,
         expected_block_time,
         finality,
         config.gas_multiplier,
-        config.gas_fee_floors(),
+        config.gas_fee_policy(),
         indexer_state,
         transaction_executor,
         transaction_store,
         rpc_operations.clone(),
         readiness_checker.clone(),
+        subscription_snapshots,
         None,
     ));
 
@@ -355,6 +349,7 @@ pub async fn build_app(
         db,
         rpc_operations,
         health_config: config.health,
+        app_version: config.app_version,
         readiness_checker,
         sse_keepalive: config.sse_keepalive,
     };
@@ -442,8 +437,9 @@ async fn graphql_handler(State(state): State<AppState>, headers: HeaderMap, Json
     // Always allow them so the GraphQL Playground can load the schema regardless of readiness.
     let is_introspection = is_introspection_query(&request.query, request.operation_name.as_deref());
 
-    // Check if the request is a subscription
-    let is_subscription = request.query.trim_start().starts_with("subscription");
+    // Route by the parsed, selected operation (not by the raw query text)
+    let selected = selected_operation_info(&request.query, request.operation_name.as_deref());
+    let is_subscription = selected.as_ref().is_some_and(|op| op.ty == OperationType::Subscription);
 
     // Check if the query should be allowed before readiness. Only allowed if it's a health subscription.
     let allows_pre_ready = selected_operation_is_health_subscription(&request.query, request.operation_name.as_deref());
@@ -461,13 +457,7 @@ async fn graphql_handler(State(state): State<AppState>, headers: HeaderMap, Json
     }
 
     // Determine request type label for metrics
-    let request_type = if is_subscription {
-        "subscription"
-    } else if request.query.trim_start().starts_with("mutation") {
-        "mutation"
-    } else {
-        "query"
-    };
+    let request_type = selected.as_ref().map_or("query", SelectedOperationInfo::request_type);
 
     // Track request count
     metrics::increment_request_count(request_type);
@@ -512,7 +502,7 @@ async fn graphql_handler(State(state): State<AppState>, headers: HeaderMap, Json
     // Handle subscription requests via SSE
     if accepts_sse && is_subscription {
         // Generate unique identifier for this SSE connection
-        let subscription_name = extract_subscription_name(&request.query);
+        let subscription_name = kebab_case_operation_name(selected.as_ref().and_then(|op| op.name.as_deref()));
         let connection_id = Uuid::new_v4();
         let identifier = format!("sub-{}-{}-keep-alive", subscription_name, connection_id);
 
@@ -597,108 +587,40 @@ async fn graphql_playground(State(state): State<AppState>) -> impl IntoResponse 
 }
 
 /// Liveness probe endpoint - minimal check that process is alive
-async fn healthz_handler() -> impl IntoResponse {
-    Json(HealthResponse {
+async fn healthz_handler(State(state): State<AppState>) -> impl IntoResponse {
+    Json(health_response(state.app_version))
+}
+
+fn health_response(version: String) -> HealthResponse {
+    HealthResponse {
         status: "healthy".to_string(),
-        version: env!("CARGO_PKG_VERSION"),
-    })
+        version,
+    }
 }
 
 /// Readiness probe endpoint - comprehensive check for service readiness
 async fn readyz_handler(State(state): State<AppState>) -> impl IntoResponse {
     // Perform an immediate out-of-band readiness check and update the cached state
-    state.readiness_checker.check_and_update().await;
+    let report = state.readiness_checker.check_and_update().await;
+    let (status, response) = readiness_http_response(report, &state.app_version);
 
-    let mut all_healthy = true;
-    let mut checks = ReadinessChecks {
-        database: CheckStatus {
-            status: "healthy".to_string(),
-            error: None,
-        },
-        rpc: RpcCheckStatus {
-            status: "healthy".to_string(),
-            block_number: None,
-            error: None,
-        },
-        indexer: IndexerCheckStatus {
-            status: "healthy".to_string(),
-            last_indexed_block: None,
-            lag: None,
-            error: None,
-        },
-    };
+    (status, Json(response)).into_response()
+}
 
-    // 1. Check database connectivity by querying chain_info
-    let db_result = ChainInfo::find().one(&state.db).await;
-    let indexed_block = match db_result {
-        Ok(Some(info)) => Some(info.last_indexed_block),
-        Ok(None) => {
-            // No chain info yet - indexer hasn't started
-            all_healthy = false;
-            checks.database = CheckStatus {
-                status: "unhealthy".to_string(),
-                error: Some("No chain info found - indexer may not have started".to_string()),
-            };
-            None
-        }
-        Err(e) => {
-            all_healthy = false;
-            checks.database = CheckStatus {
-                status: "unhealthy".to_string(),
-                error: Some(e.to_string()),
-            };
-            None
-        }
-    };
-
-    // 2. Check RPC connectivity and get current block
-    let rpc_block = match state.rpc_operations.get_block_number().await {
-        Ok(block) => {
-            checks.rpc.block_number = Some(block);
-            Some(block)
-        }
-        Err(e) => {
-            all_healthy = false;
-            checks.rpc = RpcCheckStatus {
-                status: "unhealthy".to_string(),
-                block_number: None,
-                error: Some(e.to_string()),
-            };
-            None
-        }
-    };
-
-    // 3. Check indexer lag
-    if let (Some(indexed), Some(rpc_block)) = (indexed_block, rpc_block) {
-        let indexed_u64 = u64::try_from(indexed).unwrap_or(0);
-        let lag = rpc_block.saturating_sub(indexed_u64);
-        checks.indexer.last_indexed_block = Some(indexed);
-        checks.indexer.lag = Some(lag);
-
-        if lag > state.health_config.max_indexer_lag {
-            all_healthy = false;
-            checks.indexer.status = "unhealthy".to_string();
-            checks.indexer.error = Some(format!(
-                "indexer lag exceeds threshold ({} > {} blocks)",
-                lag, state.health_config.max_indexer_lag
-            ));
-        }
-    } else if indexed_block.is_some() {
-        // We have indexed block but no RPC block - already marked RPC as unhealthy
-        checks.indexer.last_indexed_block = indexed_block;
-    }
-
-    let response = ReadinessResponse {
-        status: if all_healthy { "ready" } else { "not_ready" }.to_string(),
-        version: env!("CARGO_PKG_VERSION"),
-        checks,
-    };
-
-    if all_healthy {
-        (StatusCode::OK, Json(response)).into_response()
+/// Renders a readiness report as the `/readyz` HTTP response.
+fn readiness_http_response(report: ReadinessReport, app_version: &str) -> (StatusCode, ReadinessResponse) {
+    let is_ready = report.state == ReadinessState::Ready;
+    let status = if is_ready {
+        StatusCode::OK
     } else {
-        (StatusCode::SERVICE_UNAVAILABLE, Json(response)).into_response()
-    }
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    let response = ReadinessResponse {
+        status: if is_ready { "ready" } else { "not_ready" }.to_string(),
+        version: app_version.to_string(),
+        checks: report.checks,
+    };
+    (status, response)
 }
 
 #[cfg(test)]
@@ -712,6 +634,7 @@ mod tests {
     use tower::ServiceExt;
 
     use super::*;
+    use crate::readiness::{CheckStatus, IndexerCheckStatus, RpcCheckStatus};
 
     /// Helper to create a response with specific Content-Type header
     fn make_response(content_type: Option<&str>) -> Response<String> {
@@ -729,7 +652,7 @@ mod tests {
     fn test_health_response_serialization() {
         let response = HealthResponse {
             status: "healthy".to_string(),
-            version: "1.0.0",
+            version: "1.0.0".to_string(),
         };
         let json = serde_json::to_value(&response).unwrap();
         assert_eq!(json["status"], "healthy");
@@ -754,11 +677,15 @@ mod tests {
                 lag: Some(5),
                 error: None,
             },
+            verification: CheckStatus {
+                status: "healthy".to_string(),
+                error: None,
+            },
         };
 
         let response = ReadinessResponse {
             status: "ready".to_string(),
-            version: "1.0.0",
+            version: "1.0.0".to_string(),
             checks,
         };
 
@@ -789,11 +716,15 @@ mod tests {
                 lag: None,
                 error: None,
             },
+            verification: CheckStatus {
+                status: "healthy".to_string(),
+                error: None,
+            },
         };
 
         let response = ReadinessResponse {
             status: "not_ready".to_string(),
-            version: "1.0.0",
+            version: "1.0.0".to_string(),
             checks,
         };
 
@@ -821,11 +752,15 @@ mod tests {
                 lag: None,
                 error: None,
             },
+            verification: CheckStatus {
+                status: "healthy".to_string(),
+                error: None,
+            },
         };
 
         let response = ReadinessResponse {
             status: "not_ready".to_string(),
-            version: "1.0.0",
+            version: "1.0.0".to_string(),
             checks,
         };
 
@@ -854,11 +789,15 @@ mod tests {
                 lag: Some(45),
                 error: Some("indexer lag exceeds threshold (45 > 10 blocks)".to_string()),
             },
+            verification: CheckStatus {
+                status: "healthy".to_string(),
+                error: None,
+            },
         };
 
         let response = ReadinessResponse {
             status: "not_ready".to_string(),
-            version: "1.0.0",
+            version: "1.0.0".to_string(),
             checks,
         };
 
@@ -872,6 +811,41 @@ mod tests {
                 .unwrap()
                 .contains("exceeds threshold")
         );
+    }
+
+    #[test]
+    fn test_readiness_http_response_verification_failure_wins_over_zero_lag() {
+        let report = ReadinessReport {
+            state: ReadinessState::NotReady,
+            health_status: metrics::HEALTH_STATUS_VERIFICATION_FAILED,
+            checks: ReadinessChecks {
+                database: CheckStatus::healthy(),
+                rpc: RpcCheckStatus {
+                    status: "healthy".to_string(),
+                    block_number: Some(12340),
+                    error: None,
+                },
+                indexer: IndexerCheckStatus {
+                    status: "healthy".to_string(),
+                    last_indexed_block: Some(12340),
+                    lag: Some(0),
+                    error: None,
+                },
+                verification: CheckStatus::unhealthy("Post-finality verification found a mismatch"),
+            },
+        };
+
+        let (status, response) = readiness_http_response(report, "0.0.0-test");
+        let json = serde_json::to_value(&response).unwrap();
+
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(json["status"], "not_ready");
+        assert_eq!(json["checks"]["database"]["status"], "healthy");
+        assert_eq!(json["checks"]["rpc"]["status"], "healthy");
+        assert_eq!(json["checks"]["indexer"]["status"], "healthy");
+        assert_eq!(json["checks"]["indexer"]["lag"], 0);
+        assert_eq!(json["checks"]["verification"]["status"], "unhealthy");
+        assert!(json["checks"]["verification"]["error"].is_string());
     }
 
     #[test]
@@ -917,33 +891,13 @@ mod tests {
         assert!(!obj.contains_key("error"));
     }
 
-    // Test healthz handler directly
-    #[tokio::test]
-    async fn test_healthz_handler_returns_healthy() {
-        let response = healthz_handler().await;
-        let response = response.into_response();
-
-        assert_eq!(response.status(), StatusCode::OK);
-
-        // Extract and verify body
-        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
-        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    // The liveness response reports the version it is given (the bloklid version at runtime)
+    #[test]
+    fn test_health_response_reports_given_version() {
+        let json = serde_json::to_value(health_response("9.8.7".to_string())).unwrap();
 
         assert_eq!(json["status"], "healthy");
-        assert!(json["version"].is_string());
-    }
-
-    // Test that healthz handler uses correct CARGO_PKG_VERSION
-    #[tokio::test]
-    async fn test_healthz_handler_version() {
-        let response = healthz_handler().await;
-        let response = response.into_response();
-
-        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
-        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
-
-        // Version should match the package version
-        assert_eq!(json["version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(json["version"], "9.8.7");
     }
 
     #[test]
@@ -1026,61 +980,75 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_extract_named_subscription() {
-        assert_eq!(
-            extract_subscription_name("subscription SafeDeployed { address }"),
-            "safe-deployed"
-        );
-        assert_eq!(
-            extract_subscription_name("subscription ChannelUpdated { id }"),
-            "channel-updated"
-        );
+    fn info(query: &str, op: Option<&str>) -> Option<SelectedOperationInfo> {
+        selected_operation_info(query, op)
+    }
+
+    fn sub_name(query: &str, op: Option<&str>) -> String {
+        kebab_case_operation_name(info(query, op).and_then(|i| i.name).as_deref())
     }
 
     #[test]
-    fn test_extract_unnamed_subscription() {
+    fn test_subscription_name_named() {
+        assert_eq!(sub_name("subscription SafeDeployed { address }", None), "safe-deployed");
+        assert_eq!(sub_name("subscription ChannelUpdated { id }", None), "channel-updated");
         assert_eq!(
-            extract_subscription_name("subscription { safeDeployed { address } }"),
-            "unknown"
-        );
-    }
-
-    #[test]
-    fn test_extract_with_whitespace() {
-        assert_eq!(
-            extract_subscription_name("  subscription   SafeDeployed   {  address  }  "),
-            "safe-deployed"
-        );
-    }
-
-    #[test]
-    fn test_extract_non_subscription() {
-        assert_eq!(extract_subscription_name("query { accounts { id } }"), "unknown");
-    }
-
-    #[test]
-    fn test_extract_subscription_transaction_updated() {
-        assert_eq!(
-            extract_subscription_name("subscription TransactionUpdated { id status }"),
+            sub_name("subscription TransactionUpdated { id status }", None),
             "transaction-updated"
         );
-    }
-
-    #[test]
-    fn test_extract_subscription_ticket_params_updated() {
         assert_eq!(
-            extract_subscription_name("subscription TicketParamsUpdated { price winningProbability }"),
+            sub_name("subscription TicketParamsUpdated { price winningProbability }", None),
             "ticket-params-updated"
         );
     }
 
     #[test]
-    fn test_extract_subscription_with_variables() {
+    fn test_subscription_name_unnamed() {
+        assert_eq!(sub_name("subscription { safeDeployed { address } }", None), "unknown");
+    }
+
+    #[test]
+    fn test_subscription_name_with_whitespace_and_variables() {
         assert_eq!(
-            extract_subscription_name("subscription SafeDeployed($id: ID!) { address }"),
+            sub_name("  subscription   SafeDeployed   {  address  }  ", None),
             "safe-deployed"
         );
+        assert_eq!(
+            sub_name("subscription SafeDeployed($id: ID!) { address }", None),
+            "safe-deployed"
+        );
+    }
+
+    #[test]
+    fn test_selected_operation_leading_comment() {
+        let op = info("# a comment\nsubscription SafeDeployed { address }", None).expect("parses");
+        assert_eq!(op.ty, OperationType::Subscription);
+        assert_eq!(op.name.as_deref(), Some("SafeDeployed"));
+    }
+
+    #[test]
+    fn test_selected_operation_by_operation_name() {
+        let query = "query Q { a } subscription ChannelUpdated { b }";
+        let op = info(query, Some("ChannelUpdated")).expect("parses");
+        assert_eq!(op.request_type(), "subscription");
+        assert_eq!(op.name.as_deref(), Some("ChannelUpdated"));
+        assert_eq!(info(query, Some("Q")).expect("parses").request_type(), "query");
+        assert!(info(query, None).is_none());
+    }
+
+    #[test]
+    fn test_selected_operation_word_in_comment_or_string_is_query() {
+        let op = info("# subscription\nquery { a(x: \"subscription\") }", None).expect("parses");
+        assert_eq!(op.request_type(), "query");
+    }
+
+    #[test]
+    fn test_selected_operation_mutation_and_invalid() {
+        assert_eq!(
+            info("mutation M { a }", None).expect("parses").request_type(),
+            "mutation"
+        );
+        assert!(info("subscription {", None).is_none());
     }
 
     #[cfg(feature = "telemetry")]

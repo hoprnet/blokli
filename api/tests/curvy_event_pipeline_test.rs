@@ -8,7 +8,9 @@
 use std::{error::Error, future::Future, time::Duration};
 
 use async_graphql::{EmptyMutation, Schema};
-use blokli_api::{query::QueryRoot, schema::GasMultiplier, subscription::SubscriptionRoot};
+use blokli_api::{
+    query::QueryRoot, schema::GasMultiplier, snapshot::SubscriptionSnapshots, subscription::SubscriptionRoot,
+};
 use blokli_chain_indexer::{IndexerState, handlers::ContractEventHandlers, traits::ChainLogHandler};
 use blokli_chain_rpc::{
     Log,
@@ -263,15 +265,9 @@ async fn test_curvy_events_are_indexed_and_streamed() -> anyhow::Result<()> {
         .data(db.conn(TargetDb::Index).clone())
         .data(indexer_state.clone())
         .data(GasMultiplier(1.0))
+        .data(SubscriptionSnapshots::default())
         .finish();
-    let handlers = ContractEventHandlers::new(
-        contract_addresses,
-        db.clone(),
-        rpc_operations,
-        indexer_state,
-        true,
-        true,
-    );
+    let handlers = ContractEventHandlers::new(contract_addresses, db.clone(), rpc_operations, indexer_state, true);
 
     let pending_logs = logs_with_signature(&chain_logs, PendingNotes::SIGNATURE_HASH);
     anyhow::ensure!(
@@ -331,13 +327,12 @@ async fn test_curvy_events_are_indexed_and_streamed() -> anyhow::Result<()> {
         .noteIds
         .iter()
         .enumerate()
-        .filter_map(|(item_index, note_id)| {
-            (*note_id != U256::ZERO).then(|| {
-                json!({
-                    "batchIndex": hex32(committed_notes_event.batchIndex),
-                    "noteId": hex32(*note_id),
-                    "position": event_position(&Log::from(committed_notes_log.clone()), item_index),
-                })
+        .filter(|(_, note_id)| **note_id != U256::ZERO)
+        .map(|(item_index, note_id)| {
+            json!({
+                "batchIndex": hex32(committed_notes_event.batchIndex),
+                "noteId": hex32(*note_id),
+                "position": event_position(&Log::from(committed_notes_log.clone()), item_index),
             })
         })
         .collect::<Vec<_>>();
@@ -373,13 +368,12 @@ async fn test_curvy_events_are_indexed_and_streamed() -> anyhow::Result<()> {
         .nullifiers
         .iter()
         .enumerate()
-        .filter_map(|(item_index, nullifier)| {
-            (*nullifier != U256::ZERO).then(|| {
-                json!({
-                    "batchIndex": hex32(committed_nullifiers_event.batchIndex),
-                    "nullifier": hex32(*nullifier),
-                    "position": event_position(&Log::from(committed_nullifiers_log.clone()), item_index),
-                })
+        .filter(|(_, nullifier)| **nullifier != U256::ZERO)
+        .map(|(item_index, nullifier)| {
+            json!({
+                "batchIndex": hex32(committed_nullifiers_event.batchIndex),
+                "nullifier": hex32(*nullifier),
+                "position": event_position(&Log::from(committed_nullifiers_log.clone()), item_index),
             })
         })
         .collect::<Vec<_>>();

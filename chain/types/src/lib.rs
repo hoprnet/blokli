@@ -86,7 +86,7 @@ pub struct ChainConfig {
     pub chain_id: u64,
     /// Transaction polling interval in milliseconds
     pub tx_polling_interval: u64,
-    /// Number of confirmations required (finality)
+    /// Network confirmation count for transaction receipts and the default indexing depth
     pub confirmations: u16,
     /// Maximum block range ceiling for adaptive RPC log queries
     pub max_block_range: u32,
@@ -99,7 +99,8 @@ pub struct ChainConfig {
     /// network: the current deployment's start block and, when historical StakeFactory
     /// releases are configured, their deployment start blocks as well.
     pub indexer_start_block_number: u32,
-    /// Maximum RPC requests per second (None = default, Some(0) = unlimited)
+    /// Hard cap on RPC requests per second, enforced by a token bucket on the shared RPC client
+    /// (None = default of 100, Some(0) = unlimited). Retries count towards the cap.
     pub max_requests_per_sec: Option<u32>,
     /// Expected block time in seconds (network-specific, affects indexer polling frequency)
     pub expected_block_time: u64,

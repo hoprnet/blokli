@@ -1,6 +1,6 @@
 //! GraphQL query root and resolver implementations
 
-use std::{collections::HashMap, future::Future, sync::Arc};
+use std::{collections::HashMap, future::Future, sync::Arc, time::Duration};
 
 use async_graphql::{Context, ID, Object, Result, SimpleObject, Union};
 use blokli_api_types::{
@@ -8,22 +8,30 @@ use blokli_api_types::{
     ChannelsList, ChannelsResult, ContractAddressMap, CountResult, CurvyAddress, CurvyAggregatorFees,
     CurvyAggregatorState, CurvyBooleanValue, CurvyCommittedNotes, CurvyCommittedNullifiers, CurvyEventCursor,
     CurvyGasFees, CurvyNoteStatus, CurvyPendingNotes, CurvyShardRootPage, CurvySyncCheckpoint, CurvySyncNotePage,
-    CurvySyncNullifierPage, CurvyVaultFees, CurvyVaultToken, CurvyVaultTokenCount, Hex32, HoprBalance,
+    CurvySyncNullifierPage, CurvyVaultFees, CurvyVaultToken, CurvyVaultTokenCount, FcrStatus, Hex32, HoprBalance,
     InvalidAddressError, MissingFilterError, ModuleAddress, NativeBalance, QueryFailedError, RedeemedStats,
     RedeemedStatsFilter, Safe, SafeHoprAllowance, SafeSelectorInput, SafesBalance, SafesBalanceResult,
     ServiceRegistryConfigResult, ServiceTypesList, ServiceTypesResult, ServicesList, ServicesResult, Token,
     TokenValueString, TransactionCount, UInt64, UInt256,
 };
-use blokli_chain_api::transaction_store::TransactionStore;
+use blokli_chain_api::{
+    fee_recommendation::{GasFeePolicy, fees_from_fee_history, scale_wei_by_multiplier},
+    transaction_store::TransactionStore,
+};
 use blokli_chain_indexer::IndexerState;
-use blokli_chain_rpc::{HoprIndexerRpcOperations, HoprRpcOperations, rpc::RpcOperations};
+use blokli_chain_rpc::{
+    FeeHistorySnapshot, HoprIndexerRpcOperations, HoprRpcOperations, rpc::RpcOperations,
+    tip::ConfirmationMode as ChainConfirmationMode,
+};
 use blokli_chain_types::ContractAddresses;
 use blokli_db_entity::{
     account, chain_info,
     chain_info::Entity as ChainInfoEntity,
     conversions::{
-        account_aggregation::fetch_accounts_with_filters,
-        channel_aggregation::{fetch_channel_stats as fetch_channel_stats_db, fetch_channels_with_state},
+        account_aggregation::{AggregatedAccount, fetch_accounts_with_filters},
+        channel_aggregation::{
+            AggregatedChannel, fetch_channel_stats as fetch_channel_stats_db, fetch_channels_with_state,
+        },
         node_safe_registration::fetch_registered_nodes_for_safes,
         redemptions_aggregation::fetch_aggregated_redeemed_stats,
         safe_aggregation::{
@@ -53,13 +61,15 @@ use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, PaginatorTrait, Quer
 use tracing::warn;
 
 use crate::{
+    cache::{ChannelStatsCache, ChannelStatsKey, FeeEstimateCache},
     conversions::{
-        service_entry_from_aggregate, service_registry_config_from_model, service_type_from_aggregate,
-        transaction_from_record,
+        convert_confirmation_mode, convert_fcr_status, service_entry_from_aggregate,
+        service_registry_config_from_model, service_type_from_aggregate, transaction_from_record,
     },
     curvy, errors,
+    loader::{AccountsByChainKeyLoader, ChannelsBySafeLoader},
     mutation::TransactionResult,
-    schema::{GasFeeFloors, RpcOperationsContext},
+    schema::{ChainTipTrackerContext, RpcOperationsContext},
     validation::{parse_service_type, validate_eth_address},
 };
 
@@ -252,7 +262,8 @@ pub enum CurvyPortalRegisteredResult {
 /// Response for the legacy `compatibility` query.
 #[derive(SimpleObject)]
 pub struct Compatibility {
-    /// Server version (semver).
+    /// Version of the blokli-api crate, i.e. the API/schema version (semver). Not the bloklid version; see the
+    /// `version` query for that.
     pub api_version: String,
     /// Semver range of compatible client versions. Always `"*"` — any client is accepted.
     pub supported_client_versions: String,
@@ -304,64 +315,116 @@ fn parse_optional_eth_address(address: &Option<String>) -> Result<Option<Address
     address.as_ref().map(|addr| parse_eth_address(addr.clone())).transpose()
 }
 
-fn scale_wei_by_multiplier(value: u128, multiplier: f64) -> u128 {
-    let mut multiplier_string = format!("{multiplier:.12}");
-    while multiplier_string.ends_with('0') {
-        multiplier_string.pop();
+/// Await a snapshot fetch and warn when its base fee exceeds the configured ceiling.
+///
+/// Only runs on a cache miss, so the warning is logged once per cache refresh rather than once per request.
+async fn warn_if_ceiling_below_base_fee<F>(
+    fetch: F,
+    gas_multiplier: f64,
+    policy: GasFeePolicy,
+) -> Result<FeeHistorySnapshot, String>
+where
+    F: Future<Output = Result<FeeHistorySnapshot, String>>,
+{
+    let result = fetch.await;
+    if let Ok(snapshot) = &result {
+        let base_fee = scale_wei_by_multiplier(snapshot.next_base_fee_per_gas, gas_multiplier);
+        if policy.max_max_fee_per_gas < base_fee {
+            warn!(
+                base_fee,
+                max_max_fee_per_gas = policy.max_max_fee_per_gas,
+                "api.max_max_fee_per_gas is below the next-block base fee, chain_info omits the EIP-1559 fees"
+            );
+        }
     }
-    if multiplier_string.ends_with('.') {
-        multiplier_string.pop();
+    result
+}
+
+/// Raw fee data sources behind `chainInfo`.
+trait FeeSource {
+    /// Legacy gas price (`eth_gasPrice`).
+    async fn gas_price(&self) -> Result<u128, String>;
+    /// Preferred snapshot from `eth_feeHistory`.
+    async fn fee_history_snapshot(&self) -> Result<FeeHistorySnapshot, String>;
+    /// Snapshot that does not depend on `eth_feeHistory`.
+    async fn node_fee_snapshot(&self) -> Result<FeeHistorySnapshot, String>;
+}
+
+struct RpcFeeSource<'a>(&'a RpcOperations<blokli_chain_rpc::ReqwestClient>);
+
+impl FeeSource for RpcFeeSource<'_> {
+    async fn gas_price(&self) -> Result<u128, String> {
+        HoprRpcOperations::get_gas_price(self.0)
+            .await
+            .map_err(|e| e.to_string())
     }
 
-    let (whole_part, fractional_part) = match multiplier_string.split_once('.') {
-        Some(parts) => parts,
-        None => (multiplier_string.as_str(), ""),
-    };
+    async fn fee_history_snapshot(&self) -> Result<FeeHistorySnapshot, String> {
+        HoprRpcOperations::get_fee_history_snapshot(self.0)
+            .await
+            .map_err(|e| e.to_string())
+    }
 
-    let whole = match whole_part.parse::<u128>() {
-        Ok(parsed) => parsed,
-        Err(_) => return u128::MAX,
-    };
+    async fn node_fee_snapshot(&self) -> Result<FeeHistorySnapshot, String> {
+        HoprRpcOperations::get_node_fee_snapshot(self.0)
+            .await
+            .map_err(|e| e.to_string())
+    }
+}
 
-    let fractional = if fractional_part.is_empty() {
-        0
-    } else {
-        match fractional_part.parse::<u128>() {
-            Ok(parsed) => parsed,
-            Err(_) => return u128::MAX,
+/// Resolve the `(gasPrice, (maxFeePerGas, maxPriorityFeePerGas))` strings exposed by `chainInfo`.
+///
+/// The gas price and the fee history snapshot are fetched concurrently. The independent node snapshot is only
+/// requested when the fee history fails, so a slow fallback never delays a healthy response. Each source is cached
+/// for one TTL, failures included. The fees are `None` when no source produced a snapshot.
+async fn resolve_chain_info_fees<S: FeeSource>(
+    source: &S,
+    cache: &FeeEstimateCache,
+    gas_multiplier: f64,
+    policy: GasFeePolicy,
+) -> (Option<String>, Option<(String, String)>) {
+    let (gas_price_result, fee_history_result) = tokio::join!(
+        cache.gas_price(source.gas_price()),
+        cache.fee_history(source.fee_history_snapshot())
+    );
+
+    let gas_price = match gas_price_result {
+        Ok(gas_price) => Some(gas_price.to_string()),
+        Err(error) => {
+            warn!(%error, "failed to fetch gas price estimate for chain_info");
+            None
         }
     };
 
-    let mut denominator = 1u128;
-    for _ in 0..fractional_part.len() {
-        denominator = denominator.saturating_mul(10);
-    }
-
-    let numerator = match whole
-        .checked_mul(denominator)
-        .and_then(|scaled_whole| scaled_whole.checked_add(fractional))
-    {
-        Some(parsed) => parsed,
-        None => return u128::MAX,
+    let snapshot = match fee_history_result {
+        Ok(snapshot) => Some(snapshot),
+        Err(history_error) => match cache
+            .node_fee_snapshot(warn_if_ceiling_below_base_fee(
+                source.node_fee_snapshot(),
+                gas_multiplier,
+                policy,
+            ))
+            .await
+        {
+            Ok(snapshot) => {
+                warn!(error = %history_error, "failed to fetch fee history for chain_info, using the node fee estimate");
+                Some(snapshot)
+            }
+            Err(node_error) => {
+                warn!(
+                    fee_history_error = %history_error,
+                    node_error = %node_error,
+                    "failed to fetch fee estimates for chain_info"
+                );
+                None
+            }
+        },
     };
 
-    value
-        .saturating_mul(numerator)
-        .saturating_add(denominator.saturating_sub(1))
-        / denominator
-}
-
-/// Raise `(max_fee_per_gas, max_priority_fee_per_gas)` to the configured floors.
-///
-/// The estimate's headroom for base fee growth (`max_fee - priority_fee`) is kept on top of
-/// the raised priority fee, so lifting the priority fee never eats into it.
-fn apply_gas_fee_floors(max_fee_per_gas: u128, max_priority_fee_per_gas: u128, floors: GasFeeFloors) -> (u128, u128) {
-    let base_fee_headroom = max_fee_per_gas.saturating_sub(max_priority_fee_per_gas);
-    let priority_fee = max_priority_fee_per_gas.max(floors.min_priority_fee_per_gas);
-    let max_fee = priority_fee
-        .saturating_add(base_fee_headroom)
-        .max(floors.min_max_fee_per_gas);
-    (max_fee, priority_fee)
+    let fees = snapshot
+        .and_then(|snapshot| fees_from_fee_history(snapshot, gas_multiplier, policy))
+        .map(|(max_fee, priority_fee)| (max_fee.to_string(), priority_fee.to_string()));
+    (gas_price, fees)
 }
 
 fn safe_from_current_row(
@@ -525,6 +588,57 @@ fn parse_node_filter(node: Option<&str>) -> std::result::Result<Option<Address>,
     .transpose()
 }
 
+/// Converts an aggregated database account to the GraphQL account type.
+fn account_from_aggregate(aggregate: AggregatedAccount) -> Account {
+    Account {
+        keyid: aggregate.keyid,
+        chain_key: aggregate.chain_key,
+        packet_key: aggregate.packet_key,
+        safe_address: aggregate.safe_address,
+        multi_addresses: aggregate.multi_addresses,
+    }
+}
+
+/// Loads the accounts of one chain key through the batch loader.
+///
+/// The chain key must have passed `validate_eth_address`.
+async fn load_accounts_by_chain_key(
+    ctx: &Context<'_>,
+    chain_key: &str,
+) -> std::result::Result<Vec<Account>, QueryFailedError> {
+    let loader = ctx
+        .data::<AccountsByChainKeyLoader>()
+        .map_err(|error| errors::context_error("AccountsByChainKeyLoader", error))?;
+    let address = Address::from_hex(chain_key)
+        .map_err(|e| errors::invalid_address_query_failed(errors::messages::invalid_address(chain_key, e)))?;
+
+    let accounts = loader
+        .load_one(address)
+        .await
+        .map_err(|error| errors::query_failed("fetch accounts", error))?
+        .unwrap_or_default();
+
+    Ok(accounts.into_iter().map(account_from_aggregate).collect())
+}
+
+/// Loads the channels of one safe through the batch loader.
+async fn load_channels_by_safe(
+    ctx: &Context<'_>,
+    safe_address: Address,
+) -> std::result::Result<Vec<AggregatedChannel>, QueryFailedError> {
+    let loader = ctx
+        .data::<ChannelsBySafeLoader>()
+        .map_err(|error| errors::context_error("ChannelsBySafeLoader", error))?;
+
+    let channels = loader
+        .load_one(safe_address)
+        .await
+        .map_err(|error| errors::query_failed("fetch channels", error))?
+        .unwrap_or_default();
+
+    Ok(channels)
+}
+
 /// Root query type providing read-only access to indexed blockchain data
 #[derive(Default)]
 pub struct QueryRoot;
@@ -649,10 +763,7 @@ impl QueryRoot {
             let indexer_state = ctx
                 .data::<IndexerState>()
                 .map_err(|error| errors::context_error("IndexerState", error))?;
-            let checkpoint_model = {
-                let _lock = indexer_state.acquire_watermark_lock().await;
-                curvy::load_checkpoint(db, block_hash.as_ref()).await?
-            };
+            let checkpoint_model = curvy::load_checkpoint_synchronized(indexer_state, db, block_hash.as_ref()).await?;
             curvy::sync_checkpoint(checkpoint_model)
         }
         .await;
@@ -678,10 +789,7 @@ impl QueryRoot {
             let indexer_state = ctx
                 .data::<IndexerState>()
                 .map_err(|error| errors::context_error("IndexerState", error))?;
-            let checkpoint_model = {
-                let _lock = indexer_state.acquire_watermark_lock().await;
-                curvy::load_checkpoint(db, Some(&checkpoint)).await?
-            };
+            let checkpoint_model = curvy::load_checkpoint_synchronized(indexer_state, db, Some(&checkpoint)).await?;
             let start = curvy::dense_start(from_index)?;
             let total = checkpoint_model.leaf_count;
             curvy::validate_page_start(start, total)?;
@@ -769,10 +877,7 @@ impl QueryRoot {
             let indexer_state = ctx
                 .data::<IndexerState>()
                 .map_err(|error| errors::context_error("IndexerState", error))?;
-            let checkpoint_model = {
-                let _lock = indexer_state.acquire_watermark_lock().await;
-                curvy::load_checkpoint(db, Some(&checkpoint)).await?
-            };
+            let checkpoint_model = curvy::load_checkpoint_synchronized(indexer_state, db, Some(&checkpoint)).await?;
             let start = curvy::dense_start(from_index)?;
             let total = checkpoint_model.nullifier_count;
             curvy::validate_page_start(start, total)?;
@@ -827,10 +932,7 @@ impl QueryRoot {
             let indexer_state = ctx
                 .data::<IndexerState>()
                 .map_err(|error| errors::context_error("IndexerState", error))?;
-            let checkpoint_model = {
-                let _lock = indexer_state.acquire_watermark_lock().await;
-                curvy::load_checkpoint(db, Some(&checkpoint)).await?
-            };
+            let checkpoint_model = curvy::load_checkpoint_synchronized(indexer_state, db, Some(&checkpoint)).await?;
             let start = curvy::dense_start(from_index)?;
             let total = checkpoint_model.shard_count;
             curvy::validate_page_start(start, total)?;
@@ -1265,6 +1367,15 @@ impl QueryRoot {
             }
         };
 
+        // A lookup by chain key alone goes through the batch loader, which serves all such lookups
+        // made at the same moment with one pair of statements.
+        if let (Some(ck), None, None) = (&chain_key, keyid, &packet_key) {
+            return match load_accounts_by_chain_key(ctx, ck).await {
+                Ok(accounts) => AccountsResult::Accounts(AccountsList { accounts }),
+                Err(error) => AccountsResult::QueryFailed(error),
+            };
+        }
+
         // Fetch accounts with optional filters using optimized batch loading (4 queries)
         let aggregated_accounts = match fetch_accounts_with_filters(db, keyid, packet_key, chain_key).await {
             Ok(accounts) => accounts,
@@ -1274,16 +1385,7 @@ impl QueryRoot {
         };
 
         // Convert to GraphQL Account type
-        let accounts = aggregated_accounts
-            .into_iter()
-            .map(|agg| Account {
-                keyid: agg.keyid,
-                chain_key: agg.chain_key,
-                packet_key: agg.packet_key,
-                safe_address: agg.safe_address,
-                multi_addresses: agg.multi_addresses,
-            })
-            .collect();
+        let accounts = aggregated_accounts.into_iter().map(account_from_aggregate).collect();
 
         AccountsResult::Accounts(AccountsList { accounts })
     }
@@ -1803,15 +1905,52 @@ impl QueryRoot {
 
         let status_i16: Option<i16> = status.map(|s| s.into());
 
-        let stats = match fetch_channel_stats_db(
-            db,
+        // Read the reorganization epoch before the indexed block and the aggregate: a reorganization can rewrite
+        // channel rows while leaving the indexed block unchanged, so the epoch has to be part of what identifies
+        // the state the result was computed for.
+        let reorg_epoch = ctx
+            .data_opt::<IndexerState>()
+            .map(IndexerState::reorg_epoch)
+            .unwrap_or(0);
+
+        // Read the indexed block before the aggregate: the indexer advances it after committing a block's channel
+        // writes, so a result computed afterwards is at least as new as the block it is stored under.
+        let last_indexed_block = match chain_info::Entity::find_by_id(1).one(db).await {
+            Ok(Some(info)) => info.last_indexed_block,
+            Ok(None) => {
+                return ChannelStatsResult::QueryFailed(errors::not_found("chain info", "database"));
+            }
+            Err(e) => {
+                return ChannelStatsResult::QueryFailed(errors::query_failed("fetch chain info", e));
+            }
+        };
+
+        let cache = ctx.data_opt::<ChannelStatsCache>().cloned().unwrap_or_default();
+        let key = ChannelStatsKey {
+            block: last_indexed_block,
+            reorg_epoch,
             source_key_id,
             destination_key_id,
-            concrete_channel_id,
-            status_i16,
-            parsed_safe_address,
-        )
-        .await
+            concrete_channel_id: concrete_channel_id
+                .as_deref()
+                .map(|id| id.strip_prefix("0x").unwrap_or(id).to_string()),
+            status: status_i16,
+            safe_address: parsed_safe_address.map(|addr| addr.as_ref().to_vec()),
+        };
+
+        let stats = match cache
+            .get_or_fetch(
+                key,
+                fetch_channel_stats_db(
+                    db,
+                    source_key_id,
+                    destination_key_id,
+                    concrete_channel_id,
+                    status_i16,
+                    parsed_safe_address,
+                ),
+            )
+            .await
         {
             Ok(s) => s,
             Err(e) => {
@@ -1886,19 +2025,33 @@ impl QueryRoot {
         // Convert GraphQL ChannelStatus to database i16 representation if status filter is provided
         let status_i16: Option<i16> = status.map(|s| s.into());
 
-        let aggregated_channels = match fetch_channels_with_state(
-            db,
-            source_key_id,
-            destination_key_id,
-            concrete_channel_id,
-            status_i16,
-            parsed_safe_address,
-        )
-        .await
-        {
-            Ok(channels) => channels,
-            Err(e) => {
-                return ChannelsResult::QueryFailed(errors::query_failed("fetch channels", e));
+        // A lookup by safe address alone goes through the batch loader, which serves all such
+        // lookups made at the same moment with one pair of statements.
+        let safe_address_only = source_key_id.is_none()
+            && destination_key_id.is_none()
+            && concrete_channel_id.is_none()
+            && status.is_none();
+
+        let aggregated_channels = if let (Some(safe), true) = (parsed_safe_address, safe_address_only) {
+            match load_channels_by_safe(ctx, safe).await {
+                Ok(channels) => channels,
+                Err(error) => return ChannelsResult::QueryFailed(error),
+            }
+        } else {
+            match fetch_channels_with_state(
+                db,
+                source_key_id,
+                destination_key_id,
+                concrete_channel_id,
+                status_i16,
+                parsed_safe_address,
+            )
+            .await
+            {
+                Ok(channels) => channels,
+                Err(e) => {
+                    return ChannelsResult::QueryFailed(errors::query_failed("fetch channels", e));
+                }
             }
         };
 
@@ -2493,11 +2646,19 @@ impl QueryRoot {
     /// The returned `ChainInfo` contains the last indexed block number, the configured chain ID
     /// and network name, human-readable token values for ticket price and key binding fee,
     /// live gas fee estimates from RPC (`gasPrice`, `maxFeePerGas`, `maxPriorityFeePerGas`) in wei,
-    /// where `maxFeePerGas` and `maxPriorityFeePerGas` are scaled by `api.gas_multiplier` and then
-    /// raised to `api.min_max_fee_per_gas` and `api.min_priority_fee_per_gas`,
-    /// minimum incoming ticket winning probability, optional 32-byte domain separator hashes
-    /// for channels/ledger/safe registry as `Hex32`, a map of contract addresses, and an optional
-    /// channel closure grace period in seconds.
+    /// where `maxPriorityFeePerGas` is the scaled recent median tip from `eth_feeHistory` clamped to
+    /// `api.min_priority_fee_per_gas` and `api.max_priority_fee_per_gas`, and `maxFeePerGas` is that tip plus
+    /// the scaled next-block base fee times `api.base_fee_headroom_factor`, raised to `api.min_max_fee_per_gas`
+    /// and capped at `api.max_max_fee_per_gas`.
+    /// When `eth_feeHistory` is unavailable, the latest block's base fee and the node's tip estimate
+    /// (`eth_maxPriorityFeePerGas`, or `eth_gasPrice` minus the base fee) take its place, with the same formulas
+    /// and bounds.
+    /// When `api.max_max_fee_per_gas` is below the scaled next-block base fee, the capped max fee could not be
+    /// included in the next block, so `maxFeePerGas` and `maxPriorityFeePerGas` are null instead.
+    /// The `ChainInfo` also contains the minimum incoming ticket winning probability, optional
+    /// 32-byte domain separator hashes for channels/ledger/safe registry as `Hex32`, and a map of
+    /// contract addresses. It also contains a channel closure grace period in seconds, the
+    /// configured confirmation rule, and the live health of the Fast Confirmation Rule.
     ///
     /// # Examples
     ///
@@ -2546,6 +2707,13 @@ impl QueryRoot {
                 return ChainInfoResult::QueryFailed(errors::context_error("finality", format!("{:?}", e)));
             }
         };
+        let tracker = ctx.data_opt::<ChainTipTrackerContext>();
+        let confirmation_mode = convert_confirmation_mode(
+            tracker.map_or(ChainConfirmationMode::Depth, |tracker| tracker.0.confirmation_mode()),
+        );
+        let fcr_status = tracker
+            .and_then(|tracker| tracker.0.current())
+            .map_or(FcrStatus::Unavailable, |tip| convert_fcr_status(tip.fcr));
         let gas_multiplier = match ctx.data::<crate::schema::GasMultiplier>() {
             Ok(multiplier) => multiplier.0,
             Err(e) => {
@@ -2553,7 +2721,7 @@ impl QueryRoot {
             }
         };
         // Absent in schemas built without floors, such as some tests: no floor applies then.
-        let gas_fee_floors = ctx.data_opt::<GasFeeFloors>().copied().unwrap_or_default();
+        let gas_fee_policy = ctx.data_opt::<GasFeePolicy>().copied().unwrap_or_default();
 
         // Fetch chain_info from database (assuming single row with id=1)
         let chain_info = match chain_info::Entity::find_by_id(1).one(db).await {
@@ -2605,33 +2773,17 @@ impl QueryRoot {
         let mut max_priority_fee_per_gas: Option<String> = None;
 
         if let Ok(rpc) = ctx.data::<Arc<RpcOperations<blokli_chain_rpc::ReqwestClient>>>() {
-            let (gas_price_result, eip1559_result) = tokio::join!(
-                HoprRpcOperations::get_gas_price(&**rpc),
-                HoprRpcOperations::estimate_eip1559_fees(&**rpc)
-            );
-
-            match gas_price_result {
-                Ok(estimated_gas_price) => {
-                    gas_price = Some(estimated_gas_price.to_string());
-                }
-                Err(e) => {
-                    warn!(error = %e, "failed to fetch gas price estimate for chain_info");
-                }
-            }
-
-            match eip1559_result {
-                Ok(fees) => {
-                    let (max_fee, priority_fee) = apply_gas_fee_floors(
-                        scale_wei_by_multiplier(fees.max_fee_per_gas, gas_multiplier),
-                        scale_wei_by_multiplier(fees.max_priority_fee_per_gas, gas_multiplier),
-                        gas_fee_floors,
-                    );
-                    max_fee_per_gas = Some(max_fee.to_string());
-                    max_priority_fee_per_gas = Some(priority_fee.to_string());
-                }
-                Err(e) => {
-                    warn!(error = %e, "failed to fetch eip1559 fee estimate for chain_info");
-                }
+            // Fee estimates are cached for about one block; multiplier and floors are applied below, per request.
+            let fee_cache = ctx
+                .data_opt::<FeeEstimateCache>()
+                .cloned()
+                .unwrap_or_else(|| FeeEstimateCache::new(Duration::from_secs(expected_block_time.0)));
+            let (resolved_gas_price, fees) =
+                resolve_chain_info_fees(&RpcFeeSource(rpc), &fee_cache, gas_multiplier, gas_fee_policy).await;
+            gas_price = resolved_gas_price;
+            if let Some((max_fee, priority_fee)) = fees {
+                max_fee_per_gas = Some(max_fee);
+                max_priority_fee_per_gas = Some(priority_fee);
             }
         }
 
@@ -2713,6 +2865,8 @@ impl QueryRoot {
             channel_closure_grace_period,
             expected_block_time: UInt64(expected_block_time.0),
             finality: UInt64(finality.0 as u64),
+            confirmation_mode,
+            fcr_status,
         }))
     }
 
@@ -2885,11 +3039,14 @@ impl QueryRoot {
         })
     }
 
-    /// API version information
+    /// Service version
     ///
-    /// Returns the current version of the blokli-api package
-    async fn version(&self) -> &str {
-        env!("CARGO_PKG_VERSION")
+    /// Returns the version of the running bloklid service. This is not the API/schema version, which is
+    /// reported by `compatibility.apiVersion`.
+    async fn version(&self, ctx: &Context<'_>) -> String {
+        ctx.data_opt::<crate::schema::AppVersion>()
+            .map(|v| v.0.clone())
+            .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string())
     }
 
     /// Retrieve transaction status by ID
@@ -2931,39 +3088,35 @@ mod tests {
 
     use anyhow::anyhow;
     use async_graphql::Schema;
+    use blokli_chain_rpc::FeeHistorySnapshot;
     use blokli_chain_types::ContractAddresses;
     use blokli_db::{
-        BlokliDbGeneralModelOperations, TargetDb,
-        db::BlokliDb,
+        BlokliDbGeneralModelOperations, TargetDb, db::BlokliDb,
         node_safe_registrations::BlokliDbNodeSafeRegistrationOperations,
-        safe_contracts::BlokliDbSafeContractOperations,
-        safe_history::{BlokliDbSafeHistoryOperations, SafeActivityKind},
+        safe_contracts::BlokliDbSafeContractOperations, safe_history::BlokliDbSafeHistoryOperations,
     };
     use blokli_db_entity::conversions::safe_aggregation::{
         CurrentSafe, fetch_safe_addresses, fetch_safe_threshold_by_address, fetch_safes_by_chain_key,
         fetch_safes_by_owner,
     };
-    use hopr_types::{
-        crypto::types::Hash,
-        primitive::{prelude::Address, traits::ToHex},
-    };
+    use hopr_types::primitive::{prelude::Address, traits::ToHex};
+    use insta::assert_yaml_snapshot;
+    use rstest::rstest;
 
     use super::{
-        QueryRoot, RPC_FANOUT_CONCURRENCY, SAFES_BALANCE_MAX_SAFES, apply_gas_fee_floors, check_safes_balance_cap,
-        collect_with_bounded_concurrency, owners_for_safe, safe_from_current_row, scale_wei_by_multiplier,
+        FeeSource, QueryRoot, RPC_FANOUT_CONCURRENCY, SAFES_BALANCE_MAX_SAFES, check_safes_balance_cap,
+        collect_with_bounded_concurrency, fees_from_fee_history, owners_for_safe, resolve_chain_info_fees,
+        safe_from_current_row, scale_wei_by_multiplier,
     };
     use crate::{
+        cache::FeeEstimateCache,
         curvy::{validate_dense_page, validate_page_start},
         errors,
-        schema::{ChainId, GasFeeFloors, GasMultiplier, NetworkName},
+        schema::{ChainId, GasFeePolicy, GasMultiplier, NetworkName},
     };
 
     fn random_address() -> Address {
         Address::from(rand::random::<[u8; 20]>())
-    }
-
-    fn random_hash() -> Hash {
-        Hash::from(rand::random::<[u8; 32]>())
     }
 
     fn build_test_schema(
@@ -2982,6 +3135,34 @@ mod tests {
         .finish()
     }
 
+    async fn query_version(builder_data: Option<crate::schema::AppVersion>) -> String {
+        let mut builder = Schema::build(
+            QueryRoot,
+            async_graphql::EmptyMutation,
+            async_graphql::EmptySubscription,
+        );
+        if let Some(v) = builder_data {
+            builder = builder.data(v);
+        }
+        let response = builder.finish().execute("{ version }").await;
+        assert!(response.errors.is_empty(), "{:?}", response.errors);
+        response.data.into_json().unwrap()["version"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
+    #[tokio::test]
+    async fn test_version_query_returns_injected_version() {
+        let version = query_version(Some(crate::schema::AppVersion("9.8.7".to_string()))).await;
+        assert_eq!(version, "9.8.7");
+    }
+
+    #[tokio::test]
+    async fn test_version_query_defaults_to_api_crate_version() {
+        assert_eq!(query_version(None).await, env!("CARGO_PKG_VERSION"));
+    }
+
     #[test]
     fn test_scale_wei_by_multiplier_identity() {
         assert_eq!(scale_wei_by_multiplier(1_000_000_000, 1.0), 1_000_000_000);
@@ -2992,35 +3173,247 @@ mod tests {
         assert_eq!(scale_wei_by_multiplier(3, 1.5), 5);
     }
 
-    const FLOORS: GasFeeFloors = GasFeeFloors {
+    /// The defaults shipped in the example config
+    const DEFAULT_POLICY: GasFeePolicy = GasFeePolicy {
         min_priority_fee_per_gas: 100,
-        min_max_fee_per_gas: 5_000_000,
+        max_priority_fee_per_gas: 50_000_000,
+        min_max_fee_per_gas: 500_000_000,
+        max_max_fee_per_gas: 1_000_000_000,
+        base_fee_headroom_factor: 8.0,
     };
 
-    #[test]
-    fn test_gas_fee_floors_lift_floor_level_estimate() {
-        // Typical Gnosis estimate: 1 wei tip, 2 × 10 wei base fee headroom
-        assert_eq!(apply_gas_fee_floors(21, 1, FLOORS), (5_000_000, 100));
+    fn snapshot(next_base_fee_per_gas: u128, median_priority_fee_per_gas: u128) -> FeeHistorySnapshot {
+        FeeHistorySnapshot {
+            next_base_fee_per_gas,
+            median_priority_fee_per_gas,
+        }
     }
 
-    #[test]
-    fn test_gas_fee_floors_keep_base_fee_headroom() {
-        // Base fee spike: 2 × 450_000 wei headroom must survive the priority fee lift
-        assert_eq!(apply_gas_fee_floors(900_001, 1, FLOORS), (5_000_000, 100));
-        assert_eq!(apply_gas_fee_floors(80_000_001, 1, FLOORS), (80_000_100, 100));
-    }
-
-    #[test]
-    fn test_gas_fee_floors_leave_higher_estimates_unchanged() {
-        assert_eq!(
-            apply_gas_fee_floors(3_000_000_000, 1_000_000_000, FLOORS),
-            (3_000_000_000, 1_000_000_000)
+    #[rstest]
+    #[case::calm_base_fee(snapshot(10, 1), 1.0)]
+    #[case::zero_base_fee(snapshot(0, 0), 1.0)]
+    #[case::mid_ramp(snapshot(5_000_000, 100_000_000), 1.0)]
+    #[case::spike_beyond_ceiling(snapshot(229_083_357, 100_000_000), 1.0)]
+    #[case::tip_below_min(snapshot(10, 5), 1.0)]
+    #[case::tip_above_max(snapshot(10, 25_000_000_000), 1.0)]
+    #[case::multiplier(snapshot(60_000_000, 20_000_000), 1.5)]
+    #[case::multiplier_tip_clamped(snapshot(10, 40_000_000), 2.0)]
+    fn test_fees_from_fee_history(#[case] case: FeeHistorySnapshot, #[case] multiplier: f64) {
+        let (max_fee, priority_fee) = fees_from_fee_history(case, multiplier, DEFAULT_POLICY).expect("fees");
+        assert_yaml_snapshot!(
+            format!(
+                "fees_from_fee_history_{}_{}_{}",
+                case.next_base_fee_per_gas, case.median_priority_fee_per_gas, multiplier
+            ),
+            (max_fee.to_string(), priority_fee.to_string())
         );
     }
 
     #[test]
-    fn test_gas_fee_floors_default_is_a_no_op() {
-        assert_eq!(apply_gas_fee_floors(21, 1, GasFeeFloors::default()), (21, 1));
+    fn test_fees_from_fee_history_below_ceiling_keep_the_full_headroom() {
+        // 100_000_000 wei base fee: 8x headroom plus the clamped tip stays between floor and ceiling
+        let (max_fee, priority_fee) =
+            fees_from_fee_history(snapshot(100_000_000, 100_000_000), 1.0, DEFAULT_POLICY).expect("fees");
+        assert_eq!(priority_fee, 50_000_000);
+        assert_eq!(max_fee, 50_000_000 + 8 * 100_000_000);
+    }
+
+    #[test]
+    fn test_fees_from_fee_history_spike_is_clamped_to_the_ceiling() {
+        // 229_083_357 wei peak: 8x headroom would exceed the 1 gwei ceiling
+        let (max_fee, priority_fee) =
+            fees_from_fee_history(snapshot(229_083_357, 100_000_000), 1.0, DEFAULT_POLICY).expect("fees");
+        assert_eq!(priority_fee, 50_000_000);
+        assert_eq!(max_fee, 1_000_000_000);
+        // A 300k gas transaction pays base fee plus the capped tip, below 0.0001 xDAI
+        assert!(300_000 * (229_083_357 + priority_fee) < 100_000_000_000_000);
+    }
+
+    #[test]
+    fn test_max_fee_never_falls_below_the_tip() {
+        let policy = GasFeePolicy {
+            min_priority_fee_per_gas: 0,
+            max_priority_fee_per_gas: 100,
+            min_max_fee_per_gas: 0,
+            max_max_fee_per_gas: 50,
+            base_fee_headroom_factor: 1.0,
+        };
+        assert_eq!(
+            fees_from_fee_history(snapshot(10, 1_000), 1.0, policy),
+            Some((100, 100))
+        );
+    }
+
+    fn pair(max_fee: &str, priority_fee: &str) -> Option<(String, String)> {
+        Some((max_fee.to_string(), priority_fee.to_string()))
+    }
+
+    /// Fee source that records which RPC methods were requested.
+    struct CountingFeeSource {
+        gas_price: Result<u128, String>,
+        fee_history: Result<FeeHistorySnapshot, String>,
+        node_snapshot: Option<Result<FeeHistorySnapshot, String>>,
+        gas_price_calls: AtomicUsize,
+        fee_history_calls: AtomicUsize,
+        node_snapshot_calls: AtomicUsize,
+    }
+
+    impl CountingFeeSource {
+        /// `node_snapshot` of `None` makes the node snapshot hang forever.
+        fn new(
+            fee_history: Result<FeeHistorySnapshot, String>,
+            node_snapshot: Option<Result<FeeHistorySnapshot, String>>,
+        ) -> Self {
+            Self {
+                gas_price: Ok(7),
+                fee_history,
+                node_snapshot,
+                gas_price_calls: AtomicUsize::new(0),
+                fee_history_calls: AtomicUsize::new(0),
+                node_snapshot_calls: AtomicUsize::new(0),
+            }
+        }
+
+        fn calls(&self) -> (usize, usize, usize) {
+            (
+                self.gas_price_calls.load(Ordering::SeqCst),
+                self.fee_history_calls.load(Ordering::SeqCst),
+                self.node_snapshot_calls.load(Ordering::SeqCst),
+            )
+        }
+    }
+
+    impl FeeSource for CountingFeeSource {
+        async fn gas_price(&self) -> Result<u128, String> {
+            self.gas_price_calls.fetch_add(1, Ordering::SeqCst);
+            self.gas_price.clone()
+        }
+
+        async fn fee_history_snapshot(&self) -> Result<FeeHistorySnapshot, String> {
+            self.fee_history_calls.fetch_add(1, Ordering::SeqCst);
+            self.fee_history.clone()
+        }
+
+        async fn node_fee_snapshot(&self) -> Result<FeeHistorySnapshot, String> {
+            self.node_snapshot_calls.fetch_add(1, Ordering::SeqCst);
+            match &self.node_snapshot {
+                Some(result) => result.clone(),
+                None => std::future::pending().await,
+            }
+        }
+    }
+
+    const LONG_TTL: Duration = Duration::from_secs(60);
+
+    #[tokio::test]
+    async fn test_chain_info_fees_use_fee_history_without_the_node_snapshot() {
+        let source = CountingFeeSource::new(Ok(snapshot(20_000_000, 100_000_000)), Some(Ok(snapshot(1, 1))));
+        let cache = FeeEstimateCache::new(LONG_TTL);
+
+        let (gas_price, fees) = resolve_chain_info_fees(&source, &cache, 1.0, DEFAULT_POLICY).await;
+
+        assert_eq!(gas_price.as_deref(), Some("7"));
+        assert_eq!(fees, pair("500000000", "50000000"));
+        assert_eq!(source.calls(), (1, 1, 0));
+    }
+
+    #[tokio::test]
+    async fn test_chain_info_fees_fall_back_to_the_node_snapshot_and_cache_both_failures() {
+        let source = CountingFeeSource::new(
+            Err("method not found".to_string()),
+            Some(Ok(snapshot(100_000_000, 100_000_000))),
+        );
+        let cache = FeeEstimateCache::new(LONG_TTL);
+
+        for _ in 0..3 {
+            let (gas_price, fees) = resolve_chain_info_fees(&source, &cache, 1.0, DEFAULT_POLICY).await;
+            assert_eq!(gas_price.as_deref(), Some("7"));
+            // Same headroom and bounds as for fee history: tip capped at 0.05 gwei, 8x base fee on top
+            assert_eq!(fees, pair("850000000", "50000000"));
+        }
+
+        // One request per method for the whole TTL
+        assert_eq!(source.calls(), (1, 1, 1));
+    }
+
+    #[tokio::test]
+    async fn test_chain_info_fees_are_none_when_both_sources_fail_and_are_not_retried() {
+        let source = CountingFeeSource::new(Err("no history".to_string()), Some(Err("no node".to_string())));
+        let cache = FeeEstimateCache::new(LONG_TTL);
+
+        for _ in 0..2 {
+            let (gas_price, fees) = resolve_chain_info_fees(&source, &cache, 1.0, DEFAULT_POLICY).await;
+            assert_eq!(gas_price.as_deref(), Some("7"));
+            assert_eq!(fees, None);
+        }
+
+        assert_eq!(source.calls(), (1, 1, 1));
+    }
+
+    #[tokio::test]
+    async fn test_hanging_node_snapshot_does_not_delay_a_healthy_fee_history() {
+        let source = CountingFeeSource::new(Ok(snapshot(20_000_000, 100_000_000)), None);
+        let cache = FeeEstimateCache::with_timeout(LONG_TTL, Duration::from_secs(30));
+
+        let (_, fees) = tokio::time::timeout(
+            Duration::from_secs(5),
+            resolve_chain_info_fees(&source, &cache, 1.0, DEFAULT_POLICY),
+        )
+        .await
+        .expect("resolved without waiting for the node snapshot");
+
+        assert_eq!(fees, pair("500000000", "50000000"));
+        assert_eq!(source.calls().2, 0);
+    }
+
+    #[test]
+    fn test_fees_from_fee_history_are_none_when_the_ceiling_is_below_the_base_fee() {
+        let policy = GasFeePolicy {
+            max_max_fee_per_gas: 1_000_000_000,
+            ..DEFAULT_POLICY
+        };
+        // 1.125 gwei next-block base fee against a 1 gwei ceiling
+        assert_eq!(fees_from_fee_history(snapshot(1_125_000_000, 1), 1.0, policy), None);
+        // The multiplier counts: 0.9 gwei x 1.2 = 1.08 gwei
+        assert_eq!(fees_from_fee_history(snapshot(900_000_000, 1), 1.2, policy), None);
+    }
+
+    #[test]
+    fn test_fees_from_fee_history_keep_capped_estimates_when_the_ceiling_covers_the_base_fee() {
+        let policy = GasFeePolicy {
+            max_max_fee_per_gas: 1_000_000_000,
+            ..DEFAULT_POLICY
+        };
+        // Ceiling equal to the base fee still leaves a usable pair, capped at the ceiling
+        assert_eq!(
+            fees_from_fee_history(snapshot(1_000_000_000, 1), 1.0, policy),
+            Some((1_000_000_000, 100))
+        );
+    }
+
+    #[tokio::test]
+    async fn test_chain_info_fees_are_none_when_the_ceiling_is_below_the_base_fee() {
+        let policy = GasFeePolicy {
+            max_max_fee_per_gas: 1_000_000_000,
+            ..DEFAULT_POLICY
+        };
+        let source = CountingFeeSource::new(Ok(snapshot(1_125_000_000, 100_000_000)), Some(Ok(snapshot(1, 1))));
+        let cache = FeeEstimateCache::new(LONG_TTL);
+
+        let (gas_price, fees) = resolve_chain_info_fees(&source, &cache, 1.0, policy).await;
+
+        // The gas price is unaffected, and the node snapshot is not consulted to work around the ceiling
+        assert_eq!(gas_price.as_deref(), Some("7"));
+        assert_eq!(fees, None);
+        assert_eq!(source.calls(), (1, 1, 0));
+    }
+
+    #[test]
+    fn test_fees_from_fee_history_default_floors_pass_values_through() {
+        assert_eq!(
+            fees_from_fee_history(snapshot(21, 3), 1.0, GasFeePolicy::default()),
+            Some((24, 3))
+        );
     }
 
     #[test]
@@ -3243,33 +3636,10 @@ mod tests {
             .await?;
         db.upsert_safe_owner_state(None, safe_address, owner_two, true, 102, 0, 0)
             .await?;
-        db.record_safe_setup(
-            None,
-            safe_address,
-            random_hash(),
-            vec![owner_one, owner_two],
-            "2".to_string(),
-            Some(owner_one),
-            101,
-            0,
-            0,
-        )
-        .await?;
-        db.record_safe_activity(
-            None,
-            safe_address,
-            SafeActivityKind::ChangedThreshold,
-            random_hash(),
-            None,
-            None,
-            Some("3".to_string()),
-            None,
-            None,
-            105,
-            0,
-            0,
-        )
-        .await?;
+        db.upsert_safe_threshold_state(None, safe_address, "2".to_string(), 101, 0, 0)
+            .await?;
+        db.upsert_safe_threshold_state(None, safe_address, "3".to_string(), 105, 0, 0)
+            .await?;
 
         let conn = db.conn(TargetDb::Index);
 

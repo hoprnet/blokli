@@ -9,6 +9,8 @@ use hopr_types::crypto::prelude::Hash;
 /// Errors produced by this crate and other error-related types.
 use thiserror::Error;
 
+use crate::tip::TipError;
+
 /// Enumerates different errors produced by this crate.
 #[derive(Error, Debug)]
 pub enum RpcError {
@@ -48,8 +50,29 @@ pub enum RpcError {
     #[error("Safe nonce value {0} exceeds maximum u64 value")]
     SafeNonceOverflow(U256),
 
+    #[error(transparent)]
+    TipError(#[from] TipError),
+
     #[error("unknown error: {0}")]
     Other(String),
+}
+
+impl RpcError {
+    /// Whether the node rejected a read because it no longer has the state of the requested block
+    /// (pruned or non-archive node). Re-reading at a newer block can succeed.
+    pub fn is_state_pruned(&self) -> bool {
+        let message = self.to_string().to_lowercase();
+        [
+            "missing trie node",
+            "state already discarded",
+            "historical state",
+            "old data not available",
+            "state is not available",
+            "pruned",
+        ]
+        .iter()
+        .any(|needle| message.contains(needle))
+    }
 }
 
 pub type Result<T> = std::result::Result<T, RpcError>;

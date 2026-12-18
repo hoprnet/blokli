@@ -1,10 +1,11 @@
 use async_trait::async_trait;
 use blokli_db_entity::{
-    chain_info,
+    chain_info, hopr_safe_contract_state,
     prelude::{
         Account, AccountState, Announcement, ChainInfo, Channel, ChannelState, CurvyCommittedNote,
         CurvyCommittedNullifier, CurvyPendingNote, CurvyShardRoot, CurvySyncCheckpoint,
-        HoprBalance as HoprBalanceEntity, HoprSafeContract, NativeBalance,
+        HoprBalance as HoprBalanceEntity, HoprSafeContract, HoprSafeContractState, HoprSafeOwnerState,
+        HoprSafeThresholdState, NativeBalance,
     },
 };
 use futures::TryFutureExt;
@@ -13,7 +14,7 @@ use hopr_types::{
     internal::prelude::WinningProbability,
     primitive::prelude::{HoprBalance, IntoEndian},
 };
-use sea_orm::{ActiveModelTrait, EntityTrait, IntoActiveModel, Set};
+use sea_orm::{ActiveModelTrait, EntityTrait, IntoActiveModel, Set, sea_query::Expr};
 use tracing::trace;
 
 use crate::{
@@ -21,7 +22,7 @@ use crate::{
     api::info::{DomainSeparator, IndexerData},
     db::BlokliDb,
     errors::{DbSqlError, DbSqlError::MissingFixedTableEntry, Result},
-    numeric::i64_to_u32,
+    numeric::{i64_to_u32, i64_to_u64, u64_to_i64},
 };
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -101,10 +102,48 @@ pub trait BlokliDbInfoOperations {
 
     /// Updates the indexer state info.
     async fn set_indexer_state_info<'a>(&'a self, tx: OptTx<'a>, block_num: u32) -> Result<()>;
+
+    /// Gets the first block of a failed verification range, if the index is halted.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the query fails, if the `chain_info` row is missing, or if the
+    /// stored block is negative.
+    async fn verification_failed_at(&self) -> Result<Option<u64>>;
+
+    /// Records or clears an unresolved verification mismatch.
+    ///
+    /// `Some(block)` records the first block of the failed range. `None` clears the marker.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the block does not fit in an `i64`, or if the update fails.
+    async fn set_verification_failed_at(&self, block: Option<u64>) -> Result<()>;
 }
 
 #[async_trait]
 impl BlokliDbInfoOperations for BlokliDb {
+    async fn verification_failed_at(&self) -> Result<Option<u64>> {
+        chain_info::Entity::find_by_id(SINGULAR_TABLE_FIXED_ID)
+            .one(self.conn(TargetDb::Index))
+            .await?
+            .ok_or_else(|| MissingFixedTableEntry("chain_info".into()))?
+            .verification_failed_at
+            .map(|block| i64_to_u64(block, "verification_failed_at"))
+            .transpose()
+    }
+
+    async fn set_verification_failed_at(&self, block: Option<u64>) -> Result<()> {
+        chain_info::ActiveModel {
+            id: Set(SINGULAR_TABLE_FIXED_ID),
+            verification_failed_at: Set(block.map(|n| u64_to_i64(n, "verification_failed_at")).transpose()?),
+            ..Default::default()
+        }
+        .update(self.conn(TargetDb::Index))
+        .await?;
+        Ok(())
+    }
+
     async fn index_is_empty(&self) -> Result<bool> {
         let c = self.conn(TargetDb::Index);
 
@@ -169,6 +208,18 @@ impl BlokliDbInfoOperations for BlokliDb {
                     CurvyCommittedNote::delete_many().exec(tx.as_ref()).await?;
                     CurvyCommittedNullifier::delete_many().exec(tx.as_ref()).await?;
                     ChainInfo::delete_many().exec(tx.as_ref()).await?;
+
+                    // Owner state is derived from an RPC snapshot. Wipe it together with the
+                    // snapshot marker so that the next switch to continuous mode reads it again.
+                    HoprSafeOwnerState::delete_many().exec(tx.as_ref()).await?;
+                    HoprSafeThresholdState::delete_many().exec(tx.as_ref()).await?;
+                    HoprSafeContractState::update_many()
+                        .col_expr(
+                            hopr_safe_contract_state::Column::OwnersSyncedBlock,
+                            Expr::value(Option::<i64>::None),
+                        )
+                        .exec(tx.as_ref())
+                        .await?;
 
                     // Initial row is needed in the ChainInfo table
                     // See the m005_seed_initial_data.rs migration
@@ -423,7 +474,10 @@ mod tests {
     use hex_literal::hex;
     use hopr_types::primitive::{balance::HoprBalance, prelude::Address};
 
-    use crate::{db::BlokliDb, info::BlokliDbInfoOperations};
+    use crate::{
+        db::BlokliDb, info::BlokliDbInfoOperations, safe_contracts::BlokliDbSafeContractOperations,
+        safe_history::BlokliDbSafeHistoryOperations,
+    };
 
     lazy_static::lazy_static! {
         static ref ADDR_1: Address = Address::from(hex!("86fa27add61fafc955e2da17329bba9f31692fe7"));
@@ -479,6 +533,52 @@ mod tests {
         let data = db.get_indexer_data(None).await?;
         assert_eq!(data.key_binding_fee, Some(fee));
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_clear_index_db_clears_safe_owner_state() -> anyhow::Result<()> {
+        let db = BlokliDb::new_in_memory().await?;
+
+        db.create_safe_contract(None, *ADDR_1, *ADDR_2, *ADDR_2, 100, 0, 0)
+            .await?;
+        db.apply_safe_owner_snapshot(None, *ADDR_1, vec![*ADDR_2], "1".into(), 150)
+            .await?;
+        assert_eq!(db.get_safe_owners(None, *ADDR_1).await?, vec![*ADDR_2]);
+
+        db.clear_index_db(None).await?;
+
+        assert!(db.get_safe_owners(None, *ADDR_1).await?.is_empty());
+        assert_eq!(db.get_safe_threshold(None, *ADDR_1).await?, None);
+        assert_eq!(
+            db.get_safe_owners_synced_block(None, *ADDR_1).await?,
+            None,
+            "the snapshot marker is reset together with the owner state"
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_verification_failed_at_lifecycle() -> anyhow::Result<()> {
+        let db = BlokliDb::new_in_memory().await?;
+        assert_eq!(db.verification_failed_at().await?, None);
+
+        db.set_verification_failed_at(Some(42)).await?;
+        assert_eq!(db.verification_failed_at().await?, Some(42));
+
+        db.clear_index_db(None).await?;
+        assert_eq!(db.verification_failed_at().await?, None);
+
+        let dir = tempfile::tempdir()?;
+        let url = format!("sqlite://{}?mode=rwc", dir.path().join("index.db").display());
+        let persistent = BlokliDb::new(&url, None, Default::default()).await?;
+        persistent.ensure_singletons().await?;
+        persistent.set_verification_failed_at(Some(7)).await?;
+        drop(persistent);
+
+        let reopened = BlokliDb::new(&url, None, Default::default()).await?;
+        assert_eq!(reopened.verification_failed_at().await?, Some(7));
         Ok(())
     }
 

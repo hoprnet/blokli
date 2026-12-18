@@ -89,6 +89,10 @@ mod tests {
             Err(RpcError::Other("unused".into()))
         }
 
+        async fn block_hash(&self, _block: u64) -> blokli_chain_rpc::errors::Result<Option<Hash>> {
+            Err(RpcError::Other("unused".into()))
+        }
+
         async fn get_transaction_sender(&self, _tx_hash: Hash) -> blokli_chain_rpc::errors::Result<Address> {
             Err(RpcError::Other("unused".into()))
         }
@@ -114,6 +118,14 @@ mod tests {
             _from_block: u64,
             _to_block: u64,
         ) -> blokli_chain_rpc::errors::Result<Vec<blokli_chain_rpc::Log>> {
+            Err(RpcError::Other("unused".into()))
+        }
+
+        async fn get_safe_owners_and_threshold(
+            &self,
+            _safe_address: Address,
+            _block: u64,
+        ) -> blokli_chain_rpc::errors::Result<blokli_chain_rpc::SafeOwnersSnapshot> {
             Err(RpcError::Other("unused".into()))
         }
 
