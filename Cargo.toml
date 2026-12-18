@@ -13,6 +13,7 @@ members = [
   "db/entity",
   "db/migration",
   "helper",
+  "tx",
   "types",
 ]
 
@@ -49,6 +50,7 @@ blokli-chain-types = { path = "chain/types" }
 blokli-db = { path = "db/core" }
 blokli-db-entity = { path = "db/entity" }
 blokli-db-migration = { path = "db/migration" }
+blokli-tx = { path = "tx" }
 chrono = "0.4.45"
 clap = { version = "4.6.7", features = ["derive", "env", "string"] }
 config = "0.15.27"
@@ -65,12 +67,12 @@ futures-util = "0.3.34"
 hex = "0.4.3"
 hex-literal = "1.1.0"
 hopr-bindings = { version = "5.2.0" }
-hopr-types = { version = "5.0.0" }
+hopr-types = { version = "7.1.0" }
 http = "1.5.0"
 humantime-serde = "1.1.1"
 insta = { version = "1.49.0", features = ["yaml"] }
 lazy_static = "1.5.1"
-libp2p-identity = { version = "0.2.14", features = [
+libp2p-identity = { version = "0.3.1", features = [
   "ed25519",
   "peerid",
   "rand",
@@ -78,11 +80,11 @@ libp2p-identity = { version = "0.2.14", features = [
 mockall = "0.15.0"
 mockito = "1.7.2"
 moka = { version = "0.12.16", features = ["future"] }
-multiaddr = "0.18.2"
-opentelemetry = "0.32.0"
-opentelemetry-otlp = { version = "0.32.0", default-features = false }
-opentelemetry-prometheus-text-exporter = "0.3.0"
-opentelemetry_sdk = "0.32.0"
+multiaddr = "0.19.1"
+opentelemetry = "0.33.1"
+opentelemetry-otlp = { version = "0.33.1", default-features = false }
+opentelemetry-prometheus-text-exporter = "0.4.0"
+opentelemetry_sdk = "0.33.1"
 pem-rfc7468 = "1.0"
 primitive-types = { version = "0.14.0", features = ["serde"] }
 rand = "0.10.3"
@@ -146,7 +148,7 @@ tower-http = { version = "0.7.1", features = [
   "trace",
 ] }
 tracing = { version = "0.1.44" }
-tracing-opentelemetry = "0.33.0"
+tracing-opentelemetry = "0.34.0"
 tracing-subscriber = { version = "0.3.23", features = [
   "env-filter",
   "fmt",
@@ -194,6 +196,12 @@ strip         = true
 cast_possible_truncation = "deny"
 cast_possible_wrap       = "deny"
 cast_sign_loss           = "deny"
+
+[workspace.lints.rust]
+# `chain/indexer/tests/indexer_integration_test.rs` keeps its disabled tests behind this cfg until they are refactored.
+unexpected_cfgs = { level = "warn", check-cfg = [
+  "cfg(disabled_pending_refactor)",
+] }
 
 # faster insta test runs
 [profile.dev.package]

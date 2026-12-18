@@ -20,7 +20,10 @@ pub(super) mod test_helpers {
     };
 
     use super::super::ContractEventHandlers;
-    use crate::{IndexerState, state::IndexerEvent};
+    use crate::{
+        IndexerState,
+        state::{IndexerEvent, PublishedEvent},
+    };
 
     lazy_static::lazy_static! {
         pub static ref SELF_PRIV_KEY: OffchainKeypair = OffchainKeypair::from_secret(&hex!("492057cf93e99b31d2a85bc5e98a9c3aa0021feec52c227cc8170e8f7d047775")).expect("lazy static keypair should be constructible");
@@ -193,7 +196,7 @@ pub(super) mod test_helpers {
     ) -> (
         ContractEventHandlers<T, Db>,
         IndexerState,
-        async_broadcast::Receiver<Arc<IndexerEvent>>,
+        async_broadcast::Receiver<Arc<PublishedEvent>>,
     ) {
         let indexer_state = IndexerState::default();
         let event_receiver = indexer_state.subscribe_to_events();
@@ -238,8 +241,11 @@ pub(super) mod test_helpers {
     }
 
     /// Helper to get published events (non-blocking check)
-    pub fn try_recv_event(receiver: &mut async_broadcast::Receiver<Arc<IndexerEvent>>) -> Option<IndexerEvent> {
-        receiver.try_recv().ok().map(Arc::unwrap_or_clone)
+    pub fn try_recv_event(receiver: &mut async_broadcast::Receiver<Arc<PublishedEvent>>) -> Option<IndexerEvent> {
+        receiver
+            .try_recv()
+            .ok()
+            .map(|published| Arc::unwrap_or_clone(published).event)
     }
 
     pub fn test_log() -> SerializableLog {

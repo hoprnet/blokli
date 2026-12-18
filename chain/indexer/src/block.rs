@@ -10,6 +10,7 @@ use std::{
     future::{Future, pending},
     path::Path,
     result::Result as StdResult,
+    slice::from_ref,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -38,7 +39,7 @@ use hopr_bindings::{
 #[cfg(all(feature = "telemetry", not(test)))]
 use hopr_types::primitive::prelude::ToHex;
 #[cfg(all(feature = "telemetry", not(test)))]
-use hopr_types::telemetry::{MultiGauge, MultiHistogram, SimpleGauge};
+use hopr_types::telemetry::{MultiGauge, MultiHistogram, SimpleCounter, SimpleGauge};
 use hopr_types::{
     crypto::types::Hash,
     primitive::prelude::{Address, SerializableLog},
@@ -46,7 +47,7 @@ use hopr_types::{
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, Condition, EntityTrait, QueryFilter, QueryOrder, strum::Display,
 };
-use tokio::time::sleep;
+use tokio::{sync::RwLockWriteGuard, time::sleep};
 use tracing::{debug, error, info, trace, warn};
 
 use crate::{
@@ -103,6 +104,19 @@ const MARK_INDEXED_BLOCK_INITIAL_BACKOFF: Duration = Duration::from_millis(200);
 #[cfg(test)]
 const MARK_INDEXED_BLOCK_INITIAL_BACKOFF: Duration = Duration::from_millis(1);
 
+/// Wait before replaying an atomic log batch that failed with a transient RPC error; it doubles
+/// after every failure, up to [`TRANSIENT_RPC_MAX_BACKOFF`].
+#[cfg(not(test))]
+const TRANSIENT_RPC_INITIAL_BACKOFF: Duration = Duration::from_secs(1);
+
+/// Test builds use a short wait so the batch retry tests finish immediately.
+#[cfg(test)]
+const TRANSIENT_RPC_INITIAL_BACKOFF: Duration = Duration::from_millis(1);
+
+/// Longest wait between replays of an atomic log batch that keeps failing with a transient RPC
+/// error.
+const TRANSIENT_RPC_MAX_BACKOFF: Duration = Duration::from_secs(60);
+
 /// Runs `operation` until it succeeds, at most `attempts` times, waiting `initial_backoff` after
 /// the first failure and twice as long after each further one.
 async fn retry_with_backoff<T, E, F, Fut>(attempts: u32, initial_backoff: Duration, mut operation: F) -> StdResult<T, E>
@@ -122,10 +136,93 @@ where
                 warn!(attempt, attempts, %error, ?backoff, "operation failed, retrying");
                 sleep(backoff).await;
                 backoff = backoff.saturating_mul(2);
-                attempt += 1;
+                attempt = attempt.saturating_add(1);
             }
         }
     }
+}
+
+/// Replays one atomic log batch for as long as it fails with a transient RPC error.
+///
+/// The lock is released between attempts only when nothing of the block is committed yet
+/// (`release_between_attempts`), so a read can capture the watermark of the previous block. The
+/// per-log fallback and a reorg-corrected block keep it, because earlier logs or corrective state
+/// are already visible. A failed attempt can still have made idempotent in-memory [`IndexerState`]
+/// changes - snapshot requests, dirty filters, awaiting-announcement marks - which readers can see
+/// between attempts.
+///
+/// Post-finality verification is checked after the lock is taken again, right before the next
+/// attempt: its sticky flag means the index must be rebuilt, so the retry ends with
+/// [`CoreEthereumIndexerError::VerificationHalted`] rather than parking here, and the callers' halt
+/// paths run.
+async fn collect_log_batch<'a, U>(
+    logs_handler: &U,
+    logs: &[SerializableLog],
+    is_synced: bool,
+    prefetched: &PrefetchedLogData,
+    indexer_state: &'a IndexerState,
+    processing_lock: &mut Option<RwLockWriteGuard<'a, ()>>,
+    release_between_attempts: bool,
+) -> Result<()>
+where
+    U: ChainLogHandler + Sync,
+{
+    let mut backoff = TRANSIENT_RPC_INITIAL_BACKOFF;
+    let mut attempt = 1_u32;
+
+    loop {
+        match logs_handler
+            .collect_log_events(logs.to_vec(), is_synced, prefetched.clone())
+            .await
+        {
+            Ok(()) => return Ok(()),
+            Err(error) if !is_transient_rpc_error(&error) => return Err(error),
+            Err(error) => {
+                #[cfg(all(feature = "telemetry", not(test)))]
+                if let Some(metric) = METRIC_INDEXER_TRANSIENT_BATCH_RETRIES.as_ref() {
+                    metric.increment();
+                }
+
+                if backoff < TRANSIENT_RPC_MAX_BACKOFF {
+                    warn!(attempt, %error, ?backoff, "transient RPC failure, replaying the log batch");
+                } else {
+                    error!(
+                        attempt,
+                        %error,
+                        ?backoff,
+                        "transient RPC failure, still replaying the log batch at the backoff cap"
+                    );
+                }
+
+                if release_between_attempts {
+                    drop(processing_lock.take());
+                }
+                sleep(backoff).await;
+
+                // Take the lock again only when the wait released it: a block that keeps the lock
+                // still holds the guard, and acquiring a second write guard would deadlock.
+                if processing_lock.is_none() {
+                    *processing_lock = Some(indexer_state.acquire_processing_lock().await);
+                }
+
+                // Re-acquiring can wait behind synchronized readers, so check only now, right
+                // before the next attempt: committing after the flag is set would write into an
+                // index that must be rebuilt. Report it to the caller, which returns without
+                // marking, checksumming or advancing the block and drops the lock.
+                if indexer_state.verification_failed() {
+                    return Err(CoreEthereumIndexerError::VerificationHalted);
+                }
+                backoff = backoff.saturating_mul(2).min(TRANSIENT_RPC_MAX_BACKOFF);
+                attempt = attempt.saturating_add(1);
+            }
+        }
+    }
+}
+
+/// Whether an error is a transient RPC failure, which rolled the batch back and published
+/// nothing, so replaying the batch cannot duplicate state.
+fn is_transient_rpc_error(error: &CoreEthereumIndexerError) -> bool {
+    matches!(error, CoreEthereumIndexerError::RpcError(error) if error.is_transient_transport_error())
 }
 
 /// Attempts made to list the Safes pending an owner snapshot when the continuous phase starts.
@@ -222,11 +319,11 @@ where
             )
             .event_signature(topics::safe_contract())
     });
+    // Only approvals that an indexed Safe (owner, topic 1) gives to the Channels contract (spender, topic 2).
     let filter_token_approval = (!safe_addresses.is_empty()).then(|| {
+        let contracts = logs_handler.contract_addresses_map();
         Filter::new()
-            .address(AlloyAddress::from_hopr_address(
-                logs_handler.contract_addresses_map().token,
-            ))
+            .address(AlloyAddress::from_hopr_address(contracts.token))
             .event_signature(Approval::SIGNATURE_HASH)
             .topic1(
                 safe_addresses
@@ -236,6 +333,7 @@ where
                     .map(|address| address.into_word())
                     .collect::<Vec<_>>(),
             )
+            .topic2(AlloyAddress::from_hopr_address(contracts.channels).into_word())
     });
 
     match phase {
@@ -296,6 +394,11 @@ lazy_static::lazy_static! {
             "blokli_indexer_head_lag_seconds",
             "Seconds from block timestamp to commit, sampled near the confirmed tip when the timestamp is cached",
     ).inspect_err(|error| error!(%error, metric = "blokli_indexer_head_lag_seconds", "failed to register telemetry metric")).ok();
+    static ref METRIC_INDEXER_TRANSIENT_BATCH_RETRIES: Option<SimpleCounter> =
+        SimpleCounter::new(
+            "blokli_indexer_transient_batch_retries_total",
+            "Atomic log batches replayed after a transient RPC failure",
+    ).inspect_err(|error| error!(%error, metric = "blokli_indexer_transient_batch_retries_total", "failed to register telemetry metric")).ok();
 
 
     /// Wall-clock time the indexer spends in each per-block step.
@@ -723,6 +826,12 @@ where
                 )
                 .await?;
 
+                // Post-finality verification can fail while a batch waits to retry. Stop the fast
+                // sync; the historical or continuous halt path then parks the indexer.
+                if self.indexer_state.verification_failed() {
+                    break;
+                }
+
                 #[cfg(all(feature = "telemetry", not(test)))]
                 {
                     let progress =
@@ -1006,6 +1115,11 @@ where
                     )
                     .await;
                     record_block_step("process", process_started);
+
+                    if indexer_state.verification_failed() {
+                        // The top of the loop drops the Safe owner refresh guard and parks.
+                        continue;
+                    }
 
                     if processed.is_some() {
                         maybe_record_head_lag(rpc.as_ref(), block.block_id);
@@ -1299,6 +1413,12 @@ where
             .await;
             record_block_step("process", process_started);
 
+            // Verification failed while the block waited to retry. Leave the phase so the startup
+            // check signals the waiting `start` and parks.
+            if indexer_state.verification_failed() {
+                return Ok(());
+            }
+
             let progress = if end_block == start_block {
                 100_f64
             } else {
@@ -1357,7 +1477,7 @@ where
         U: ChainLogHandler + 'static,
         Db: BlokliDbLogOperations + 'static,
     {
-        let _lock = indexer_state.acquire_processing_lock().await;
+        let mut processing_lock = Some(indexer_state.acquire_processing_lock().await);
         let block_id = block.block_id;
         let block_id_u32 = match u64_to_u32(block_id, "block_number") {
             Ok(block_number) => block_number,
@@ -1368,6 +1488,10 @@ where
         };
         let log_count = block.logs.len();
         debug!(block_id, "processing events");
+
+        // Whether corrective state was written at this block before its logs are dispatched. Such
+        // state is not covered by a watermark captured during a retry, so the lock stays held.
+        let mut reorg_corrected = false;
 
         // Check for blockchain reorganization before processing logs
         if let Some(reorg_info) = Self::detect_reorg(&block) {
@@ -1382,6 +1506,7 @@ where
             // Use the current block as the canonical block for corrective states
             match Self::handle_reorg(logs_handler, db, &reorg_info, block_id, indexer_state).await {
                 Ok(corrected_count) => {
+                    reorg_corrected = true;
                     info!(
                         block_id,
                         corrected_channels = corrected_count,
@@ -1467,9 +1592,19 @@ where
         }
 
         if logs_handler.supports_atomic_batches() && !logs_to_process.is_empty() {
-            match logs_handler
-                .collect_log_events(logs_to_process.clone(), is_synced, prefetched.clone())
-                .await
+            // Only the whole-block batch may release the lock while it waits: nothing of this block
+            // is visible yet. A reorg correction, or the per-log fallback below, leaves committed
+            // state behind, so those keep it held.
+            match collect_log_batch(
+                logs_handler,
+                &logs_to_process,
+                is_synced,
+                &prefetched,
+                indexer_state,
+                &mut processing_lock,
+                !reorg_corrected,
+            )
+            .await
             {
                 Ok(()) => {
                     let marked = retry_with_backoff(MARK_PROCESSED_ATTEMPTS, MARK_PROCESSED_INITIAL_BACKOFF, || {
@@ -1482,6 +1617,10 @@ where
                         panic!("failed to mark batched logs as processed, panicking to prevent data loss")
                     }
                 }
+                // Verification failed while the batch waited: the index is halted and must be
+                // rebuilt, so stop before marking, publishing or advancing anything. The caller's
+                // halt path parks the indexer.
+                Err(CoreEthereumIndexerError::VerificationHalted) => return None,
                 // Only a failure raised by the batch itself is known to have rolled back. Every
                 // other error can equally come from the commit, where the batch's effects may
                 // already be durable and its events already published: replaying the logs would
@@ -1494,9 +1633,16 @@ where
                     // pre-fetched chain data: it is keyed by transaction hash and by Safe discovery
                     // block, so it holds exactly what the replayed log would otherwise fetch again.
                     for log in logs_to_process {
-                        match logs_handler
-                            .collect_log_events(vec![log.clone()], is_synced, prefetched.clone())
-                            .await
+                        match collect_log_batch(
+                            logs_handler,
+                            from_ref(&log),
+                            is_synced,
+                            &prefetched,
+                            indexer_state,
+                            &mut processing_lock,
+                            false,
+                        )
+                        .await
                         {
                             Ok(()) => match db.set_log_processed(log).await {
                                 Ok(_) => {}
@@ -1505,6 +1651,9 @@ where
                                     panic!("failed to mark log as processed, panicking to prevent data loss")
                                 }
                             },
+                            // Verification failed while this log waited: stop the fallback without
+                            // marking it or any later log, and let the caller's halt path park.
+                            Err(CoreEthereumIndexerError::VerificationHalted) => return None,
                             Err(CoreEthereumIndexerError::ProcessError(error)) => {
                                 error!(block_id, %error, "failed to process log, continuing indexing");
                             }
@@ -1951,6 +2100,7 @@ where
 }
 
 #[cfg(test)]
+#[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap, clippy::cast_sign_loss)]
 mod tests {
     use std::{
         collections::BTreeSet,
@@ -1979,6 +2129,8 @@ mod tests {
         exports::alloy::{
             dyn_abi::DynSolValue,
             primitives::{Address as AlloyAddress, B256},
+            rpc::json_rpc::ErrorPayload,
+            transports::{RpcError as AlloyRpcError, TransportErrorKind},
         },
         hopr_token::HoprToken::{Approval, Transfer},
     };
@@ -2215,16 +2367,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn continuous_filters_only_request_approvals_for_tracked_safe_owners() -> anyhow::Result<()> {
+    async fn continuous_filters_only_request_channels_approvals_of_tracked_safes() -> anyhow::Result<()> {
         let db = BlokliDb::new_in_memory().await?;
         let announcement_address = Address::from([0x11; 20]);
         let token_address = Address::from([0x22; 20]);
         let safe_address = Address::from([0x33; 20]);
         let other_address = Address::from([0x44; 20]);
+        let channels_address = Address::from([0x66; 20]);
         let primary_topic = B256::repeat_byte(0x55);
         let contract_addresses = Arc::new(ContractAddresses {
             announcements: announcement_address,
             token: token_address,
+            channels: channels_address,
             ..ContractAddresses::default()
         });
         let handler = ApprovalFilterHandler {
@@ -2250,21 +2404,24 @@ mod tests {
                 .any(|filter| filter.matches_address(AlloyAddress::from_hopr_address(safe_address)))
         );
         let approval_filter = &filters.token[0];
+        let word = |address: Address| AlloyAddress::from_hopr_address(address).into_word();
         assert!(approval_filter.matches_address(AlloyAddress::from_hopr_address(token_address)));
         assert!(approval_filter.matches_topics(&[
             Approval::SIGNATURE_HASH,
-            AlloyAddress::from_hopr_address(safe_address).into_word(),
-            B256::ZERO,
+            word(safe_address),
+            word(channels_address),
         ]));
+        // Another owner, another spender or another event is not requested.
         assert!(!approval_filter.matches_topics(&[
             Approval::SIGNATURE_HASH,
-            AlloyAddress::from_hopr_address(other_address).into_word(),
-            B256::ZERO,
+            word(other_address),
+            word(channels_address),
         ]));
+        assert!(!approval_filter.matches_topics(&[Approval::SIGNATURE_HASH, word(safe_address), word(other_address),]));
         assert!(!approval_filter.matches_topics(&[
             Transfer::SIGNATURE_HASH,
-            AlloyAddress::from_hopr_address(safe_address).into_word(),
-            B256::ZERO,
+            word(safe_address),
+            word(channels_address),
         ]));
         assert_eq!(
             filters
@@ -2973,6 +3130,192 @@ mod tests {
         }
     }
 
+    /// Logs and pre-fetched chain data handed to one batch attempt.
+    type BatchAttempt = (Vec<SerializableLog>, PrefetchedLogData);
+
+    /// Handler whose multi-log atomic batch fails with a transient transport RPC error a fixed
+    /// number of times before it succeeds, to exercise the batch replay in `process_block`.
+    #[derive(Clone)]
+    struct TransientBatchLogHandler {
+        /// Number of batch calls made so far.
+        batch_calls: Arc<StdAtomicUsize>,
+        /// Number of leading batch calls that fail with the transient error.
+        transient_failures: usize,
+        /// Notified when an attempt starts, so a test can act while the attempt holds the
+        /// processing lock.
+        attempt_started: Option<Arc<Notify>>,
+        /// Indexer state to mark as verification-failed when an attempt starts.
+        verification_failure: Option<IndexerState>,
+        /// Logs and pre-fetched chain data of every attempt, in call order.
+        received: Arc<StdMutex<Vec<BatchAttempt>>>,
+    }
+
+    #[async_trait]
+    impl ChainLogHandler for TransientBatchLogHandler {
+        fn contract_addresses(&self) -> Vec<Address> {
+            Vec::new()
+        }
+
+        fn contract_addresses_map(&self) -> Arc<ContractAddresses> {
+            Arc::new(ContractAddresses::default())
+        }
+
+        fn contract_address_topics(&self, _contract: Address) -> Vec<B256> {
+            Vec::new()
+        }
+
+        async fn collect_log_event(&self, _log: SerializableLog, _is_synced: bool) -> crate::errors::Result<()> {
+            Ok(())
+        }
+
+        fn supports_atomic_batches(&self) -> bool {
+            true
+        }
+
+        async fn collect_log_events(
+            &self,
+            logs: Vec<SerializableLog>,
+            _is_synced: bool,
+            prefetched: PrefetchedLogData,
+        ) -> crate::errors::Result<()> {
+            self.received
+                .lock()
+                .expect("received batches mutex should not be poisoned")
+                .push((logs.clone(), prefetched));
+
+            if let Some(attempt_started) = &self.attempt_started {
+                attempt_started.notify_one();
+            }
+
+            if let Some(indexer_state) = &self.verification_failure {
+                indexer_state.mark_verification_failed();
+            }
+
+            if self.batch_calls.fetch_add(1, StdOrdering::SeqCst) < self.transient_failures {
+                // What the retry layer reports once it gives up on a 503.
+                return Err(CoreEthereumIndexerError::RpcError(RpcError::AlloyRpcError(
+                    TransportErrorKind::custom_str("Max retries exceeded 503 Service Unavailable"),
+                )));
+            }
+
+            Ok(())
+        }
+    }
+
+    /// Handler whose whole-block batch fails with `ProcessError`, and whose per-log replay then
+    /// fails transiently a fixed number of times before succeeding.
+    #[derive(Clone)]
+    struct FallbackTransientLogHandler {
+        /// Number of single-log batch calls made so far.
+        single_log_calls: Arc<StdAtomicUsize>,
+        /// Number of leading single-log calls that fail with the transient error.
+        transient_failures: usize,
+        /// Notified when a single-log attempt starts.
+        attempt_started: Option<Arc<Notify>>,
+    }
+
+    #[async_trait]
+    impl ChainLogHandler for FallbackTransientLogHandler {
+        fn contract_addresses(&self) -> Vec<Address> {
+            Vec::new()
+        }
+
+        fn contract_addresses_map(&self) -> Arc<ContractAddresses> {
+            Arc::new(ContractAddresses::default())
+        }
+
+        fn contract_address_topics(&self, _contract: Address) -> Vec<B256> {
+            Vec::new()
+        }
+
+        async fn collect_log_event(&self, _log: SerializableLog, _is_synced: bool) -> crate::errors::Result<()> {
+            Ok(())
+        }
+
+        fn supports_atomic_batches(&self) -> bool {
+            true
+        }
+
+        async fn collect_log_events(
+            &self,
+            logs: Vec<SerializableLog>,
+            _is_synced: bool,
+            _prefetched: PrefetchedLogData,
+        ) -> crate::errors::Result<()> {
+            if logs.len() > 1 {
+                return Err(CoreEthereumIndexerError::ProcessError("log cannot be decoded".into()));
+            }
+
+            if let Some(attempt_started) = &self.attempt_started {
+                attempt_started.notify_one();
+            }
+
+            if self.single_log_calls.fetch_add(1, StdOrdering::SeqCst) < self.transient_failures {
+                return Err(CoreEthereumIndexerError::RpcError(RpcError::AlloyRpcError(
+                    TransportErrorKind::custom_str("Max retries exceeded 503 Service Unavailable"),
+                )));
+            }
+
+            Ok(())
+        }
+    }
+
+    /// Handler that fails its whole-block batch with a transient RPC error after marking
+    /// verification failed, to exercise the halt path from inside a batch retry.
+    #[derive(Clone)]
+    struct HaltingBatchLogHandler {
+        address: Address,
+        topic: B256,
+        indexer_state: IndexerState,
+        first_batch_attempted: Arc<Notify>,
+        second_block_attempted: Arc<Notify>,
+    }
+
+    #[async_trait]
+    impl ChainLogHandler for HaltingBatchLogHandler {
+        fn contract_addresses(&self) -> Vec<Address> {
+            vec![self.address]
+        }
+
+        fn contract_addresses_map(&self) -> Arc<ContractAddresses> {
+            Arc::new(ContractAddresses::default())
+        }
+
+        fn contract_address_topics(&self, _contract: Address) -> Vec<B256> {
+            vec![self.topic]
+        }
+
+        async fn collect_log_event(&self, _log: SerializableLog, _is_synced: bool) -> crate::errors::Result<()> {
+            Ok(())
+        }
+
+        fn supports_atomic_batches(&self) -> bool {
+            true
+        }
+
+        async fn collect_log_events(
+            &self,
+            logs: Vec<SerializableLog>,
+            _is_synced: bool,
+            _prefetched: PrefetchedLogData,
+        ) -> crate::errors::Result<()> {
+            match logs.first().map(|log| log.block_number) {
+                Some(1) => {
+                    self.indexer_state.mark_verification_failed();
+                    self.first_batch_attempted.notify_one();
+                    Err(CoreEthereumIndexerError::RpcError(RpcError::AlloyRpcError(
+                        TransportErrorKind::custom_str("Max retries exceeded 503 Service Unavailable"),
+                    )))
+                }
+                Some(2) => {
+                    self.second_block_attempted.notify_one();
+                    Ok(())
+                }
+                _ => Ok(()),
+            }
+        }
+    }
+
     /// Handler recording, per block, when its pre-fetch started and finished.
     #[derive(Clone, Default)]
     struct PrefetchTrackingLogHandler {
@@ -3426,7 +3769,17 @@ mod tests {
     }
 
     /// Stores two logs of one block and runs `process_block` against the given handler.
-    async fn process_block_with(db: &BlokliDb, handler: &FailingBatchLogHandler) -> anyhow::Result<Option<()>> {
+    ///
+    /// Returns the processing result and the stored logs, in the order they were stored.
+    async fn process_block_with<U>(
+        db: &BlokliDb,
+        handler: &U,
+        indexer_state: &IndexerState,
+        prefetched: PrefetchedLogData,
+    ) -> anyhow::Result<(Option<()>, Vec<SerializableLog>)>
+    where
+        U: ChainLogHandler + Send + Sync + 'static,
+    {
         let first_log = SerializableLog {
             address: Address::new(b"my address 123456789"),
             topics: vec![Hash::create(&[b"my topic"]).into()],
@@ -3445,23 +3798,26 @@ mod tests {
             ..first_log.clone()
         };
         db.store_logs(vec![first_log.clone(), second_log.clone()]).await?;
+        let block = BlockWithLogs {
+            block_id: first_log.block_number,
+            logs: BTreeSet::from([first_log, second_log]),
+        };
+        // The order `process_block` hands the block's logs to the handler.
+        let ordered_logs = block.logs.iter().cloned().collect::<Vec<_>>();
 
-        Ok(
-            Indexer::<MockHoprIndexerOps, FailingBatchLogHandler, BlokliDb>::process_block(
-                db,
-                handler,
-                BlockWithLogs {
-                    block_id: first_log.block_number,
-                    logs: BTreeSet::from([first_log, second_log]),
-                },
-                false,
-                false,
-                &IndexerState::default(),
-                false,
-                PrefetchedLogData::default(),
-            )
-            .await,
+        let result = Indexer::<MockHoprIndexerOps, U, BlokliDb>::process_block(
+            db,
+            handler,
+            block,
+            false,
+            false,
+            indexer_state,
+            false,
+            prefetched,
         )
+        .await;
+
+        Ok((result, ordered_logs))
     }
 
     #[tokio::test]
@@ -3473,8 +3829,323 @@ mod tests {
             error: || CoreEthereumIndexerError::ProcessError("log cannot be decoded".into()),
         };
 
-        assert!(process_block_with(&db, &handler).await?.is_some());
+        let (processed, _logs) =
+            process_block_with(&db, &handler, &IndexerState::default(), PrefetchedLogData::default()).await?;
+
+        assert!(processed.is_some());
         assert_eq!(handler.single_log_calls.load(StdOrdering::SeqCst), 2);
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_process_block_replays_a_batch_that_failed_with_a_transient_rpc_error() -> anyhow::Result<()> {
+        let db = BlokliDb::new_in_memory().await?;
+        let received = Arc::new(StdMutex::new(Vec::new()));
+        let handler = TransientBatchLogHandler {
+            batch_calls: Arc::new(StdAtomicUsize::new(0)),
+            transient_failures: 2,
+            attempt_started: None,
+            verification_failure: None,
+            received: received.clone(),
+        };
+        // Non-empty pre-fetched chain data: every replay must get the same data as the original
+        // batch instead of fetching or dropping it.
+        let mut prefetched = PrefetchedLogData::from(PrefetchedTransactions::from([(
+            Hash::create(&[b"my first tx hash"]),
+            vec![1, 2, 3],
+        )]));
+        prefetched.safe_discovery_logs.insert(
+            (Address::from([0x22; 20]), 100),
+            vec![SerializableLog {
+                address: Address::from([0x22; 20]),
+                block_number: 100,
+                ..Default::default()
+            }],
+        );
+
+        let (processed, logs) = process_block_with(&db, &handler, &IndexerState::default(), prefetched.clone()).await?;
+
+        assert!(processed.is_some());
+        // Both failed batches were replayed instead of falling back to per-log processing.
+        assert_eq!(handler.batch_calls.load(StdOrdering::SeqCst), 3);
+        for log in logs.clone() {
+            assert_eq!(
+                db.get_log(log.block_number, log.tx_index, log.log_index)
+                    .await?
+                    .processed,
+                Some(true)
+            );
+        }
+
+        // Every attempt received the expected logs in the same order and the same pre-fetched data.
+        let attempts = received.lock().expect("received batches mutex should not be poisoned");
+        assert_eq!(attempts.len(), 3);
+        assert_eq!(attempts[0].0, logs);
+        for (attempt_logs, attempt_prefetched) in attempts.iter() {
+            assert_eq!(attempt_logs, &logs);
+            assert_eq!(attempt_prefetched.transactions, prefetched.transactions);
+            assert_eq!(attempt_prefetched.safe_discovery_logs, prefetched.safe_discovery_logs);
+        }
+
+        Ok(())
+    }
+
+    /// A synchronized API read must not wait for the whole RPC outage: the batch releases the
+    /// processing lock while it waits to retry.
+    #[tokio::test]
+    async fn test_process_block_releases_the_processing_lock_between_batch_retries() -> anyhow::Result<()> {
+        let db = BlokliDb::new_in_memory().await?;
+        let indexer_state = IndexerState::default();
+        let attempt_started = Arc::new(Notify::new());
+        let handler = TransientBatchLogHandler {
+            batch_calls: Arc::new(StdAtomicUsize::new(0)),
+            transient_failures: 2,
+            attempt_started: Some(attempt_started.clone()),
+            verification_failure: None,
+            received: Arc::new(StdMutex::new(Vec::new())),
+        };
+
+        // The read waits for the first attempt, so the processing lock is held when it queues
+        // behind it. Tokio's fair RwLock then hands the read the lock during a backoff, before the
+        // next attempt takes it again.
+        let (block_result, calls_when_read) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(
+                process_block_with(&db, &handler, &indexer_state, PrefetchedLogData::default()),
+                async {
+                    attempt_started.notified().await;
+                    indexer_state
+                        .read_synchronized(Duration::from_secs(1), async {
+                            handler.batch_calls.load(StdOrdering::SeqCst)
+                        })
+                        .await
+                }
+            )
+        })
+        .await
+        .expect("the batch must release the processing lock while it waits to retry");
+
+        let (processed, _logs) = block_result?;
+        let calls_when_read = calls_when_read.expect("the watermark read must not time out");
+        assert!(processed.is_some());
+        assert_eq!(handler.batch_calls.load(StdOrdering::SeqCst), 3);
+        assert!(
+            calls_when_read < 3,
+            "the read must run between retries, not only after the block completes (batch calls: {calls_when_read})"
+        );
+
+        Ok(())
+    }
+
+    /// The per-log fallback may already have committed and published earlier logs, so a read that
+    /// took the lock during a retry would miss them: the lock stays held there.
+    #[tokio::test]
+    async fn test_process_block_keeps_the_processing_lock_during_a_per_log_retry() -> anyhow::Result<()> {
+        let db = BlokliDb::new_in_memory().await?;
+        let indexer_state = IndexerState::default();
+        let attempt_started = Arc::new(Notify::new());
+        let handler = FallbackTransientLogHandler {
+            single_log_calls: Arc::new(StdAtomicUsize::new(0)),
+            transient_failures: 1,
+            attempt_started: Some(attempt_started.clone()),
+        };
+
+        // The read queues while the first log is replayed and can only run once the block is
+        // complete, because the fallback keeps the processing lock across its retry.
+        let (block_result, second_log_processed_when_read) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(
+                process_block_with(&db, &handler, &indexer_state, PrefetchedLogData::default()),
+                async {
+                    attempt_started.notified().await;
+                    indexer_state
+                        .read_synchronized(Duration::from_secs(1), async {
+                            db.get_log(100, 2, 3).await.ok().and_then(|log| log.processed)
+                        })
+                        .await
+                }
+            )
+        })
+        .await
+        .expect("the block must complete while the read waits for it");
+
+        let (processed, _logs) = block_result?;
+        assert!(processed.is_some());
+        // Two logs, and the first log's first attempt fails transiently.
+        assert_eq!(handler.single_log_calls.load(StdOrdering::SeqCst), 3);
+        assert_eq!(
+            second_log_processed_when_read.expect("the watermark read must not time out"),
+            Some(true),
+            "the read must only observe the block once every log of it is processed"
+        );
+
+        Ok(())
+    }
+
+    /// A reorg correction writes state at the block before its logs are dispatched, so the
+    /// whole-block batch must keep the processing lock across a retry.
+    #[tokio::test]
+    async fn test_process_block_keeps_the_processing_lock_after_a_reorg_correction() -> anyhow::Result<()> {
+        let db = BlokliDb::new_in_memory().await?;
+        let indexer_state = IndexerState::default();
+        let attempt_started = Arc::new(Notify::new());
+        let handler = TransientBatchLogHandler {
+            batch_calls: Arc::new(StdAtomicUsize::new(0)),
+            transient_failures: 1,
+            attempt_started: Some(attempt_started.clone()),
+            verification_failure: None,
+            received: Arc::new(StdMutex::new(Vec::new())),
+        };
+
+        let removed_log = SerializableLog {
+            address: Address::new(b"my address 123456789"),
+            topics: vec![Hash::create(&[b"my topic"]).into()],
+            data: vec![1, 2, 3],
+            tx_hash: Hash::create(&[b"my removed tx hash"]).into(),
+            block_hash: Hash::create(&[b"my block hash"]).into(),
+            tx_index: 1,
+            block_number: 100,
+            log_index: 2,
+            removed: true,
+            ..Default::default()
+        };
+        let canonical_log = SerializableLog {
+            tx_hash: Hash::create(&[b"my canonical tx hash"]).into(),
+            tx_index: 2,
+            log_index: 3,
+            removed: false,
+            ..removed_log.clone()
+        };
+        db.store_logs(vec![removed_log.clone(), canonical_log.clone()]).await?;
+
+        // The removed log makes `detect_reorg` fire; `handle_reorg` finds no channel state to
+        // correct and returns Ok, which is what keeps the lock held for the batch below.
+        let (block_result, canonical_processed_when_read) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(
+                Indexer::<MockHoprIndexerOps, TransientBatchLogHandler, BlokliDb>::process_block(
+                    &db,
+                    &handler,
+                    BlockWithLogs {
+                        block_id: canonical_log.block_number,
+                        logs: BTreeSet::from([removed_log.clone(), canonical_log.clone()]),
+                    },
+                    false,
+                    false,
+                    &indexer_state,
+                    false,
+                    PrefetchedLogData::default(),
+                ),
+                async {
+                    attempt_started.notified().await;
+                    indexer_state
+                        .read_synchronized(Duration::from_secs(1), async {
+                            db.get_log(100, 2, 3).await.ok().and_then(|log| log.processed)
+                        })
+                        .await
+                }
+            )
+        })
+        .await
+        .expect("the block must complete while the read waits for it");
+
+        assert!(block_result.is_some());
+        // One failing attempt and one successful replay of the block's only dispatchable log.
+        assert_eq!(handler.batch_calls.load(StdOrdering::SeqCst), 2);
+        assert_eq!(
+            canonical_processed_when_read.expect("the watermark read must not time out"),
+            Some(true),
+            "the read must only observe the block once every log of it is processed"
+        );
+
+        Ok(())
+    }
+
+    /// Verification can fail while a batch waits to retry. The batch must not be replayed and
+    /// `process_block` must return without marking anything, so the caller can take its halt path.
+    #[tokio::test]
+    async fn test_process_block_stops_a_batch_retry_when_verification_fails() -> anyhow::Result<()> {
+        let db = BlokliDb::new_in_memory().await?;
+        let indexer_state = IndexerState::default();
+        let handler = TransientBatchLogHandler {
+            batch_calls: Arc::new(StdAtomicUsize::new(0)),
+            // Never recover on its own: only the verification check can stop the retries.
+            transient_failures: usize::MAX,
+            attempt_started: None,
+            verification_failure: Some(indexer_state.clone()),
+            received: Arc::new(StdMutex::new(Vec::new())),
+        };
+
+        let (processed, logs) = tokio::time::timeout(
+            HALT_SETUP_TIMEOUT,
+            process_block_with(&db, &handler, &indexer_state, PrefetchedLogData::default()),
+        )
+        .await
+        .expect("a halted block must return instead of parking")?;
+
+        assert!(processed.is_none());
+        assert_eq!(handler.batch_calls.load(StdOrdering::SeqCst), 1);
+        for log in logs {
+            assert_eq!(
+                db.get_log(log.block_number, log.tx_index, log.log_index)
+                    .await?
+                    .processed,
+                Some(false),
+                "a halted block must not mark its logs processed"
+            );
+        }
+
+        Ok(())
+    }
+
+    /// The verification check must run after the retry has taken the lock again. A synchronized
+    /// read can hold the lock while the flag is set, and a check made before re-acquiring would
+    /// let the next attempt through once the read releases it.
+    #[tokio::test]
+    async fn test_process_block_checks_verification_after_reacquiring_the_lock() -> anyhow::Result<()> {
+        let db = BlokliDb::new_in_memory().await?;
+        let indexer_state = IndexerState::default();
+        let attempt_started = Arc::new(Notify::new());
+        let handler = TransientBatchLogHandler {
+            batch_calls: Arc::new(StdAtomicUsize::new(0)),
+            // Never recover on its own: only the verification check can stop the retries.
+            transient_failures: usize::MAX,
+            attempt_started: Some(attempt_started.clone()),
+            verification_failure: None,
+            received: Arc::new(StdMutex::new(Vec::new())),
+        };
+
+        let block = tokio::spawn({
+            let db = db.clone();
+            let handler = handler.clone();
+            let indexer_state = indexer_state.clone();
+            async move { process_block_with(&db, &handler, &indexer_state, PrefetchedLogData::default()).await }
+        });
+
+        // The first attempt holds the processing lock. Queue a read behind it: tokio's fair lock
+        // hands the read the lock when the retry releases it for the backoff, so the retry's
+        // re-acquire then waits behind the read.
+        attempt_started.notified().await;
+        let read_guard = indexer_state.acquire_watermark_lock().await;
+
+        // While a writer waits, a fair RwLock refuses new readers. Waiting until a read cannot be
+        // taken at once shows that the retry is queued behind the held read.
+        tokio::time::timeout(HALT_SETUP_TIMEOUT, async {
+            while indexer_state.acquire_watermark_lock().now_or_never().is_some() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the retry must queue for the processing lock");
+
+        // The flag is set while the retry waits for the lock.
+        indexer_state.mark_verification_failed();
+        drop(read_guard);
+
+        let (processed, _logs) = tokio::time::timeout(HALT_SETUP_TIMEOUT, block)
+            .await
+            .expect("the halted block must return")??;
+
+        assert!(processed.is_none());
+        assert_eq!(handler.batch_calls.load(StdOrdering::SeqCst), 1);
 
         Ok(())
     }
@@ -3490,7 +4161,27 @@ mod tests {
             error: || CoreEthereumIndexerError::DbApiError(DbSqlError::Construction("commit failed".into())),
         };
 
-        let _ = process_block_with(&db, &handler).await;
+        let _ = process_block_with(&db, &handler, &IndexerState::default(), PrefetchedLogData::default()).await;
+    }
+
+    #[tokio::test]
+    #[should_panic(expected = "unknown transaction outcome")]
+    async fn test_process_block_does_not_replay_a_batch_that_failed_with_a_json_rpc_error() {
+        let db = BlokliDb::new_in_memory().await.expect("in-memory db");
+        let handler = FailingBatchLogHandler {
+            single_log_calls: Arc::new(StdAtomicUsize::new(0)),
+            // The node answered, so replaying the batch would fail the same way: only transport
+            // failures are replayed, and every other non-processing error still panics.
+            error: || {
+                CoreEthereumIndexerError::RpcError(RpcError::AlloyRpcError(AlloyRpcError::ErrorResp(ErrorPayload {
+                    code: -32000,
+                    message: "execution reverted".into(),
+                    data: None,
+                })))
+            },
+        };
+
+        let _ = process_block_with(&db, &handler, &IndexerState::default(), PrefetchedLogData::default()).await;
     }
 
     #[tokio::test]
@@ -3884,6 +4575,60 @@ mod tests {
         .await;
         assert!(indexer_state.verification_failed());
         assert_eq!(db.get_logs_count(None, None).await?, 1);
+        tokio::time::timeout(HALT_SETUP_TIMEOUT, task).await???.abort();
+        Ok(())
+    }
+
+    /// A batch that stops because verification failed must leave the historical phase and release
+    /// the startup wait, instead of parking inside `process_block`.
+    #[tokio::test]
+    async fn test_historical_phase_returns_when_verification_fails_during_a_batch_retry() -> anyhow::Result<()> {
+        let addr = Address::new(b"my address 123456789");
+        let topic = Hash::create(&[b"my topic"]);
+        let db = BlokliDb::new_in_memory().await?;
+        db.ensure_logs_origin(vec![(addr, topic)]).await?;
+
+        let indexer_state = IndexerState::default();
+        let first_batch_attempted = Arc::new(Notify::new());
+        let second_block_attempted = Arc::new(Notify::new());
+        let handler = HaltingBatchLogHandler {
+            address: addr,
+            topic: B256::from_slice(topic.as_ref()),
+            indexer_state: indexer_state.clone(),
+            first_batch_attempted: first_batch_attempted.clone(),
+            second_block_attempted: second_block_attempted.clone(),
+        };
+
+        let first_block = BlockWithLogs {
+            block_id: 1,
+            logs: build_announcement_logs(addr, 1, 1, 0)?.into_iter().collect(),
+        };
+        let second_block = BlockWithLogs {
+            block_id: 2,
+            logs: build_announcement_logs(addr, 1, 2, 0)?.into_iter().collect(),
+        };
+        let mut rpc = mock_rpc();
+        rpc.expect_block_number().times(2).returning(|| Ok(2));
+        rpc.expect_get_channel_closure_notice_period()
+            .returning(|| Ok(Duration::from_secs(1)));
+        rpc.expect_try_stream_logs()
+            .times(1)
+            .withf(|start: &u64, _, is_synced: &bool| *start == 1 && !*is_synced)
+            .return_once(move |_, _, _| Ok(Box::pin(futures::stream::iter(vec![first_block, second_block]))));
+
+        let indexer = Indexer::new(rpc, handler, db.clone(), test_indexer_config(1), indexer_state.clone())
+            .without_panic_on_completion();
+        let task = tokio::spawn(async move { indexer.start().await });
+
+        wait_for_setup(&first_batch_attempted, "first_batch_attempted").await;
+        assert_halts_without_progress(
+            second_block_attempted.notified(),
+            "historical loop must not process the next block after a batch halt",
+        )
+        .await;
+        assert!(indexer_state.verification_failed());
+        assert_eq!(db.get_logs_count(None, None).await?, 1);
+        // The startup wait must be released instead of hanging on a parked batch.
         tokio::time::timeout(HALT_SETUP_TIMEOUT, task).await???.abort();
         Ok(())
     }

@@ -6,7 +6,7 @@ license     = "GPL-3.0-only"
 name        = "blokli-db-migration"
 publish     = false
 repository  = "https://github.com/hoprnet/blokli"
-version     = "0.13.0"
+version     = "0.13.1"
 
 [features]
 default = ["sqlite"]
@@ -19,6 +19,9 @@ path = "src/lib.rs"
 [[bin]]
 name = "migration"
 path = "src/main.rs"
+
+[lints]
+workspace = true
 
 [dependencies]
 sea-orm-migration = { workspace = true }

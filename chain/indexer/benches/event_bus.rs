@@ -20,7 +20,7 @@ use std::{
 use blokli_api_types::{
     Account, Channel, ChannelStatePosition, ChannelStatus, ChannelUpdate, TicketParameters, TokenValueString, UInt64,
 };
-use blokli_chain_indexer::state::{IndexerEvent, IndexerState};
+use blokli_chain_indexer::state::{IndexerEvent, IndexerState, PublishedEvent};
 use criterion::{BenchmarkId, Criterion, Throughput};
 use tokio::{
     runtime::{Builder, Runtime},
@@ -141,9 +141,9 @@ impl Delivered for IndexerEvent {
     }
 }
 
-impl Delivered for Arc<IndexerEvent> {
+impl Delivered for Arc<PublishedEvent> {
     fn handle(self, interest: Interest) {
-        match (&*self, interest) {
+        match (self.event(), interest) {
             (IndexerEvent::ChannelUpdated(update), Interest::Consumes) => {
                 black_box(ChannelUpdate::clone(update));
             }

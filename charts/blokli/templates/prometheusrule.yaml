@@ -157,6 +157,29 @@ spec:
         app_kubernetes_io_name: {{ $appName }}
     {{- end }}
     {{- end }}
+    {{- with $r.safeGapZero }}
+    {{- if .enabled }}
+    - alert: blokli-safe-gap-zero
+      annotations:
+        summary: Blokli sees the safe block equal to the latest block.
+        # A zero gap means the RPC endpoint serves safe as latest. In the safe_or_depth and safe modes the
+        # confirmed block then equals the latest block and the indexer runs without confirmations. The gauge is
+        # unset while safe is unavailable, so missing data does not fire this alert. The gauge does not carry the
+        # confirmation mode, so the alert also matches in depth mode, where the zero gap is harmless.
+        # See runbooks/blokli-safe-gap-zero.md.
+        description: >-
+          The safe block of Blokli in network {{ $network }} has equalled the latest block for over
+          {{ .for }}. The RPC endpoint may serve the safe tag as latest, so the indexer may run without
+          confirmations in the safe_or_depth and safe modes.
+        runbook_url: https://github.com/hoprnet/blokli/blob/main/runbooks/blokli-safe-gap-zero.md
+      expr: blokli_safe_gap_blocks{job="{{ $fullname }}"} == 0
+      for: {{ .for }}
+      labels:
+        severity: warning
+        network: {{ $network }}
+        namespace: {{ $namespace }}
+    {{- end }}
+    {{- end }}
     {{- with $r.transactionFailedShort }}
     {{- if .enabled }}
     - alert: blokli-transaction-failed-short

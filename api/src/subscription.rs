@@ -8,16 +8,18 @@ use async_stream::{stream, try_stream};
 use blokli_api_types::{
     Account, Channel, ChannelStateCursor, ChannelStatePosition, ChannelUpdate, CurvyCommittedNote,
     CurvyCommittedNullifier, CurvyEventPosition, CurvyPendingNote, OpenedChannelsGraphEntry, RedeemTicketDetails, Safe,
-    ServiceRegistryConfig, ServiceTypeUpdate, ServiceTypeUpdateKind, ServiceUpdate, ServiceUpdateKind,
-    TicketParameters, TokenValueString, Transaction, UInt64,
+    SafeHoprApproval, ServiceRegistryConfig, ServiceTypeUpdate, ServiceTypeUpdateKind, ServiceUpdate,
+    ServiceUpdateKind, TicketParameters, TokenValueString, Transaction, UInt64,
 };
 use blokli_chain_api::transaction_store::{
     TransactionEvent, TransactionStatus as StoreTransactionStatus, TransactionStore,
 };
 use blokli_chain_indexer::{
     IndexerState,
-    state::{IndexerEvent, RedeemTicketDetailsInfo},
+    state::{IndexerEvent, PublishedEvent, RedeemTicketDetailsInfo, SynchronizedReadError},
 };
+use blokli_chain_rpc::{HoprIndexerRpcOperations, ReqwestClient, rpc::RpcOperations};
+use blokli_chain_types::ContractAddresses;
 use blokli_db_entity::{
     chain_info,
     chain_info::Entity as ChainInfoEntity,
@@ -57,19 +59,62 @@ use crate::{
         transaction_from_record,
     },
     curvy::{self, CurvyEventTable},
-    errors,
+    errors, metrics,
     query::owners_for_safe,
     readiness::{ReadinessChecker, ReadinessState},
     snapshot::{SnapshotLimiter, SnapshotPoint, SubscriptionSnapshots},
     validation::{parse_service_type, validate_eth_address},
 };
 
-/// Builds the error for a read that held the indexer's watermark lock for too long
-fn synchronized_read_timed_out(operation: &str) -> async_graphql::Error {
-    async_graphql::Error::new(errors::messages::synchronized_read_timed_out(
-        operation,
-        SYNCHRONIZED_READ_TIMEOUT,
-    ))
+/// The `initial` allowance of `safe`, then each different value approved by the Safe, until shutdown or bus closure.
+///
+/// A shutdown during the first read ends the stream before anything is sent. Events published during the read
+/// wait in the receiver, so a read slower than the bus capacity ends the stream with SUBSCRIPTION_LAGGED.
+fn safe_allowance_stream(
+    safe: Address,
+    initial: impl Future<Output = Result<PrimitiveHoprBalance>> + Send + 'static,
+    mut events: Receiver<Arc<PublishedEvent>>,
+    mut shutdown: Receiver<()>,
+) -> impl Stream<Item = Result<PrimitiveHoprBalance>> {
+    try_stream! {
+        let initial = tokio::select! {
+            biased;
+            _ = shutdown.recv() => None,
+            read = initial => Some(read),
+        };
+        let Some(initial) = initial else { return };
+        let mut last = initial?;
+        yield last;
+
+        loop {
+            let event = tokio::select! {
+                biased;
+                _ = shutdown.recv() => Ok(None),
+                event = events.recv() => match event {
+                    Ok(event) => Ok(Some(event)),
+                    Err(async_broadcast::RecvError::Closed) => Ok(None),
+                    Err(async_broadcast::RecvError::Overflowed(missed)) => {
+                        metrics::add_events_lost(missed);
+                        Err(errors::graphql_subscription_lagged_error("safeHoprApproval", missed))
+                    }
+                },
+            }?;
+            let Some(event) = event else { break };
+            if let IndexerEvent::SafeHoprAllowanceUpdated { safe: updated, allowance } = *event.event()
+                && updated == safe
+                && allowance != last
+            {
+                last = allowance;
+                metrics::observe_emit_latency(Some(event.published_at));
+                yield allowance;
+            }
+        }
+    }
+}
+
+/// Builds the error for a synchronized read that gave up, keeping a busy indexer apart from a slow read
+fn synchronized_read_timed_out(operation: &str, error: SynchronizedReadError) -> async_graphql::Error {
+    errors::graphql_error(errors::synchronized_read_failed(operation, error))
 }
 
 /// Runs the database load of a snapshot once the limiter admits it
@@ -149,7 +194,7 @@ fn shuffled_order(len: usize) -> Vec<usize> {
 async fn capture_service_registry_config_synchronized(
     indexer_state: &IndexerState,
     db: &DatabaseConnection,
-) -> Result<(ServiceRegistryConfig, Receiver<Arc<IndexerEvent>>, Receiver<()>)> {
+) -> Result<(ServiceRegistryConfig, Receiver<Arc<PublishedEvent>>, Receiver<()>)> {
     indexer_state
         .read_synchronized(SYNCHRONIZED_READ_TIMEOUT, async {
             let model = ServiceRegistryConfigEntity::find()
@@ -172,7 +217,7 @@ async fn capture_service_registry_config_synchronized(
             Ok((config, event_receiver, shutdown_receiver))
         })
         .await
-        .map_err(|_| synchronized_read_timed_out("service registry config query"))?
+        .map_err(|error| synchronized_read_timed_out("service registry config query", error))?
 }
 
 async fn query_service_entries_at_watermark(
@@ -207,7 +252,7 @@ async fn capture_service_types_synchronized(
     indexer_state: &IndexerState,
     db: &DatabaseConnection,
     service_type: Option<&ServiceType>,
-) -> Result<(Vec<ServiceTypeUpdate>, Receiver<Arc<IndexerEvent>>, Receiver<()>)> {
+) -> Result<(Vec<ServiceTypeUpdate>, Receiver<Arc<PublishedEvent>>, Receiver<()>)> {
     indexer_state
         .read_synchronized(SYNCHRONIZED_READ_TIMEOUT, async {
             let aggregates = match service_type {
@@ -235,7 +280,7 @@ async fn capture_service_types_synchronized(
             ))
         })
         .await
-        .map_err(|_| synchronized_read_timed_out("service type snapshot"))?
+        .map_err(|error| synchronized_read_timed_out("service type snapshot", error))?
 }
 
 /// Watermark representing the last fully processed blockchain position
@@ -278,7 +323,7 @@ pub struct Watermark {
 async fn capture_watermark_synchronized(
     indexer_state: &IndexerState,
     db: &DatabaseConnection,
-) -> Result<(Watermark, Receiver<Arc<IndexerEvent>>, Receiver<()>)> {
+) -> Result<(Watermark, Receiver<Arc<PublishedEvent>>, Receiver<()>)> {
     capture_snapshot_point_synchronized(indexer_state, db)
         .await
         .map(|(watermark, _, event_receiver, shutdown_receiver)| (watermark, event_receiver, shutdown_receiver))
@@ -293,7 +338,7 @@ async fn capture_watermark_synchronized(
 async fn capture_snapshot_point_synchronized(
     indexer_state: &IndexerState,
     db: &DatabaseConnection,
-) -> Result<(Watermark, SnapshotPoint, Receiver<Arc<IndexerEvent>>, Receiver<()>)> {
+) -> Result<(Watermark, SnapshotPoint, Receiver<Arc<PublishedEvent>>, Receiver<()>)> {
     // Acquire read lock - this waits for any in-progress block processing to complete.
     // The read is bounded: the indexer cannot process a block while the lock is held.
     indexer_state
@@ -330,7 +375,7 @@ async fn capture_snapshot_point_synchronized(
             Ok((watermark, point, event_receiver, shutdown_receiver))
         })
         .await
-        .map_err(|_| synchronized_read_timed_out("chain_info query"))?
+        .map_err(|error| synchronized_read_timed_out("chain_info query", error))?
 }
 
 /// Queries all non-closed channels at a specific watermark
@@ -732,6 +777,17 @@ fn cursor_to_watermark(cursor: ChannelStateCursor) -> Result<Watermark> {
     })
 }
 
+/// Rejects a resume cursor from a block the indexer has not reached
+///
+/// Compared by block only: the indexer commits a block atomically before advancing the watermark, so a position
+/// inside the watermark block is never ahead of the index.
+fn ensure_cursor_not_ahead(after: &Watermark, watermark: &Watermark) -> Result<()> {
+    if after.block > watermark.block {
+        return Err(errors::cursor_ahead_of_index(after.block, watermark.block));
+    }
+    Ok(())
+}
+
 /// The cursor of the last snapshot entry: everything up to the watermark has been sent
 fn watermark_position(watermark: &Watermark) -> Option<ChannelStatePosition> {
     ChannelStatePosition::from_published(watermark.block, watermark.tx_index, watermark.log_index)
@@ -840,7 +896,7 @@ where
 
 fn curvy_event_stream<T, H, F>(
     historical: H,
-    mut event_receiver: Receiver<Arc<IndexerEvent>>,
+    mut event_receiver: Receiver<Arc<PublishedEvent>>,
     mut shutdown_receiver: Receiver<()>,
     start_block: Option<u64>,
     select: F,
@@ -892,6 +948,7 @@ where
                         Ok(event) => Ok(event),
                         Err(async_broadcast::RecvError::Closed) => return,
                         Err(async_broadcast::RecvError::Overflowed(count)) => {
+                            metrics::add_events_lost(count);
                             Err(errors::graphql_subscription_lagged_error(
                                 "Curvy subscription event bus",
                                 count,
@@ -900,10 +957,11 @@ where
                     }
                 }
             }?;
-            if let Some(event) = select(&event)
-                && start_block.is_none_or(|start_block| event.position().block.0 >= start_block)
+            if let Some(selected) = select(event.event())
+                && start_block.is_none_or(|start_block| selected.position().block.0 >= start_block)
             {
-                yield event;
+                metrics::observe_emit_latency(Some(event.published_at));
+                yield selected;
             }
         }
     }
@@ -936,6 +994,65 @@ pub struct SubscriptionRoot;
 
 #[Subscription]
 impl SubscriptionRoot {
+    /// Subscribe to the wxHOPR allowance an indexed Safe grants to the Channels contract.
+    ///
+    /// Emits the current allowance read from the chain, then each new value from the Safe's Approval logs (an
+    /// explicit approve, or a Channels transferFrom that spends it). The chain read can be ahead of the indexer, so
+    /// an older value may follow it briefly. A Safe that is not indexed is rejected with NOT_FOUND. Lag reports
+    /// SUBSCRIPTION_LAGGED and ends the stream; a reorganization or shutdown also ends it.
+    #[graphql(name = "safeHoprApproval")]
+    async fn safe_hopr_approval(
+        &self,
+        ctx: &Context<'_>,
+        #[graphql(desc = "Safe contract address (hexadecimal, with or without 0x prefix)")] address: String,
+    ) -> Result<impl Stream<Item = Result<SafeHoprApproval>>> {
+        validate_eth_address(&address)
+            .map_err(|error| errors::graphql_error(errors::invalid_address_query_failed(error.message)))?;
+        let safe = Address::from_hex(&address)
+            .map_err(|error| errors::graphql_error(errors::invalid_address_query_failed(error.to_string())))?;
+        let channels = ctx.data::<ContractAddresses>()?.channels;
+        let rpc = ctx.data::<Arc<RpcOperations<ReqwestClient>>>()?.clone();
+        let db = ctx.data::<DatabaseConnection>()?;
+        let indexer_state = ctx.data::<IndexerState>()?;
+
+        // The indexer only requests Approval logs of indexed Safes; any other address would never get an update.
+        if fetch_safe_by_address(db, safe.as_ref())
+            .await
+            .map_err(|error| errors::graphql_error(errors::query_failed("query Safe", error)))?
+            .is_none()
+        {
+            return Err(errors::graphql_error(errors::not_found("Safe", &address)));
+        }
+
+        // Under the coordination lock, so the stream starts at a block boundary and cannot miss a reorg
+        // signal. Bounded like the other synchronized reads, so a busy indexer fails the subscription
+        // instead of hanging it.
+        let (events, shutdown) = indexer_state
+            .read_synchronized(SYNCHRONIZED_READ_TIMEOUT, async {
+                (
+                    indexer_state.subscribe_to_events(),
+                    indexer_state.subscribe_to_shutdown(),
+                )
+            })
+            .await
+            .map_err(|error| synchronized_read_timed_out("subscribe to HOPR allowance updates", error))?;
+        let initial = async move {
+            rpc.get_hopr_allowance(safe, channels)
+                .await
+                .map_err(|error| errors::graphql_error(errors::rpc_query_failed("query HOPR allowance", error)))
+        };
+        let (owner, spender) = (safe.to_hex(), channels.to_hex());
+        Ok(
+            safe_allowance_stream(safe, initial, events, shutdown).map(move |allowance| {
+                allowance.map(|allowance| SafeHoprApproval {
+                    owner: owner.clone(),
+                    spender: spender.clone(),
+                    allowance: TokenValueString(allowance.to_string()),
+                })
+            }),
+        )
+    }
+
     /// Stream indexed Curvy `PendingNotes` entries with an optional historical phase.
     #[graphql(name = "curvyPendingNote")]
     async fn curvy_pending_note(
@@ -1256,7 +1373,8 @@ impl SubscriptionRoot {
 
                     // Receive event from event bus
                     event_result = event_receiver.recv() => {
-                        match event_result.as_deref() {
+                        let published_at = event_result.as_ref().ok().map(|published| published.published_at);
+                        match event_result.as_deref().map(PublishedEvent::event) {
                             Ok(IndexerEvent::ChannelUpdated(channel_update)) => {
                                 // Extract channel from event
                                 let channel = &channel_update.channel;
@@ -1270,6 +1388,7 @@ impl SubscriptionRoot {
                                     status,
                                 ) {
                                     debug!("Yielding channel update: {}", channel.concrete_channel_id);
+                                    metrics::observe_emit_latency(published_at);
                                     yield channel.clone();
                                 }
                             }
@@ -1296,6 +1415,7 @@ impl SubscriptionRoot {
                                 return;
                             }
                             Err(async_broadcast::RecvError::Overflowed(n)) => {
+                                metrics::add_events_lost(*n);
                                 warn!(
                                     subscription = "channelUpdated",
                                     missed = n,
@@ -1349,13 +1469,17 @@ impl SubscriptionRoot {
     /// the last cursor it received as `after`. Instead of the snapshot, it then receives the latest state of every
     /// channel that changed after that cursor, closed channels included and oldest change first, followed by live
     /// updates. No change is lost while the client was disconnected.
+    ///
+    /// A cursor from a block this server has not indexed yet is rejected with the error code
+    /// `CURSOR_AHEAD_OF_INDEX`; the client then subscribes without a cursor to start from a snapshot. A failure
+    /// while loading the initial state, or a lagging event bus, ends the stream with a terminal error.
     #[graphql(name = "openedChannelGraphUpdated")]
     async fn opened_channel_graph_updated(
         &self,
         ctx: &Context<'_>,
         #[graphql(desc = "Cursor of the last entry received; resumes with every channel change after it")]
         after: Option<ChannelStateCursor>,
-    ) -> Result<impl Stream<Item = OpenedChannelsGraphEntry>> {
+    ) -> Result<impl Stream<Item = Result<OpenedChannelsGraphEntry>>> {
         // Get dependencies from context
         let db = ctx.data::<DatabaseConnection>()?.clone();
         let indexer_state = ctx
@@ -1370,6 +1494,11 @@ impl SubscriptionRoot {
         // Capture watermark and subscribe to event bus (synchronized)
         let (watermark, point, mut event_receiver, mut shutdown_receiver) =
             capture_snapshot_point_synchronized(&indexer_state, &db).await?;
+
+        // A cursor from a block this server has not indexed cannot be resumed from: the client must start over
+        if let Some(after) = &after {
+            ensure_cursor_not_ahead(after, &watermark)?;
+        }
 
         Ok(stream! {
             match after {
@@ -1389,11 +1518,12 @@ impl SubscriptionRoot {
                                 return;
                             }
                             let cursor = channel_update.position;
-                            yield channel_update_to_graph_entry(channel_update, cursor);
+                            yield Ok(channel_update_to_graph_entry(channel_update, cursor));
                         }
                     }
                     Some(Err(e)) => {
                         error!(error = ?e, "failed to query channel changes to resume from");
+                        yield Err(e);
                         return; // Terminate subscription on error
                     }
                     None => return,
@@ -1419,11 +1549,12 @@ impl SubscriptionRoot {
                                 return;
                             }
                             let cursor = (index == last).then(|| watermark_position(&watermark)).flatten();
-                            yield channel_update_to_graph_entry(historical_channels[row].clone(), cursor);
+                            yield Ok(channel_update_to_graph_entry(historical_channels[row].clone(), cursor));
                         }
                     }
                     Some(Err(e)) => {
                         error!(error = ?e, "failed to query historical channels");
+                        yield Err(e);
                         return; // Terminate subscription on error
                     }
                     None => return,
@@ -1455,11 +1586,13 @@ impl SubscriptionRoot {
 
                     // Receive event from event bus
                     event_result = event_receiver.recv() => {
-                        match event_result.as_deref() {
+                        let published_at = event_result.as_ref().ok().map(|published| published.published_at);
+                        match event_result.as_deref().map(PublishedEvent::event) {
                             Ok(IndexerEvent::ChannelUpdated(channel_update)) => {
                                 // Convert from ChannelUpdate (internal) to OpenedChannelsGraphEntry (API)
                                 let cursor = channel_update.position;
-                                yield channel_update_to_graph_entry(ChannelUpdate::clone(channel_update), cursor);
+                                metrics::observe_emit_latency(published_at);
+                                yield Ok(channel_update_to_graph_entry(ChannelUpdate::clone(channel_update), cursor));
                             }
                             Ok(IndexerEvent::AccountUpdated(_)) => {
                                 // Account updates don't affect this subscription
@@ -1486,11 +1619,13 @@ impl SubscriptionRoot {
                                 return;
                             }
                             Err(async_broadcast::RecvError::Overflowed(n)) => {
+                                metrics::add_events_lost(*n);
                                 warn!(
                                     subscription = "openedChannelGraphUpdated",
                                     missed = n,
                                     "event bus overflowed, ending subscription so the client reconnects"
                                 );
+                                yield Err(errors::graphql_subscription_lagged_error("openedChannelGraphUpdated", n));
                                 return;
                             }
                         }
@@ -1590,10 +1725,12 @@ impl SubscriptionRoot {
                         }
                     }
                     event_result = event_receiver.recv() => {
-                        match event_result.as_deref() {
+                        let published_at = event_result.as_ref().ok().map(|published| published.published_at);
+                        match event_result.as_deref().map(PublishedEvent::event) {
                             Ok(IndexerEvent::AccountUpdated(account)) => {
                                 // Apply filters
                                 if matches_account_filters(account, keyid, packet_key.as_deref(), chain_key.as_deref()) {
+                                    metrics::observe_emit_latency(published_at);
                                     yield account.clone();
                                 }
                             }
@@ -1605,6 +1742,7 @@ impl SubscriptionRoot {
                                 return;
                             }
                             Err(async_broadcast::RecvError::Overflowed(n)) => {
+                                metrics::add_events_lost(*n);
                                 warn!(
                                     subscription = "accountUpdated",
                                     missed = n,
@@ -1712,9 +1850,11 @@ impl SubscriptionRoot {
                         }
                     }
                     event_result = event_receiver.recv() => {
-                        match event_result.as_deref() {
+                        let published_at = event_result.as_ref().ok().map(|published| published.published_at);
+                        match event_result.as_deref().map(PublishedEvent::event) {
                             Ok(IndexerEvent::ServiceEntryUpdated(update)) => {
                                 if matches_service_filters(update, service_type_filter.as_deref(), node_filter.as_deref()) {
+                                    metrics::observe_emit_latency(published_at);
                                     yield update.clone();
                                 }
                             }
@@ -1726,6 +1866,7 @@ impl SubscriptionRoot {
                                 return;
                             }
                             Err(async_broadcast::RecvError::Overflowed(n)) => {
+                                metrics::add_events_lost(*n);
                                 warn!("Event bus overflowed ({}); terminating serviceUpdated for resync", n);
                                 return;
                             }
@@ -1790,9 +1931,11 @@ impl SubscriptionRoot {
                         }
                     }
                     event_result = event_receiver.recv() => {
-                        match event_result.as_deref() {
+                        let published_at = event_result.as_ref().ok().map(|published| published.published_at);
+                        match event_result.as_deref().map(PublishedEvent::event) {
                             Ok(IndexerEvent::ServiceTypeUpdated(update)) => {
                                 if matches_service_type_filter(update, service_type_filter.as_deref()) {
+                                    metrics::observe_emit_latency(published_at);
                                     yield update.clone();
                                 }
                             }
@@ -1804,6 +1947,7 @@ impl SubscriptionRoot {
                                 return;
                             }
                             Err(async_broadcast::RecvError::Overflowed(n)) => {
+                                metrics::add_events_lost(*n);
                                 warn!("Event bus overflowed ({}); terminating serviceTypeUpdated for resync", n);
                                 return;
                             }
@@ -1856,9 +2000,11 @@ impl SubscriptionRoot {
                         }
                     }
                     event_result = event_receiver.recv() => {
-                        match event_result.as_deref() {
+                        let published_at = event_result.as_ref().ok().map(|published| published.published_at);
+                        match event_result.as_deref().map(PublishedEvent::event) {
                             Ok(IndexerEvent::ServiceTypeUpdated(update)) => {
                                 if let Some(config) = &update.registry_config {
+                                    metrics::observe_emit_latency(published_at);
                                     yield config.clone();
                                 }
                             }
@@ -1868,6 +2014,7 @@ impl SubscriptionRoot {
                                 return;
                             }
                             Err(async_broadcast::RecvError::Overflowed(n)) => {
+                                metrics::add_events_lost(*n);
                                 warn!("Event bus overflowed ({}); terminating serviceRegistryConfigUpdated for resync", n);
                                 return;
                             }
@@ -1939,11 +2086,13 @@ impl SubscriptionRoot {
                         }
                     }
                     event_result = event_receiver.recv() => {
-                        match event_result.as_deref() {
+                        let published_at = event_result.as_ref().ok().map(|published| published.published_at);
+                        match event_result.as_deref().map(PublishedEvent::event) {
                             Ok(IndexerEvent::TicketParametersUpdated(params)) => {
                                 // Only emit if value changed
                                 if last_params.as_ref() != Some(params) {
                                     last_params = Some(params.clone());
+                                    metrics::observe_emit_latency(published_at);
                                     yield params.clone();
                                 }
                             }
@@ -1970,6 +2119,7 @@ impl SubscriptionRoot {
                                 return;
                             }
                             Err(async_broadcast::RecvError::Overflowed(n)) => {
+                                metrics::add_events_lost(*n);
                                 warn!(
                                     subscription = "ticketParametersUpdated",
                                     missed = n,
@@ -2056,10 +2206,12 @@ impl SubscriptionRoot {
                         }
                     }
                     event_result = event_receiver.recv() => {
-                        match event_result.as_deref() {
+                        let published_at = event_result.as_ref().ok().map(|published| published.published_at);
+                        match event_result.as_deref().map(PublishedEvent::event) {
                             Ok(IndexerEvent::KeyBindingFeeUpdated(fee)) => {
                                 if last_fee.as_ref() != Some(fee) {
                                     last_fee = Some(fee.clone());
+                                    metrics::observe_emit_latency(published_at);
                                     yield fee.clone();
                                 }
                             }
@@ -2086,6 +2238,7 @@ impl SubscriptionRoot {
                                 return;
                             }
                             Err(async_broadcast::RecvError::Overflowed(n)) => {
+                                metrics::add_events_lost(*n);
                                 warn!(
                                     subscription = "keyBindingFeeUpdated",
                                     missed = n,
@@ -2152,7 +2305,8 @@ impl SubscriptionRoot {
                     }
                     event_result = event_receiver.recv() => {
                         debug!(?event_result, "received an event in safe_deployed subscription");
-                        match event_result.as_deref() {
+                        let published_at = event_result.as_ref().ok().map(|published| published.published_at);
+                        match event_result.as_deref().map(PublishedEvent::event) {
                             Ok(IndexerEvent::SafeDeployed(safe_addr)) => {
                                 let safe_addr_bytes = safe_addr.as_ref().to_vec();
                                 debug!(?safe_addr_bytes, "safe address");
@@ -2222,6 +2376,7 @@ impl SubscriptionRoot {
                                     }
                                 };
 
+                                metrics::observe_emit_latency(published_at);
                                 yield Safe {
                                     address: Address::new(&current.address).to_hex(),
                                     module_address: Address::new(&current.module_address).to_hex(),
@@ -2237,6 +2392,7 @@ impl SubscriptionRoot {
                                 return;
                             }
                             Err(async_broadcast::RecvError::Overflowed(n)) => {
+                                metrics::add_events_lost(*n);
                                 warn!(
                                     subscription = "safeDeployed",
                                     missed = n,
@@ -2314,6 +2470,7 @@ impl SubscriptionRoot {
                             Ok(TransactionEvent::StatusUpdated { id, .. }) => id == transaction_id,
                             Err(async_broadcast::RecvError::Closed) => break,
                             Err(async_broadcast::RecvError::Overflowed(missed)) => {
+                                metrics::add_events_lost(missed);
                                 warn!(
                                     %transaction_id,
                                     missed,
@@ -2424,9 +2581,11 @@ impl SubscriptionRoot {
                         }
                     }
                     event_result = event_receiver.recv() => {
-                        match event_result.as_deref() {
+                        let published_at = event_result.as_ref().ok().map(|published| published.published_at);
+                        match event_result.as_deref().map(PublishedEvent::event) {
                             Ok(IndexerEvent::TicketRedeemed(ticket_redeemed)) => {
                                 if match_ticket_filters(ticket_redeemed, &channel_id, &issuer_address, &recipient_address) {
+                                metrics::observe_emit_latency(published_at);
                                 yield ticket_redeemed.clone().into();
                                 }
                             }
@@ -2438,6 +2597,7 @@ impl SubscriptionRoot {
                                 return;
                             }
                             Err(async_broadcast::RecvError::Overflowed(n)) => {
+                                metrics::add_events_lost(*n);
                                 warn!(
                                     subscription = "ticketRedeemed",
                                     missed = n,
@@ -2749,6 +2909,95 @@ mod tests {
     use super::*;
     use crate::schema::GasMultiplier;
 
+    #[tokio::test]
+    async fn safe_allowance_stream_emits_the_initial_value_then_changes_of_that_safe() -> anyhow::Result<()> {
+        let safe = Address::from([0x5a; 20]);
+        let update = |safe, amount| {
+            Arc::new(PublishedEvent::new(IndexerEvent::SafeHoprAllowanceUpdated {
+                safe,
+                allowance: PrimitiveHoprBalance::new_base(amount),
+            }))
+        };
+        let next =
+            |item: Option<Result<PrimitiveHoprBalance>>| item.transpose().map_err(|e| anyhow::anyhow!(e.message));
+        let latency_before = metrics::emit_latency_observations();
+        let (events_tx, events) = broadcast(16);
+        let (shutdown_tx, shutdown) = broadcast(1);
+        let stream = safe_allowance_stream(
+            safe,
+            async { Ok(PrimitiveHoprBalance::new_base(100)) },
+            events,
+            shutdown,
+        );
+        pin_mut!(stream);
+
+        assert_eq!(next(stream.next().await)?, Some(PrimitiveHoprBalance::new_base(100)));
+        events_tx.broadcast(update(Address::from([0x77; 20]), 1)).await?; // another Safe
+        events_tx.broadcast(update(safe, 100)).await?; // same value
+        events_tx.broadcast(update(safe, 62)).await?;
+        assert_eq!(next(stream.next().await)?, Some(PrimitiveHoprBalance::new_base(62)));
+        // Other tests may also record latencies concurrently, so only a lower bound is asserted.
+        assert!(metrics::emit_latency_observations() > latency_before);
+        drop(events_tx);
+        assert_eq!(next(stream.next().await)?, None, "a closed bus ends the stream");
+        drop(shutdown_tx);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn safe_allowance_stream_reports_failures_and_stops_on_shutdown() -> anyhow::Result<()> {
+        let safe = Address::from([0x5a; 20]);
+        let start = |initial: futures::future::BoxFuture<'static, Result<PrimitiveHoprBalance>>| {
+            let (mut events_tx, events) = broadcast::<Arc<PublishedEvent>>(1);
+            events_tx.set_overflow(true);
+            let (shutdown_tx, shutdown) = broadcast(1);
+            (
+                Box::pin(safe_allowance_stream(safe, initial, events, shutdown)),
+                events_tx,
+                shutdown_tx,
+            )
+        };
+
+        // A failed first read is returned as the error.
+        let (mut failed, _events_tx, _shutdown_tx) =
+            start(Box::pin(async { Err(async_graphql::Error::new("rpc down")) }));
+        assert_eq!(
+            failed.next().await.and_then(Result::err).map(|e| e.message).as_deref(),
+            Some("rpc down")
+        );
+
+        // A shutdown during the first read ends the stream before anything is sent.
+        let (mut pending, _events_tx, shutdown_tx) = start(Box::pin(futures::future::pending()));
+        shutdown_tx.broadcast(()).await?;
+        assert!(pending.next().await.is_none());
+
+        // Lag ends the stream with SUBSCRIPTION_LAGGED.
+        let lost_before = metrics::events_lost();
+        let (mut lagged, events_tx, _shutdown_tx) = start(Box::pin(async { Ok(PrimitiveHoprBalance::new_base(1)) }));
+        assert!(lagged.next().await.is_some_and(|item| item.is_ok()));
+        for amount in [2, 3] {
+            events_tx
+                .broadcast(Arc::new(PublishedEvent::new(IndexerEvent::SafeHoprAllowanceUpdated {
+                    safe,
+                    allowance: PrimitiveHoprBalance::new_base(amount),
+                })))
+                .await?;
+        }
+        let code = lagged
+            .next()
+            .await
+            .and_then(Result::err)
+            .and_then(|e| e.extensions)
+            .and_then(|ext| ext.get("code").cloned());
+        assert_eq!(
+            code,
+            Some(async_graphql::Value::from(errors::codes::SUBSCRIPTION_LAGGED))
+        );
+        // Other tests may also lose events concurrently, so only a lower bound is asserted.
+        assert!(metrics::events_lost() > lost_before);
+        Ok(())
+    }
+
     // Dummy Query root
     #[derive(Default)]
     struct DummyQuery;
@@ -2781,10 +3030,14 @@ mod tests {
         event_sender.set_overflow(true);
         let (_shutdown_sender, shutdown_receiver) = broadcast(1);
         event_sender
-            .try_broadcast(Arc::new(IndexerEvent::CurvyCommittedNote(curvy_committed_note(1))))
+            .try_broadcast(Arc::new(PublishedEvent::new(IndexerEvent::CurvyCommittedNote(
+                curvy_committed_note(1),
+            ))))
             .map_err(|error| anyhow::anyhow!(error.to_string()))?;
         event_sender
-            .try_broadcast(Arc::new(IndexerEvent::CurvyCommittedNote(curvy_committed_note(2))))
+            .try_broadcast(Arc::new(PublishedEvent::new(IndexerEvent::CurvyCommittedNote(
+                curvy_committed_note(2),
+            ))))
             .map_err(|error| anyhow::anyhow!(error.to_string()))?;
 
         let events = curvy_event_stream(
@@ -2805,6 +3058,68 @@ mod tests {
             .expect_err("overflow must terminate the Curvy subscription with an error");
 
         assert!(error.message.contains("missed 1 events"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_delivered_event_records_its_publish_to_emit_latency() -> anyhow::Result<()> {
+        let (event_sender, event_receiver) = broadcast(4);
+        let (_shutdown_sender, shutdown_receiver) = broadcast(1);
+        event_sender
+            .try_broadcast(Arc::new(PublishedEvent::new(IndexerEvent::CurvyCommittedNote(
+                curvy_committed_note(1),
+            ))))
+            .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+        let observations_before = metrics::emit_latency_observations();
+
+        let events = curvy_event_stream(
+            stream::empty(),
+            event_receiver,
+            shutdown_receiver,
+            None,
+            |event| match event {
+                IndexerEvent::CurvyCommittedNote(event) => Some(event.clone()),
+                _ => None,
+            },
+        );
+        pin_mut!(events);
+        assert!(events.next().await.is_some_and(|result| result.is_ok()));
+
+        // Other tests may also deliver events concurrently, so only a lower bound is asserted.
+        assert!(metrics::emit_latency_observations() > observations_before);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_lagging_receiver_increases_lost_events_counter() -> anyhow::Result<()> {
+        let (mut event_sender, event_receiver) = broadcast(1);
+        event_sender.set_overflow(true);
+        let (_shutdown_sender, shutdown_receiver) = broadcast(1);
+        // The receiver does not read while four events are published into a bus of capacity one.
+        for block in 1..=4 {
+            event_sender
+                .try_broadcast(Arc::new(PublishedEvent::new(IndexerEvent::CurvyCommittedNote(
+                    curvy_committed_note(block),
+                ))))
+                .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+        }
+        let lost_before = metrics::events_lost();
+
+        let events = curvy_event_stream(
+            stream::empty(),
+            event_receiver,
+            shutdown_receiver,
+            None,
+            |event| match event {
+                IndexerEvent::CurvyCommittedNote(event) => Some(event.clone()),
+                _ => None,
+            },
+        );
+        pin_mut!(events);
+        assert!(events.next().await.is_some_and(|result| result.is_err()));
+
+        // Other tests may also lose events concurrently, so only a lower bound is asserted.
+        assert!(metrics::events_lost() >= lost_before + 3);
         Ok(())
     }
 
@@ -2983,7 +3298,7 @@ mod tests {
 
         // Verify subscriber receives the event
         let received = event_rx.recv().await.unwrap();
-        assert!(matches!(*received, IndexerEvent::AccountUpdated(_)));
+        assert!(matches!(received.event(), IndexerEvent::AccountUpdated(_)));
     }
 
     #[tokio::test]
@@ -4859,6 +5174,18 @@ mod tests {
             .await
             .map_err(|e| anyhow::anyhow!(e.message))?;
         for query in queries {
+            if query == GRAPH_SNAPSHOT_QUERY {
+                // The graph reports the wait it gave up on instead of ending silently
+                let errors = first_graph_response(&schema, query)
+                    .await
+                    .into_result()
+                    .expect_err("the queue timeout must reach the client");
+                assert_eq!(
+                    error_code(&errors[0]),
+                    Some(async_graphql::Value::from(errors::codes::TIMEOUT))
+                );
+                continue;
+            }
             assert_eq!(collect_snapshot_items(&schema, query).await.len(), 0, "{query}");
         }
 
@@ -4975,6 +5302,167 @@ mod tests {
         assert!(
             items.is_empty(),
             "a reorg during the resumed load must end the stream before any row"
+        );
+        Ok(())
+    }
+
+    /// Runs `query` and returns the first response, which is an error when the subscription refuses or fails
+    async fn first_graph_response(
+        schema: &Schema<DummyQuery, EmptyMutation, SubscriptionRoot>,
+        query: &str,
+    ) -> async_graphql::Response {
+        let mut stream = schema.execute_stream(query).boxed();
+        tokio::time::timeout(Duration::from_secs(2), stream.next())
+            .await
+            .expect("timeout waiting for the subscription to respond")
+            .expect("subscription ended without an item")
+    }
+
+    fn error_code(error: &async_graphql::ServerError) -> Option<async_graphql::Value> {
+        error
+            .extensions
+            .as_ref()
+            .and_then(|extensions| extensions.get("code"))
+            .cloned()
+    }
+
+    const GRAPH_RESUME_QUERY: &str = r#"subscription { openedChannelGraphUpdated(after: { block: "BLOCK", transactionIndex: "0", logIndex: "0" }) { channel { concreteChannelId } } }"#;
+
+    #[tokio::test]
+    async fn test_opened_channel_graph_resume_rejects_a_cursor_ahead_of_the_index() -> anyhow::Result<()> {
+        let db = BlokliDb::new_in_memory().await?;
+        let conn = db.conn(blokli_db::TargetDb::Index);
+        init_chain_info(conn, 100, 0, 0).await?;
+        create_open_channel(conn, 0, 50).await?;
+        let indexer_state = IndexerState::new(10, 100);
+        let snapshots = SubscriptionSnapshots::new(1, Duration::from_secs(5));
+        let schema = snapshot_test_schema(conn, &indexer_state, &snapshots);
+
+        let response = first_graph_response(&schema, &GRAPH_RESUME_QUERY.replace("BLOCK", "101")).await;
+
+        let errors = response
+            .into_result()
+            .expect_err("a cursor ahead of the index must be rejected");
+        assert_eq!(
+            error_code(&errors[0]),
+            Some(async_graphql::Value::from(errors::codes::CURSOR_AHEAD_OF_INDEX))
+        );
+        assert_eq!(errors[0].message, errors::messages::cursor_ahead_of_index(101, 100));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_opened_channel_graph_resume_accepts_a_cursor_at_the_watermark_block() -> anyhow::Result<()> {
+        let db = BlokliDb::new_in_memory().await?;
+        let conn = db.conn(blokli_db::TargetDb::Index);
+        init_chain_info(conn, 100, 0, 0).await?;
+        create_open_channel(conn, 0, 50).await?;
+        let indexer_state = IndexerState::new(10, 100);
+        let snapshots = SubscriptionSnapshots::new(1, Duration::from_secs(5));
+        let schema = snapshot_test_schema(conn, &indexer_state, &snapshots);
+
+        let items = collect_snapshot_items(&schema, &GRAPH_RESUME_QUERY.replace("BLOCK", "100")).await;
+
+        assert!(
+            items.is_empty(),
+            "nothing changed after the cursor, so nothing is replayed"
+        );
+        Ok(())
+    }
+
+    #[rstest::rstest]
+    #[case::snapshot("subscription { openedChannelGraphUpdated { channel { concreteChannelId } } }")]
+    #[case::resume(GRAPH_RESUME_QUERY)]
+    #[tokio::test]
+    async fn test_opened_channel_graph_reports_a_snapshot_queue_timeout(#[case] query: &str) -> anyhow::Result<()> {
+        let db = BlokliDb::new_in_memory().await?;
+        let conn = db.conn(blokli_db::TargetDb::Index);
+        init_chain_info(conn, 100, 0, 0).await?;
+        create_open_channel(conn, 0, 50).await?;
+        let indexer_state = IndexerState::new(10, 100);
+        let snapshots = SubscriptionSnapshots::new(1, Duration::from_millis(50));
+        let schema = snapshot_test_schema(conn, &indexer_state, &snapshots);
+        let slot = snapshots
+            .limiter
+            .acquire()
+            .await
+            .map_err(|e| anyhow::anyhow!(e.message))?;
+
+        let response = first_graph_response(&schema, &query.replace("BLOCK", "10")).await;
+
+        let errors = response
+            .into_result()
+            .expect_err("the queue timeout must reach the client");
+        assert_eq!(
+            error_code(&errors[0]),
+            Some(async_graphql::Value::from(errors::codes::TIMEOUT))
+        );
+        drop(slot);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_opened_channel_graph_reports_event_bus_lag() -> anyhow::Result<()> {
+        let db = BlokliDb::new_in_memory().await?;
+        let conn = db.conn(blokli_db::TargetDb::Index);
+        init_chain_info(conn, 100, 0, 0).await?;
+        let indexer_state = IndexerState::new(1, 100);
+        let snapshots = SubscriptionSnapshots::new(1, Duration::from_secs(5));
+        let schema = snapshot_test_schema(conn, &indexer_state, &snapshots);
+
+        let mut stream = schema
+            .execute_stream("subscription { openedChannelGraphUpdated { channel { concreteChannelId } } }")
+            .boxed();
+        // The empty snapshot ends and the stream waits for live events; the receiver exists from here on.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), stream.next())
+                .await
+                .is_err()
+        );
+        for _ in 0..3 {
+            indexer_state.publish_event(IndexerEvent::SafeDeployed(Address::default()));
+        }
+
+        let response = tokio::time::timeout(Duration::from_secs(2), stream.next())
+            .await
+            .expect("timeout waiting for the lag error")
+            .expect("the stream ended without a reason");
+        let errors = response
+            .into_result()
+            .expect_err("a lagging bus must end the stream with an error");
+        assert_eq!(
+            error_code(&errors[0]),
+            Some(async_graphql::Value::from(errors::codes::SUBSCRIPTION_LAGGED))
+        );
+        Ok(())
+    }
+
+    /// A resume after a reorganization must deliver the corrective state. It does not today: the corrective state
+    /// sits at `(canonical_block, 0, 0)`, below the pre-reorg cursor, and resumes select states strictly after it.
+    #[tokio::test]
+    #[ignore = "known gap: corrective states of a reorg sit below a pre-reorg cursor and are skipped"]
+    async fn test_opened_channel_graph_resume_after_a_reorg_delivers_the_corrective_state() -> anyhow::Result<()> {
+        let db = BlokliDb::new_in_memory().await?;
+        let conn = db.conn(blokli_db::TargetDb::Index);
+        init_chain_info(conn, 160, 0, 0).await?;
+        let src = create_test_account(conn, vec![1; 20], "src").await?;
+        let dst = create_test_account(conn, vec![2; 20], "dst").await?;
+        let channel = create_test_channel(conn, src, dst, "ch00").await?;
+        // Valid state, orphaned state the client already saw at block 150, corrective state at the canonical block
+        insert_channel_state(conn, channel, 110, 0, 0, vec![0; 12], 1).await?;
+        insert_channel_state(conn, channel, 150, 0, 1, vec![1; 12], 1).await?;
+        insert_channel_state(conn, channel, 120, 0, 0, vec![0; 12], 1).await?;
+        let indexer_state = IndexerState::new(10, 100);
+        let snapshots = SubscriptionSnapshots::new(1, Duration::from_secs(5));
+        let schema = snapshot_test_schema(conn, &indexer_state, &snapshots);
+        let query = r#"subscription { openedChannelGraphUpdated(after: { block: "150", transactionIndex: "0", logIndex: "1" }) { channel { concreteChannelId } } }"#;
+
+        let items = collect_snapshot_items(&schema, query).await;
+
+        assert_eq!(
+            items.len(),
+            1,
+            "the corrective state must reach a client resuming from a pre-reorg cursor"
         );
         Ok(())
     }

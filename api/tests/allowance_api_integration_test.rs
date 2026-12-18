@@ -13,12 +13,33 @@ use std::{
 };
 
 use async_graphql::Schema;
-use blokli_api::{mutation::MutationRoot, query::QueryRoot, subscription::SubscriptionRoot};
+use blokli_api::{
+    errors::codes::{INVALID_ADDRESS, NOT_FOUND},
+    mutation::MutationRoot,
+    query::QueryRoot,
+    subscription::SubscriptionRoot,
+};
+use blokli_chain_indexer::{IndexerState, handlers::ContractEventHandlers, traits::ChainLogHandler};
+use blokli_chain_rpc::HoprIndexerRpcOperations;
 use blokli_chain_types::AlloyAddressExt;
-use hopr_bindings::exports::alloy::primitives::{Address as AlloyAddress, U256};
+use blokli_db::{
+    BlokliDbGeneralModelOperations, TargetDb, db::BlokliDb, safe_contracts::BlokliDbSafeContractOperations,
+};
+use futures::StreamExt;
+use hopr_bindings::{
+    exports::alloy::{
+        primitives::{Address as AlloyAddress, U256, aliases},
+        providers::Provider,
+        sol_types::SolEvent,
+    },
+    hopr_token::HoprToken::Approval,
+};
 use hopr_types::{
     crypto::keypairs::Keypair,
-    primitive::{prelude::HoprBalance, traits::ToHex},
+    primitive::{
+        prelude::{Address, HoprBalance, SerializableLog},
+        traits::ToHex,
+    },
 };
 
 /// Execute a GraphQL query against the schema and return the response
@@ -321,5 +342,107 @@ async fn test_allowance_api_integration() -> anyhow::Result<()> {
         println!("Allowance query completed in: {:?}", duration);
     }
 
+    Ok(())
+}
+
+/// End to end: approvals on Anvil -> token log handler -> event bus -> `safeHoprApproval` stream. Funding a channel
+/// spends the allowance through `transferFrom`, which emits an `Approval` with the rest.
+#[test_log::test(tokio::test)]
+async fn test_safe_hopr_approval_subscription_follows_approvals_and_spending() -> anyhow::Result<()> {
+    let ctx = common::setup_simple_test_environment().await?;
+    let (safe, counterparty) = (
+        ctx.test_accounts[0].public().to_address(),
+        ctx.test_accounts[1].public().to_address(),
+    );
+    let wxhopr = |amount: u64| U256::from(amount) * U256::from(10).pow(U256::from(18));
+    let token = &ctx.contract_instances.token;
+    let channels = AlloyAddress::from_hopr_address(ctx.contract_addrs.channels);
+    blokli_chain_types::utils::mint_tokens(token.clone(), wxhopr(1000)).await?;
+    blokli_chain_types::utils::fund_node(safe, U256::ZERO, wxhopr(1000), token.clone()).await?;
+    token.approve(channels, wxhopr(500)).send().await?.watch().await?;
+
+    let db = BlokliDb::new_in_memory().await?;
+    db.create_safe_contract(None, safe, Address::from([0x11; 20]), safe, 1, 0, 0)
+        .await?;
+    let indexer_state = IndexerState::new(10, 100);
+    let schema = Schema::build(QueryRoot, MutationRoot, SubscriptionRoot)
+        .data(db.conn(TargetDb::Index).clone())
+        .data(indexer_state.clone())
+        .data(ctx.contract_addrs)
+        .data(ctx.rpc_operations.clone())
+        .finish();
+    let handlers = ContractEventHandlers::new(
+        ctx.contract_addrs,
+        db.clone(),
+        (*ctx.rpc_operations).clone(),
+        indexer_state,
+        false,
+    );
+    let subscribe = |address: String| {
+        schema.execute_stream(format!(
+            r#"subscription {{ safeHoprApproval(address: "{address}") {{ owner spender allowance }} }}"#
+        ))
+    };
+    let mut stream = subscribe(safe.to_hex());
+    let mut next_allowance = async || -> anyhow::Result<serde_json::Value> {
+        let response = tokio::time::timeout(Duration::from_secs(10), stream.next())
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("subscription ended"))?;
+        anyhow::ensure!(response.errors.is_empty(), "{:?}", response.errors);
+        Ok(response.data.into_json()?["safeHoprApproval"].clone())
+    };
+
+    let first = next_allowance().await?;
+    assert_eq!(first["owner"].as_str(), Some(safe.to_hex().as_str()));
+    assert_eq!(
+        first["spender"].as_str(),
+        Some(ctx.contract_addrs.channels.to_hex().as_str())
+    );
+    assert_eq!(first["allowance"].as_str(), Some("500 wxHOPR"));
+
+    let from_block = token.provider().get_block_number().await? + 1;
+    ctx.contract_instances
+        .channels
+        .fundChannel(
+            AlloyAddress::from_hopr_address(counterparty),
+            aliases::U96::from(wxhopr(100)),
+        )
+        .send()
+        .await?
+        .watch()
+        .await?;
+    token.approve(channels, wxhopr(1000)).send().await?.watch().await?;
+    let to_block = token.provider().get_block_number().await?;
+    for log in ctx
+        .rpc_operations
+        .get_logs_for_address(
+            ctx.contract_addrs.token,
+            vec![Approval::SIGNATURE_HASH],
+            from_block,
+            to_block,
+        )
+        .await?
+    {
+        handlers.collect_log_event(SerializableLog::from(log), true).await?;
+    }
+    assert_eq!(next_allowance().await?["allowance"].as_str(), Some("400 wxHOPR"));
+    assert_eq!(next_allowance().await?["allowance"].as_str(), Some("1000 wxHOPR"));
+
+    // A Safe that is not indexed and an invalid address are rejected with their error codes.
+    for (address, code) in [
+        (counterparty.to_hex(), NOT_FOUND),
+        ("0xinvalid".to_string(), INVALID_ADDRESS),
+    ] {
+        let response = subscribe(address)
+            .next()
+            .await
+            .ok_or_else(|| anyhow::anyhow!("no response"))?;
+        let error_code = response
+            .errors
+            .first()
+            .and_then(|e| e.extensions.as_ref())
+            .and_then(|e| e.get("code"));
+        assert_eq!(error_code, Some(&async_graphql::Value::from(code)));
+    }
     Ok(())
 }

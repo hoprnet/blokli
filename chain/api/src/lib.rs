@@ -11,8 +11,8 @@ pub mod rpc_adapter;
 pub mod safe_execution;
 pub mod transaction_executor;
 pub mod transaction_monitor;
+pub mod transaction_policy;
 pub mod transaction_store;
-pub mod transaction_validator;
 
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
@@ -54,8 +54,8 @@ use crate::{
     safe_execution::DbSafeAddressChecker,
     transaction_executor::{RawTransactionExecutor, RawTransactionExecutorConfig},
     transaction_monitor::{TransactionMonitor, TransactionMonitorConfig},
+    transaction_policy::{TransactionPolicy, network_transaction_filter},
     transaction_store::TransactionStore,
-    transaction_validator::TransactionValidator,
 };
 
 pub type DefaultHttpRequestor = blokli_chain_rpc::transport::ReqwestClient;
@@ -111,8 +111,6 @@ impl<T: BlokliDbAllOperations + Send + Sync + Clone + std::fmt::Debug + 'static>
         transaction_monitor_config
             .validate()
             .map_err(BlokliChainError::Configuration)?;
-        // TODO(#7140): replace this DefaultRetryPolicy with a custom one that computes backoff with the number of
-        // retries
         let rpc_http_retry_policy = DefaultRetryPolicy::default();
 
         // None applies the default rate, Some(0) means unlimited and Some(n) is a hard cap of n requests per second.
@@ -138,7 +136,7 @@ impl<T: BlokliDbAllOperations + Send + Sync + Clone + std::fmt::Debug + 'static>
         let rpc_cfg = RpcOperationsConfig {
             chain_id: chain_config.chain_id,
             contract_addrs: contract_addresses,
-            expected_block_time: Duration::from_secs(chain_config.expected_block_time),
+            expected_block_time: Duration::from_millis(chain_config.expected_block_time_ms),
             tx_polling_interval: Duration::from_millis(chain_config.tx_polling_interval),
             finality: chain_config.confirmations as u32,
             confirmation_depth: indexer_cfg.confirmation_depth,
@@ -159,7 +157,6 @@ impl<T: BlokliDbAllOperations + Send + Sync + Clone + std::fmt::Debug + 'static>
         let rpc_client = ClientBuilder::default()
             .layer(InstrumentedRetryBackoffLayer::new_with_policy(
                 2,
-                100,
                 retry_compute_units_per_sec,
                 rpc_http_retry_policy,
             ))
@@ -185,7 +182,11 @@ impl<T: BlokliDbAllOperations + Send + Sync + Clone + std::fmt::Debug + 'static>
 
         // Build transaction submission infrastructure
         let transaction_store = Arc::new(TransactionStore::new());
-        let transaction_validator = Arc::new(TransactionValidator::new());
+        // The transaction allow-set is a property of the network, derived from its contract addresses and chain.
+        let transaction_policy = Arc::new(TransactionPolicy::Whitelist(network_transaction_filter(
+            &contract_addresses,
+            chain_config.chain_id,
+        )));
         let rpc_adapter = Arc::new(RpcAdapter::new(rpc_operations.clone()).with_fee_policy(
             transaction_monitor_config.gas_multiplier,
             transaction_monitor_config.gas_fee_policy,
@@ -210,7 +211,7 @@ impl<T: BlokliDbAllOperations + Send + Sync + Clone + std::fmt::Debug + 'static>
         let mut transaction_executor = RawTransactionExecutor::with_shared_dependencies(
             rpc_adapter.clone(),
             transaction_store.clone(),
-            transaction_validator,
+            transaction_policy,
             transaction_executor_config,
         )
         .with_safe_enrichment(rpc_adapter.clone(), safe_checker.clone());

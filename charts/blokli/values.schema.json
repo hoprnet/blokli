@@ -284,43 +284,35 @@
         }
       }
     },
-    "ingress": {
+    "httpRoute": {
       "type": "object",
       "properties": {
         "enabled": {
           "type": "boolean",
-          "description": "Enable ingress"
+          "description": "Enable the Envoy Gateway HTTPRoute"
         },
-        "className": {
-          "type": "string",
-          "description": "Ingress class name"
+        "hostname": {
+          "type": "string"
         },
-        "hosts": {
-          "type": "array",
-          "items": {
-            "type": "object",
-            "required": ["host"],
-            "properties": {
-              "host": {
-                "type": "string",
-                "format": "hostname"
-              },
-              "paths": {
-                "type": "array",
-                "items": {
-                  "type": "object",
-                  "required": ["path", "pathType"],
-                  "properties": {
-                    "path": {
-                      "type": "string"
-                    },
-                    "pathType": {
-                      "type": "string",
-                      "enum": ["Prefix", "Exact", "ImplementationSpecific"]
-                    }
-                  }
-                }
-              }
+        "gateway": {
+          "type": "object",
+          "properties": {
+            "name": {
+              "type": "string"
+            },
+            "namespace": {
+              "type": "string"
+            }
+          }
+        },
+        "timeouts": {
+          "type": "object",
+          "properties": {
+            "requestTimeout": {
+              "type": "string"
+            },
+            "connectionIdleTimeout": {
+              "type": "string"
             }
           }
         }
