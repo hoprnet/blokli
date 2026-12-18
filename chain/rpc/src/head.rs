@@ -58,6 +58,10 @@ const INITIAL_RECONNECT_BACKOFF: Duration = Duration::from_secs(1);
 /// Upper limit of the exponential reconnect backoff.
 const MAX_RECONNECT_BACKOFF: Duration = Duration::from_secs(60);
 
+/// Number of consecutive block hash mismatches after which the probe gives up on the WebSocket source. A short
+/// reorg or endpoints one block apart at the tip can cause a transient mismatch.
+const MAX_BLOCK_HASH_MISMATCHES: u32 = 3;
+
 /// Number of expected block times that the probe and a silent socket can wait for a header.
 const HEADER_TIMEOUT_BLOCKS: u32 = 3;
 
@@ -438,6 +442,7 @@ async fn run_ws_wakeup_loop(
     let probe_timeout = head.expected_block_time.saturating_mul(HEADER_TIMEOUT_BLOCKS);
     let mut backoff = INITIAL_RECONNECT_BACKOFF;
     let mut ever_connected = false;
+    let mut hash_mismatches = 0u32;
     let mut seq = 0u64;
 
     loop {
@@ -460,6 +465,7 @@ async fn run_ws_wakeup_loop(
                     rt.record_ws_reconnect();
                 }
                 ever_connected = true;
+                hash_mismatches = 0;
                 backoff = INITIAL_RECONNECT_BACKOFF;
                 if let Some(url) = head.ws_url.as_ref() {
                     info!(source = %HeadSource::WebSocket, url = %redact_ws_url(url), "chain head source switched");
@@ -518,16 +524,31 @@ async fn run_ws_wakeup_loop(
                 });
             }
             Err(failure) => {
-                if let Some(url) = head.ws_url.as_ref() {
-                    log_probe_failure(&failure, url, head.ws_url_derived);
-                }
-                if matches!(
-                    failure,
-                    ProbeFailure::Unsupported { .. }
-                        | ProbeFailure::ChainIdMismatch { .. }
-                        | ProbeFailure::BlockHashMismatch { .. }
-                ) {
-                    return;
+                let retry_mismatch = if matches!(failure, ProbeFailure::BlockHashMismatch { .. }) {
+                    hash_mismatches += 1;
+                    hash_mismatches < MAX_BLOCK_HASH_MISMATCHES
+                } else {
+                    false
+                };
+
+                if retry_mismatch {
+                    warn!(
+                        attempt = hash_mismatches,
+                        max_attempts = MAX_BLOCK_HASH_MISMATCHES,
+                        "WebSocket head source block hash mismatch, retrying the probe"
+                    );
+                } else {
+                    if let Some(url) = head.ws_url.as_ref() {
+                        log_probe_failure(&failure, url, head.ws_url_derived);
+                    }
+                    if matches!(
+                        failure,
+                        ProbeFailure::Unsupported { .. }
+                            | ProbeFailure::ChainIdMismatch { .. }
+                            | ProbeFailure::BlockHashMismatch { .. }
+                    ) {
+                        return;
+                    }
                 }
             }
         }
@@ -680,8 +701,9 @@ mod tests {
     use url::Url;
 
     use super::{
-        HeadError, HeadHeader, HeadSourceConfig, HeadSubscriber, HeadSubscription, ProbeFailure, StdResult,
-        classify_head_error, derive_ws_url, next_reconnect_backoff, redact_ws_url, resolve_head_ws_url,
+        HeadError, HeadHeader, HeadSourceConfig, HeadSubscriber, HeadSubscription, MAX_BLOCK_HASH_MISMATCHES,
+        ProbeFailure, StdResult, classify_head_error, derive_ws_url, next_reconnect_backoff, redact_ws_url,
+        resolve_head_ws_url,
     };
     use crate::{
         errors::{Result, RpcError},
@@ -1069,7 +1091,7 @@ mod tests {
         assert_eq!(source.hash_calls.load(Ordering::SeqCst), 2);
         assert_eq!(tracker.current().map(|tip| tip.source), Some(HeadSource::WebSocket));
 
-        // Terminal failures (unsupported, chain_id mismatch, block_hash mismatch) disable the WebSocket permanently.
+        // Terminal failures (unsupported, chain_id mismatch) disable the WebSocket permanently.
         for (sub, hash) in [
             (
                 MockSubscription::Error(HeadError::unsupported("method not found", Some(-32601))),
@@ -1082,14 +1104,6 @@ mod tests {
                     keep_open: true,
                 },
                 B256::repeat_byte(0x11),
-            ),
-            (
-                MockSubscription::Headers {
-                    chain_id: 100,
-                    headers: vec![header(50, 0x11)],
-                    keep_open: true,
-                },
-                B256::repeat_byte(0x22),
             ),
         ] {
             let subscriber = MockHeadSubscriber::new(vec![sub]);
@@ -1105,6 +1119,61 @@ mod tests {
             assert!(source.calls() > 0);
             assert_eq!(tracker.current().map(|tip| tip.source), Some(HeadSource::Polling));
         }
+    }
+
+    fn mismatch_script(chain_id: u64, number: u64, byte: u8) -> MockSubscription {
+        MockSubscription::Headers {
+            chain_id,
+            headers: vec![header(number, byte)],
+            keep_open: true,
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_head_driver_block_hash_mismatch_then_match_activates_websocket() {
+        let subscriber = MockHeadSubscriber::new(vec![mismatch_script(100, 50, 0x22), mismatch_script(100, 51, 0x11)]);
+        let tracker = driver_tracker(
+            StubTipSource::new(B256::repeat_byte(0x11)),
+            subscriber.clone(),
+            head_config(Some("ws://localhost:8546"), 100),
+        );
+        tracker.ensure_started();
+        advance(Duration::from_millis(1_500)).await;
+        assert_eq!(subscriber.calls(), 2);
+        assert_eq!(tracker.current().map(|tip| tip.source), Some(HeadSource::WebSocket));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_head_driver_persistent_block_hash_mismatch_gives_up() {
+        let subscriber = MockHeadSubscriber::new(vec![
+            mismatch_script(100, 50, 0x22),
+            mismatch_script(100, 51, 0x22),
+            mismatch_script(100, 52, 0x22),
+            mismatch_script(100, 53, 0x11),
+        ]);
+        let tracker = driver_tracker(
+            StubTipSource::new(B256::repeat_byte(0x11)),
+            subscriber.clone(),
+            head_config(Some("ws://localhost:8546"), 100),
+        );
+        tracker.ensure_started();
+        advance(Duration::from_secs(35)).await;
+        assert_eq!(subscriber.calls(), MAX_BLOCK_HASH_MISMATCHES as usize);
+        assert_eq!(tracker.current().map(|tip| tip.source), Some(HeadSource::Polling));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_head_driver_chain_id_mismatch_is_not_retried() {
+        let subscriber = MockHeadSubscriber::new(vec![mismatch_script(1, 50, 0x11), mismatch_script(100, 51, 0x11)]);
+        let tracker = driver_tracker(
+            StubTipSource::new(B256::repeat_byte(0x11)),
+            subscriber.clone(),
+            head_config(Some("ws://localhost:8546"), 100),
+        );
+        tracker.ensure_started();
+        advance(Duration::from_secs(35)).await;
+        assert_eq!(subscriber.calls(), 1);
+        assert_eq!(tracker.current().map(|tip| tip.source), Some(HeadSource::Polling));
     }
 
     #[tokio::test(start_paused = true)]

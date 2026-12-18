@@ -12,6 +12,7 @@ pub mod channels;
 pub mod db;
 pub mod errors;
 pub mod events;
+mod index_tables;
 pub mod info;
 pub mod logs;
 pub mod node_safe_registrations;

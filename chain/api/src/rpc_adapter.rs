@@ -186,10 +186,11 @@ impl<R: HttpRequestor + 'static + Clone> RpcClient for RpcAdapter<R> {
                         }
                     }
                     Ok(Err(e)) => {
-                        error!(error = %e, "error waiting for transaction confirmation");
-                        Err(ConfirmationError::SubmissionFailed(format!(
-                            "Confirmation error: {}",
-                            e
+                        // The node accepted the transaction, so it may still be mined: report it as
+                        // unconfirmed with its hash, never as a submission failure.
+                        error!(?tx_hash, error = %e, "error waiting for transaction confirmation");
+                        Err(ConfirmationError::Timeout(format!(
+                            "receipt unavailable for transaction {tx_hash:?}: {e}"
                         )))
                     }
                     Err(_) => {
@@ -326,6 +327,10 @@ impl<R: HttpRequestor + 'static + Clone> ReceiptProvider for RpcAdapter<R> {
 
 #[cfg(test)]
 mod tests {
+    use blokli_chain_rpc::{rpc::RpcOperationsConfig, transport::ReqwestClient};
+    use hopr_bindings::exports::alloy::{rpc::client::RpcClient as AlloyRpcClient, transports::mock::Asserter};
+
+    use super::*;
 
     // Note: Full integration tests would require a running Ethereum node
     // These tests verify the adapter structure compiles correctly
@@ -341,5 +346,36 @@ mod tests {
         // This would fail to compile if RpcAdapter doesn't implement Send + Sync
         // assert_send::<RpcAdapter<_>>();
         // assert_sync::<RpcAdapter<_>>();
+    }
+
+    #[tokio::test]
+    async fn receipt_failure_after_broadcast_is_not_a_submission_failure() -> anyhow::Result<()> {
+        let tx_hash = B256::repeat_byte(0xab);
+        let asserter = Asserter::new();
+        // The broadcast succeeds, then every receipt lookup fails.
+        asserter.push_success(&tx_hash);
+        for _ in 0..8 {
+            asserter.push_failure_msg("receipt backend unavailable");
+        }
+
+        let cfg = RpcOperationsConfig {
+            tx_polling_interval: Duration::from_millis(10),
+            gas_oracle_url: None,
+            ..Default::default()
+        };
+        let rpc = RpcOperations::new(AlloyRpcClient::mocked(asserter), ReqwestClient::new(), cfg, None)?;
+        let adapter = RpcAdapter::new(rpc);
+
+        let result = adapter
+            .send_raw_transaction_with_confirm(vec![0x01, 0x02], 1, Some(Duration::from_secs(5)))
+            .await;
+
+        match result {
+            Err(ConfirmationError::Timeout(message)) => {
+                assert!(message.contains(&format!("{tx_hash:?}")), "{message}");
+            }
+            other => panic!("expected a Timeout carrying the transaction hash, got {other:?}"),
+        }
+        Ok(())
     }
 }

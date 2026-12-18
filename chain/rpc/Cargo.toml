@@ -6,7 +6,7 @@ homepage    = "https://hoprnet.org/"
 license     = "GPL-3.0-only"
 name        = "blokli-chain-rpc"
 repository  = "https://github.com/hoprnet/hoprnet"
-version     = "0.10.1"
+version     = "0.10.2"
 
 [lib]
 crate-type = ["rlib"]
@@ -15,6 +15,9 @@ crate-type = ["rlib"]
 default       = []
 runtime-tokio = ["dep:reqwest"]
 telemetry     = ["hopr-types/telemetry"]
+
+[lints]
+workspace = true
 
 [dependencies]
 alloy                      = { workspace = true }
