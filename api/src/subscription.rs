@@ -777,6 +777,17 @@ fn cursor_to_watermark(cursor: ChannelStateCursor) -> Result<Watermark> {
     })
 }
 
+/// Rejects a resume cursor from a block the indexer has not reached
+///
+/// Compared by block only: the indexer commits a block atomically before advancing the watermark, so a position
+/// inside the watermark block is never ahead of the index.
+fn ensure_cursor_not_ahead(after: &Watermark, watermark: &Watermark) -> Result<()> {
+    if after.block > watermark.block {
+        return Err(errors::cursor_ahead_of_index(after.block, watermark.block));
+    }
+    Ok(())
+}
+
 /// The cursor of the last snapshot entry: everything up to the watermark has been sent
 fn watermark_position(watermark: &Watermark) -> Option<ChannelStatePosition> {
     ChannelStatePosition::from_published(watermark.block, watermark.tx_index, watermark.log_index)
@@ -1458,13 +1469,17 @@ impl SubscriptionRoot {
     /// the last cursor it received as `after`. Instead of the snapshot, it then receives the latest state of every
     /// channel that changed after that cursor, closed channels included and oldest change first, followed by live
     /// updates. No change is lost while the client was disconnected.
+    ///
+    /// A cursor from a block this server has not indexed yet is rejected with the error code
+    /// `CURSOR_AHEAD_OF_INDEX`; the client then subscribes without a cursor to start from a snapshot. A failure
+    /// while loading the initial state, or a lagging event bus, ends the stream with a terminal error.
     #[graphql(name = "openedChannelGraphUpdated")]
     async fn opened_channel_graph_updated(
         &self,
         ctx: &Context<'_>,
         #[graphql(desc = "Cursor of the last entry received; resumes with every channel change after it")]
         after: Option<ChannelStateCursor>,
-    ) -> Result<impl Stream<Item = OpenedChannelsGraphEntry>> {
+    ) -> Result<impl Stream<Item = Result<OpenedChannelsGraphEntry>>> {
         // Get dependencies from context
         let db = ctx.data::<DatabaseConnection>()?.clone();
         let indexer_state = ctx
@@ -1479,6 +1494,11 @@ impl SubscriptionRoot {
         // Capture watermark and subscribe to event bus (synchronized)
         let (watermark, point, mut event_receiver, mut shutdown_receiver) =
             capture_snapshot_point_synchronized(&indexer_state, &db).await?;
+
+        // A cursor from a block this server has not indexed cannot be resumed from: the client must start over
+        if let Some(after) = &after {
+            ensure_cursor_not_ahead(after, &watermark)?;
+        }
 
         Ok(stream! {
             match after {
@@ -1498,11 +1518,12 @@ impl SubscriptionRoot {
                                 return;
                             }
                             let cursor = channel_update.position;
-                            yield channel_update_to_graph_entry(channel_update, cursor);
+                            yield Ok(channel_update_to_graph_entry(channel_update, cursor));
                         }
                     }
                     Some(Err(e)) => {
                         error!(error = ?e, "failed to query channel changes to resume from");
+                        yield Err(e);
                         return; // Terminate subscription on error
                     }
                     None => return,
@@ -1528,11 +1549,12 @@ impl SubscriptionRoot {
                                 return;
                             }
                             let cursor = (index == last).then(|| watermark_position(&watermark)).flatten();
-                            yield channel_update_to_graph_entry(historical_channels[row].clone(), cursor);
+                            yield Ok(channel_update_to_graph_entry(historical_channels[row].clone(), cursor));
                         }
                     }
                     Some(Err(e)) => {
                         error!(error = ?e, "failed to query historical channels");
+                        yield Err(e);
                         return; // Terminate subscription on error
                     }
                     None => return,
@@ -1570,7 +1592,7 @@ impl SubscriptionRoot {
                                 // Convert from ChannelUpdate (internal) to OpenedChannelsGraphEntry (API)
                                 let cursor = channel_update.position;
                                 metrics::observe_emit_latency(published_at);
-                                yield channel_update_to_graph_entry(ChannelUpdate::clone(channel_update), cursor);
+                                yield Ok(channel_update_to_graph_entry(ChannelUpdate::clone(channel_update), cursor));
                             }
                             Ok(IndexerEvent::AccountUpdated(_)) => {
                                 // Account updates don't affect this subscription
@@ -1603,6 +1625,7 @@ impl SubscriptionRoot {
                                     missed = n,
                                     "event bus overflowed, ending subscription so the client reconnects"
                                 );
+                                yield Err(errors::graphql_subscription_lagged_error("openedChannelGraphUpdated", n));
                                 return;
                             }
                         }
@@ -5151,6 +5174,18 @@ mod tests {
             .await
             .map_err(|e| anyhow::anyhow!(e.message))?;
         for query in queries {
+            if query == GRAPH_SNAPSHOT_QUERY {
+                // The graph reports the wait it gave up on instead of ending silently
+                let errors = first_graph_response(&schema, query)
+                    .await
+                    .into_result()
+                    .expect_err("the queue timeout must reach the client");
+                assert_eq!(
+                    error_code(&errors[0]),
+                    Some(async_graphql::Value::from(errors::codes::TIMEOUT))
+                );
+                continue;
+            }
             assert_eq!(collect_snapshot_items(&schema, query).await.len(), 0, "{query}");
         }
 
@@ -5267,6 +5302,167 @@ mod tests {
         assert!(
             items.is_empty(),
             "a reorg during the resumed load must end the stream before any row"
+        );
+        Ok(())
+    }
+
+    /// Runs `query` and returns the first response, which is an error when the subscription refuses or fails
+    async fn first_graph_response(
+        schema: &Schema<DummyQuery, EmptyMutation, SubscriptionRoot>,
+        query: &str,
+    ) -> async_graphql::Response {
+        let mut stream = schema.execute_stream(query).boxed();
+        tokio::time::timeout(Duration::from_secs(2), stream.next())
+            .await
+            .expect("timeout waiting for the subscription to respond")
+            .expect("subscription ended without an item")
+    }
+
+    fn error_code(error: &async_graphql::ServerError) -> Option<async_graphql::Value> {
+        error
+            .extensions
+            .as_ref()
+            .and_then(|extensions| extensions.get("code"))
+            .cloned()
+    }
+
+    const GRAPH_RESUME_QUERY: &str = r#"subscription { openedChannelGraphUpdated(after: { block: "BLOCK", transactionIndex: "0", logIndex: "0" }) { channel { concreteChannelId } } }"#;
+
+    #[tokio::test]
+    async fn test_opened_channel_graph_resume_rejects_a_cursor_ahead_of_the_index() -> anyhow::Result<()> {
+        let db = BlokliDb::new_in_memory().await?;
+        let conn = db.conn(blokli_db::TargetDb::Index);
+        init_chain_info(conn, 100, 0, 0).await?;
+        create_open_channel(conn, 0, 50).await?;
+        let indexer_state = IndexerState::new(10, 100);
+        let snapshots = SubscriptionSnapshots::new(1, Duration::from_secs(5));
+        let schema = snapshot_test_schema(conn, &indexer_state, &snapshots);
+
+        let response = first_graph_response(&schema, &GRAPH_RESUME_QUERY.replace("BLOCK", "101")).await;
+
+        let errors = response
+            .into_result()
+            .expect_err("a cursor ahead of the index must be rejected");
+        assert_eq!(
+            error_code(&errors[0]),
+            Some(async_graphql::Value::from(errors::codes::CURSOR_AHEAD_OF_INDEX))
+        );
+        assert_eq!(errors[0].message, errors::messages::cursor_ahead_of_index(101, 100));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_opened_channel_graph_resume_accepts_a_cursor_at_the_watermark_block() -> anyhow::Result<()> {
+        let db = BlokliDb::new_in_memory().await?;
+        let conn = db.conn(blokli_db::TargetDb::Index);
+        init_chain_info(conn, 100, 0, 0).await?;
+        create_open_channel(conn, 0, 50).await?;
+        let indexer_state = IndexerState::new(10, 100);
+        let snapshots = SubscriptionSnapshots::new(1, Duration::from_secs(5));
+        let schema = snapshot_test_schema(conn, &indexer_state, &snapshots);
+
+        let items = collect_snapshot_items(&schema, &GRAPH_RESUME_QUERY.replace("BLOCK", "100")).await;
+
+        assert!(
+            items.is_empty(),
+            "nothing changed after the cursor, so nothing is replayed"
+        );
+        Ok(())
+    }
+
+    #[rstest::rstest]
+    #[case::snapshot("subscription { openedChannelGraphUpdated { channel { concreteChannelId } } }")]
+    #[case::resume(GRAPH_RESUME_QUERY)]
+    #[tokio::test]
+    async fn test_opened_channel_graph_reports_a_snapshot_queue_timeout(#[case] query: &str) -> anyhow::Result<()> {
+        let db = BlokliDb::new_in_memory().await?;
+        let conn = db.conn(blokli_db::TargetDb::Index);
+        init_chain_info(conn, 100, 0, 0).await?;
+        create_open_channel(conn, 0, 50).await?;
+        let indexer_state = IndexerState::new(10, 100);
+        let snapshots = SubscriptionSnapshots::new(1, Duration::from_millis(50));
+        let schema = snapshot_test_schema(conn, &indexer_state, &snapshots);
+        let slot = snapshots
+            .limiter
+            .acquire()
+            .await
+            .map_err(|e| anyhow::anyhow!(e.message))?;
+
+        let response = first_graph_response(&schema, &query.replace("BLOCK", "10")).await;
+
+        let errors = response
+            .into_result()
+            .expect_err("the queue timeout must reach the client");
+        assert_eq!(
+            error_code(&errors[0]),
+            Some(async_graphql::Value::from(errors::codes::TIMEOUT))
+        );
+        drop(slot);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_opened_channel_graph_reports_event_bus_lag() -> anyhow::Result<()> {
+        let db = BlokliDb::new_in_memory().await?;
+        let conn = db.conn(blokli_db::TargetDb::Index);
+        init_chain_info(conn, 100, 0, 0).await?;
+        let indexer_state = IndexerState::new(1, 100);
+        let snapshots = SubscriptionSnapshots::new(1, Duration::from_secs(5));
+        let schema = snapshot_test_schema(conn, &indexer_state, &snapshots);
+
+        let mut stream = schema
+            .execute_stream("subscription { openedChannelGraphUpdated { channel { concreteChannelId } } }")
+            .boxed();
+        // The empty snapshot ends and the stream waits for live events; the receiver exists from here on.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), stream.next())
+                .await
+                .is_err()
+        );
+        for _ in 0..3 {
+            indexer_state.publish_event(IndexerEvent::SafeDeployed(Address::default()));
+        }
+
+        let response = tokio::time::timeout(Duration::from_secs(2), stream.next())
+            .await
+            .expect("timeout waiting for the lag error")
+            .expect("the stream ended without a reason");
+        let errors = response
+            .into_result()
+            .expect_err("a lagging bus must end the stream with an error");
+        assert_eq!(
+            error_code(&errors[0]),
+            Some(async_graphql::Value::from(errors::codes::SUBSCRIPTION_LAGGED))
+        );
+        Ok(())
+    }
+
+    /// A resume after a reorganization must deliver the corrective state. It does not today: the corrective state
+    /// sits at `(canonical_block, 0, 0)`, below the pre-reorg cursor, and resumes select states strictly after it.
+    #[tokio::test]
+    #[ignore = "known gap: corrective states of a reorg sit below a pre-reorg cursor and are skipped"]
+    async fn test_opened_channel_graph_resume_after_a_reorg_delivers_the_corrective_state() -> anyhow::Result<()> {
+        let db = BlokliDb::new_in_memory().await?;
+        let conn = db.conn(blokli_db::TargetDb::Index);
+        init_chain_info(conn, 160, 0, 0).await?;
+        let src = create_test_account(conn, vec![1; 20], "src").await?;
+        let dst = create_test_account(conn, vec![2; 20], "dst").await?;
+        let channel = create_test_channel(conn, src, dst, "ch00").await?;
+        // Valid state, orphaned state the client already saw at block 150, corrective state at the canonical block
+        insert_channel_state(conn, channel, 110, 0, 0, vec![0; 12], 1).await?;
+        insert_channel_state(conn, channel, 150, 0, 1, vec![1; 12], 1).await?;
+        insert_channel_state(conn, channel, 120, 0, 0, vec![0; 12], 1).await?;
+        let indexer_state = IndexerState::new(10, 100);
+        let snapshots = SubscriptionSnapshots::new(1, Duration::from_secs(5));
+        let schema = snapshot_test_schema(conn, &indexer_state, &snapshots);
+        let query = r#"subscription { openedChannelGraphUpdated(after: { block: "150", transactionIndex: "0", logIndex: "1" }) { channel { concreteChannelId } } }"#;
+
+        let items = collect_snapshot_items(&schema, query).await;
+
+        assert_eq!(
+            items.len(),
+            1,
+            "the corrective state must reach a client resuming from a pre-reorg cursor"
         );
         Ok(())
     }
