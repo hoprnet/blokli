@@ -134,6 +134,14 @@ lazy_static::lazy_static! {
     .ok();
 }
 
+/// Longest `Retry-After` delay the client honours.
+///
+/// A provider's hint is followed up to this limit, so short rate-limit delays are respected. A
+/// longer hint is cut to this limit: one RPC call can retry more than once, and a long wait inside
+/// it would hold the indexer's processing lock past the deadline of synchronized reads. A longer
+/// outage instead reaches the indexer's batch replay, which releases that lock while it waits.
+const MAX_RETRY_AFTER_HINT: Duration = Duration::from_secs(5);
+
 /// Defines a default retry policy suitable for `RpcClient`.
 /// This is a reimplementation of the legacy "retry policy suitable for `JsonRpcProviderClient`"
 ///
@@ -151,6 +159,8 @@ lazy_static::lazy_static! {
 /// - `retryable_json_rpc_errors`, `retryable_http_errors` and transport errors decide whether a failure is retried,
 ///   through [`RetryPolicy::should_retry`].
 /// - Retry number `n` waits `initial_backoff * (1 + backoff_coefficient)^(n - 1)`, capped at `max_backoff`.
+/// - A retryable error that carries the server's `Retry-After` waits that hint instead, capped at a few seconds
+///   ([`RetryPolicy::backoff_hint`]).
 /// - `min_retries` retries any error while `n <= min_retries`, even one `should_retry` rejects.
 /// - `backoff_on_transport_errors` makes errors that leave no usable response use the growing backoff; otherwise they
 ///   wait a constant `initial_backoff`.
@@ -213,18 +223,19 @@ pub struct DefaultRetryPolicy {
     pub backoff_on_transport_errors: bool,
     /// List of JSON RPC errors that should be retried with backoff
     ///
+    /// Once the client's retries run out, a listed code reaches the indexer as a transport error,
+    /// which the indexer replays without limit. Only transient codes belong here.
+    ///
     /// Default is \[429, -32005, -32016\]
     #[default(_code = "vec![-32005, -32016, 429]")]
     pub retryable_json_rpc_errors: Vec<i64>,
 
     /// List of HTTP errors that should be retried with backoff.
     ///
-    /// Default is \[429, 504, 503\]
+    /// Default is \[429, 502, 503, 504\]
     #[serde_as(as = "Vec<DisplayFromStr>")]
-    #[default(
-        _code = "vec![http::StatusCode::TOO_MANY_REQUESTS,http::StatusCode::GATEWAY_TIMEOUT,\
-                 http::StatusCode::SERVICE_UNAVAILABLE]"
-    )]
+    #[default(_code = "vec![http::StatusCode::TOO_MANY_REQUESTS,http::StatusCode::BAD_GATEWAY,\
+                       http::StatusCode::SERVICE_UNAVAILABLE,http::StatusCode::GATEWAY_TIMEOUT]")]
     pub retryable_http_errors: Vec<http::StatusCode>,
 
     /// Maximum number of different requests that may be in their retry phase at the same time.
@@ -261,14 +272,14 @@ impl RetryPolicy for DefaultRetryPolicy {
                 match err {
                     // Missing batch response errors can be retried.
                     TransportErrorKind::MissingBatchResponse(_) => true,
-                    TransportErrorKind::HttpError(http_err) => {
-                        http_err.is_rate_limit_err() || self.is_retryable_http_errors(http_err)
-                    }
-                    TransportErrorKind::Custom(err) => {
-                        let msg = err.to_string();
-                        msg.contains("429 Too Many Requests")
-                    }
-                    _ => false,
+                    // `as_http_error` also covers `HttpErrorWithRetryAfter`, which is how a 429 or
+                    // 503 response that carries a `Retry-After` header arrives.
+                    kind => match kind.as_http_error() {
+                        Some(http_err) => http_err.is_rate_limit_err() || self.is_retryable_http_errors(http_err),
+                        None => {
+                            matches!(kind, TransportErrorKind::Custom(err) if err.to_string().contains("429 Too Many Requests"))
+                        }
+                    },
                 }
             }
             // The transport could not serialize the error itself. The request was malformed from
@@ -298,9 +309,15 @@ impl RetryPolicy for DefaultRetryPolicy {
         }
     }
 
-    /// Alloy's `RetryBackoffLayer` does not pass the retry count, so it cannot use the growing backoff.
-    fn backoff_hint(&self, _error: &TransportError) -> Option<Duration> {
-        None
+    /// The server's `Retry-After` hint, capped at [`MAX_RETRY_AFTER_HINT`]. Used by
+    /// [`LocalRetryPolicy::is_retryable_error`] for retryable errors that carry one.
+    fn backoff_hint(&self, error: &TransportError) -> Option<Duration> {
+        let TransportError::Transport(kind) = error else {
+            return None;
+        };
+
+        kind.retry_after()
+            .map(|retry_after| retry_after.min(MAX_RETRY_AFTER_HINT))
     }
 }
 
@@ -333,6 +350,10 @@ impl LocalRetryPolicy<TransportError> for DefaultRetryPolicy {
         let retryable = self.should_retry(err);
         if !retryable && !self.min_retries.is_some_and(|min| retry_number <= min) {
             return RetryAction::NoRetry;
+        }
+
+        if let Some(hint) = self.backoff_hint(err) {
+            return RetryAction::RetryAfter(hint);
         }
 
         // Errors that leave no usable response wait a constant delay unless backoff is enabled for them.
@@ -1372,7 +1393,9 @@ mod tests {
         providers::{Provider, ProviderBuilder},
         rpc::client::{BatchRequest, ClientBuilder},
         transports::{
-            HttpError, TransportError, TransportErrorKind, http::ReqwestTransport, layers::RetryBackoffLayer,
+            HttpError, TransportError, TransportErrorKind,
+            http::ReqwestTransport,
+            layers::{RetryBackoffLayer, RetryPolicy},
         },
     };
     use serde_json::json;
@@ -1381,8 +1404,8 @@ mod tests {
     use crate::{
         RetryAction, RetryPolicy as LocalRetryPolicy,
         client::{
-            DefaultRetryPolicy, InstrumentedRetryBackoffLayer, RECORDED_RETRIES, SnapshotRequestor, ZeroRetryPolicy,
-            compute_retry_queue_delay_secs,
+            DefaultRetryPolicy, InstrumentedRetryBackoffLayer, MAX_RETRY_AFTER_HINT, RECORDED_RETRIES,
+            SnapshotRequestor, ZeroRetryPolicy, compute_retry_queue_delay_secs,
         },
     };
 
@@ -1620,6 +1643,53 @@ mod tests {
         //     client.requests_enqueued.load(Ordering::SeqCst),
         //     "retry queue should be zero when policy says no more retries"
         // );
+    }
+
+    #[test]
+    fn test_default_retry_policy_retries_gateway_errors_and_retry_after_responses() {
+        let policy = DefaultRetryPolicy::default();
+
+        let bad_gateway = TransportErrorKind::http_error(502, String::new());
+        assert!(policy.should_retry(&bad_gateway));
+
+        let unavailable_with_retry_after = TransportError::Transport(TransportErrorKind::HttpErrorWithRetryAfter {
+            error: HttpError {
+                status: 503,
+                body: String::new(),
+            },
+            retry_after: Duration::from_secs(1),
+        });
+        assert!(policy.should_retry(&unavailable_with_retry_after));
+
+        let not_found = TransportErrorKind::http_error(404, String::new());
+        assert!(!policy.should_retry(&not_found));
+    }
+
+    #[test]
+    fn test_default_retry_policy_caps_retry_after_hints() {
+        let policy = DefaultRetryPolicy::default();
+        let retry_after = |delay| {
+            TransportError::Transport(TransportErrorKind::HttpErrorWithRetryAfter {
+                error: HttpError {
+                    status: 503,
+                    body: String::new(),
+                },
+                retry_after: delay,
+            })
+        };
+
+        assert_eq!(
+            policy.backoff_hint(&retry_after(Duration::from_secs(2))),
+            Some(Duration::from_secs(2))
+        );
+        assert_eq!(
+            policy.backoff_hint(&retry_after(Duration::from_secs(60))),
+            Some(MAX_RETRY_AFTER_HINT)
+        );
+        assert_eq!(
+            policy.backoff_hint(&TransportErrorKind::http_error(503, String::new())),
+            None
+        );
     }
 
     #[tokio::test]
