@@ -1,12 +1,7 @@
 use std::{path::Path, time::Duration};
 
-use blokli_db_entity::{
-    chain_info,
-    prelude::{ChainInfo, ServiceRegistryConfig},
-    service_registry_config,
-};
 use migration::{Migrator, MigratorChainLogs, MigratorIndex, MigratorTrait};
-use sea_orm::{ConnectOptions, Database, EntityTrait, Set, SqlxSqliteConnector, sea_query::OnConflict};
+use sea_orm::{ConnectOptions, Database, SqlxSqliteConnector};
 use sqlx::{
     ConnectOptions as _,
     sqlite::{SqliteConnectOptions, SqlitePoolOptions},
@@ -15,8 +10,9 @@ use tracing::log::LevelFilter;
 use validator::Validate;
 
 use crate::{
-    BlokliDbAllOperations, BlokliDbGeneralModelOperations, SINGULAR_TABLE_FIXED_ID,
+    BlokliDbAllOperations, BlokliDbGeneralModelOperations,
     errors::{DbSqlError, Result},
+    index_tables::insert_missing_singletons,
     safe_contracts::BlokliDbSafeContractOperations,
     version,
 };
@@ -313,30 +309,7 @@ impl BlokliDb {
             .await?
             .perform(|tx| {
                 Box::pin(async move {
-                    // Insert ChainInfo singleton with ON CONFLICT DO NOTHING for idempotency
-                    let chain_info_model = chain_info::ActiveModel {
-                        id: Set(SINGULAR_TABLE_FIXED_ID),
-                        ..Default::default()
-                    };
-                    ChainInfo::insert(chain_info_model)
-                        .on_conflict(OnConflict::column(chain_info::Column::Id).do_nothing().to_owned())
-                        .exec_without_returning(tx.as_ref())
-                        .await?;
-
-                    // Insert the ServiceRegistryConfig singleton the same way; the registry-wide
-                    // values it holds stay at their defaults until the first config event.
-                    let service_registry_config_model = service_registry_config::ActiveModel {
-                        id: Set(SINGULAR_TABLE_FIXED_ID),
-                        ..Default::default()
-                    };
-                    ServiceRegistryConfig::insert(service_registry_config_model)
-                        .on_conflict(
-                            OnConflict::column(service_registry_config::Column::Id)
-                                .do_nothing()
-                                .to_owned(),
-                        )
-                        .exec_without_returning(tx.as_ref())
-                        .await?;
+                    insert_missing_singletons(tx.as_ref()).await?;
 
                     Ok::<(), DbSqlError>(())
                 })

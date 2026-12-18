@@ -20,6 +20,7 @@ use std::{
 };
 
 use async_graphql::Response;
+use blokli_api::errors;
 use blokli_api_types::{Account, Channel, ChannelStatus as ApiChannelStatus, TokenValueString, UInt64};
 use blokli_chain_indexer::state::IndexerEvent;
 use blokli_db::{
@@ -889,6 +890,22 @@ async fn test_opened_channel_graph_subscription_ends_when_event_bus_overflows() 
     indexer_state.publish_event(IndexerEvent::ChannelUpdated(Box::new(closed_update)));
 
     // Without ending, the subscription would skip the PendingToClose update and carry on as if nothing was lost.
+    let lagged = tokio::time::timeout(Duration::from_secs(2), stream.next())
+        .await
+        .expect("subscription must report the overflow, not hang")
+        .expect("overflow is reported before the stream ends");
+    let code = lagged
+        .errors
+        .first()
+        .and_then(|error| error.extensions.as_ref())
+        .and_then(|extensions| extensions.get("code"))
+        .cloned();
+    assert_eq!(
+        code,
+        Some(async_graphql::Value::from(errors::codes::SUBSCRIPTION_LAGGED)),
+        "unexpected overflow response: {lagged:?}"
+    );
+
     let next = tokio::time::timeout(Duration::from_secs(2), stream.next())
         .await
         .expect("subscription must end, not hang");
@@ -1218,11 +1235,11 @@ async fn test_opened_channel_graph_resume_selects_latest_state_within_watermark(
 }
 
 #[tokio::test]
-async fn test_opened_channel_graph_resume_accepts_cursor_past_watermark() {
+async fn test_opened_channel_graph_resume_rejects_cursor_past_watermark() {
     let db = BlokliDb::new_in_memory().await.unwrap();
-    let (addr1, addr2, balance) = open_channel_fixture(&db).await;
+    open_channel_fixture(&db).await;
     update_watermark(&db, 100, 0, 0).await;
-    let (schema, indexer_state) = common::create_test_schema(&db);
+    let (schema, _indexer_state) = common::create_test_schema(&db);
     let query = format!(
         r#"subscription {{
             openedChannelGraphUpdated(after: {{ block: "200", transactionIndex: "0", logIndex: "0" }}) {{
@@ -1231,28 +1248,25 @@ async fn test_opened_channel_graph_resume_accepts_cursor_past_watermark() {
         }}"#
     );
     let mut stream = schema.execute_stream(query).boxed();
-    // Poll setup to completion and verify that no history or error is emitted.
-    assert!(
-        tokio::time::timeout(Duration::from_millis(100), stream.next())
-            .await
-            .is_err()
-    );
 
-    let closing = build_channel_entry(addr1, addr2, balance, 0, ChannelStatus::PendingToClose(UNIX_EPOCH), 1);
-    let channel_id = closing.get_id().to_hex();
-    db.upsert_channel(None, closing, 201, 1, 2).await.unwrap();
-    let update = create_channel_update_event(&db, &channel_id).await.unwrap();
-    indexer_state.publish_event(IndexerEvent::ChannelUpdated(Box::new(update)));
-    insta::assert_yaml_snapshot!(next_graph_entry(&mut stream).await, @r#"
-    channel:
-      destination: 2
-      source: 1
-      status: PENDINGTOCLOSE
-    cursor:
-      block: "201"
-      logIndex: "2"
-      transactionIndex: "1"
-    "#);
+    let response = tokio::time::timeout(Duration::from_secs(2), stream.next())
+        .await
+        .expect("error within timeout")
+        .expect("stream still open");
+    let error = response
+        .errors
+        .first()
+        .expect("a cursor ahead of the index is rejected");
+    let code = error
+        .extensions
+        .as_ref()
+        .and_then(|extensions| extensions.get("code"))
+        .cloned();
+    assert_eq!(
+        code,
+        Some(async_graphql::Value::from(errors::codes::CURSOR_AHEAD_OF_INDEX))
+    );
+    assert_eq!(error.message, errors::messages::cursor_ahead_of_index(200, 100));
 }
 
 #[tokio::test]

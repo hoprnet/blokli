@@ -55,6 +55,11 @@ pub enum CoreEthereumIndexerError {
     #[error(transparent)]
     RpcError(#[from] blokli_chain_rpc::errors::RpcError),
 
+    /// Post-finality verification failed while an atomic batch waited to retry, so the batch was
+    /// not replayed. The caller stops the block loop and lets its halt path park.
+    #[error("post-finality verification failed while a batch waited to retry")]
+    VerificationHalted,
+
     #[error("Snapshot error: {0}")]
     SnapshotError(String),
 }

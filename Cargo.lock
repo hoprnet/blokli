@@ -2078,7 +2078,7 @@ dependencies = [
 
 [[package]]
 name = "blokli-api"
-version = "0.25.0"
+version = "0.26.0"
 dependencies = [
  "anyhow",
  "async-broadcast",
@@ -2147,7 +2147,7 @@ dependencies = [
 
 [[package]]
 name = "blokli-chain-api"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "alloy-sol-types",
  "anyhow",
@@ -2180,7 +2180,7 @@ dependencies = [
 
 [[package]]
 name = "blokli-chain-indexer"
-version = "0.17.0"
+version = "0.17.1"
 dependencies = [
  "anyhow",
  "async-broadcast",
@@ -2224,7 +2224,7 @@ dependencies = [
 
 [[package]]
 name = "blokli-chain-rpc"
-version = "0.10.1"
+version = "0.10.2"
 dependencies = [
  "alloy",
  "anyhow",
@@ -2282,7 +2282,7 @@ dependencies = [
 
 [[package]]
 name = "blokli-db"
-version = "0.17.0"
+version = "0.17.1"
 dependencies = [
  "anyhow",
  "async-trait",

@@ -48,7 +48,7 @@ pub mod validate;
 pub(crate) mod test_utils;
 
 // Re-export commonly used types
-use std::{fs, path::Path};
+use std::{fs, io::ErrorKind, path::Path};
 
 use async_compression::tokio::write::XzEncoder;
 use async_tar::Builder;
@@ -322,7 +322,16 @@ where
             .await
             .map_err(|error| SnapshotError::Installation(error.to_string()))?;
 
-        archive_snapshot_dir(&temp_dir, output_path).await?;
+        if let Err(error) = archive_snapshot_dir(&temp_dir, output_path).await {
+            match fs::remove_file(output_path) {
+                Ok(()) => {}
+                Err(remove_error) if remove_error.kind() == ErrorKind::NotFound => {}
+                Err(remove_error) => {
+                    error!(path = %output_path.display(), %remove_error, "failed to remove partial snapshot archive");
+                }
+            }
+            return Err(error);
+        }
 
         Ok(SnapshotInfo {
             log_count: Some(info.log_count),
@@ -365,16 +374,34 @@ async fn archive_snapshot_dir(source_dir: &Path, output_path: &Path) -> Snapshot
     }
 
     let output_file = File::create(output_path).await.map_err(SnapshotError::Io)?;
-    let encoder = XzEncoder::new(output_file);
-    let mut builder = Builder::new(encoder);
-    builder.append_path_with_name(&sql_path, SNAPSHOT_SQL_FILE).await?;
-    let mut encoder = builder.into_inner().await?;
+    write_snapshot_archive(&sql_path, XzEncoder::new(output_file)).await
+}
+
+/// Writes `sql_path` into a tar stream on `writer` and shuts the writer down.
+///
+/// The tar builder is always finalized, even when appending fails, so that it is
+/// never dropped unfinished.
+async fn write_snapshot_archive<W>(sql_path: &Path, writer: W) -> SnapshotResult<()>
+where
+    W: tokio::io::AsyncWrite + Unpin + Send + Sync + 'static,
+{
+    let mut builder = Builder::new(writer);
+    let appended = builder.append_path_with_name(sql_path, SNAPSHOT_SQL_FILE).await;
+    let finished = builder.into_inner().await;
+    appended?;
+    let mut encoder = finished?;
     encoder.shutdown().await.map_err(SnapshotError::Io)?;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        io::Error as IoError,
+        pin::Pin,
+        task::{Context, Poll},
+    };
+
     use blokli_db::{api::logs::BlokliDbLogOperations, db::BlokliDb, snapshot::SNAPSHOT_SQL_FILE};
     use hopr_types::{
         crypto::types::Hash,
@@ -385,6 +412,33 @@ mod tests {
 
     use super::{test_utils::*, *};
     use crate::snapshot::SnapshotInfo;
+
+    struct FailingWriter;
+
+    impl tokio::io::AsyncWrite for FailingWriter {
+        fn poll_write(self: Pin<&mut Self>, _cx: &mut Context<'_>, _buf: &[u8]) -> Poll<std::io::Result<usize>> {
+            Poll::Ready(Err(IoError::other("injected write failure")))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn test_write_snapshot_archive_returns_error_on_writer_failure() {
+        let temp_dir = TempDir::new().expect("tempdir");
+        let sql_path = temp_dir.path().join(SNAPSHOT_SQL_FILE);
+        fs::write(&sql_path, b"-- test\n").expect("write sql");
+
+        let result = write_snapshot_archive(&sql_path, FailingWriter).await;
+
+        assert!(result.is_err());
+    }
 
     const WRONG_SHA256: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 
