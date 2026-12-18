@@ -619,6 +619,7 @@ impl<R: RpcClient> RawTransactionExecutor<R> {
 }
 
 #[cfg(test)]
+#[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap, clippy::cast_sign_loss)]
 mod tests {
     use std::sync::Mutex;
 

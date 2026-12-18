@@ -152,6 +152,9 @@ pub mod codes {
     /// A subscription receiver fell behind its event source.
     pub const SUBSCRIPTION_LAGGED: &str = "SUBSCRIPTION_LAGGED";
 
+    /// A resume cursor points past the position this server has indexed; the client should start from a snapshot
+    pub const CURSOR_AHEAD_OF_INDEX: &str = "CURSOR_AHEAD_OF_INDEX";
+
     /// Requested schema version is not supported by this server
     pub const UNSUPPORTED_SCHEMA_VERSION: &str = "UNSUPPORTED_SCHEMA_VERSION";
 
@@ -294,6 +297,17 @@ pub mod messages {
     /// Subscription lag error message.
     pub fn subscription_lagged(stream: &str, missed: impl std::fmt::Display) -> String {
         format!("{stream} lagged and missed {missed} events; reconnect to resume from a persisted position")
+    }
+
+    /// Message for a resume cursor that is ahead of the indexed position
+    pub fn cursor_ahead_of_index(
+        cursor_block: impl std::fmt::Display,
+        indexed_block: impl std::fmt::Display,
+    ) -> String {
+        format!(
+            "Resume cursor at block {cursor_block} is ahead of the last indexed block {indexed_block}; subscribe \
+             without a cursor to start from a snapshot"
+        )
     }
 
     /// Resource limit exceeded message
@@ -762,6 +776,15 @@ pub fn graphql_error(error: QueryFailedError) -> async_graphql::Error {
 pub fn graphql_subscription_lagged_error(stream: &str, missed: impl std::fmt::Display) -> async_graphql::Error {
     async_graphql::Error::new(messages::subscription_lagged(stream, missed))
         .extend_with(|_, extensions| extensions.set("code", codes::SUBSCRIPTION_LAGGED))
+}
+
+/// Creates an async_graphql::Error for a resume cursor that is ahead of the indexed position
+pub fn cursor_ahead_of_index(
+    cursor_block: impl std::fmt::Display,
+    indexed_block: impl std::fmt::Display,
+) -> async_graphql::Error {
+    async_graphql::Error::new(messages::cursor_ahead_of_index(cursor_block, indexed_block))
+        .extend_with(|_, extensions| extensions.set("code", codes::CURSOR_AHEAD_OF_INDEX))
 }
 
 /// Creates an async_graphql::Error for an out-of-range confirmations value

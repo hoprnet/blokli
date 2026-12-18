@@ -4,7 +4,7 @@ description = "Implements the main HOPR chain interface"
 edition     = "2021"
 license     = "GPL-3.0-only"
 name        = "blokli-chain-api"
-version     = "0.8.0"
+version     = "0.8.1"
 
 [lib]
 crate-type = ["rlib"]
@@ -21,6 +21,9 @@ telemetry = [
   "blokli-db/telemetry",
   "hopr-types/telemetry",
 ]
+
+[lints]
+workspace = true
 
 [dependencies]
 alloy-sol-types = { workspace = true }
