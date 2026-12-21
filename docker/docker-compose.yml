@@ -1,7 +1,7 @@
 ---
 services:
   postgres:
-    image: postgres:18-alpine@sha256:5a7b763f3942d5a6fb42d1d966db8b86de69dfb6ebe7a95670231bc110622a9d # pinned 2026-12-16, see https://hub.docker.com/layers/library/postgres/18-alpine/images/sha256-336a162240af94ba2b45d8ce8c081bb4db7501218e1faaf5e309ad734a6a3e3c
+    image: postgres:19-alpine@sha256:6b82e2d3451fb17269ec8993e3aaad8e02f8d729c8c207a0a3cb83a3e938b6b8 # pinned 2026-12-16, see https://hub.docker.com/layers/library/postgres/18-alpine/images/sha256-336a162240af94ba2b45d8ce8c081bb4db7501218e1faaf5e309ad734a6a3e3c
     container_name: bloklid-postgres
     environment:
       POSTGRES_USER: bloklid
