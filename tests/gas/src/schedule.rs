@@ -131,7 +131,7 @@ impl Noise {
     ///
     /// When `calm` the noise is a quarter as strong, so the base fee settles near the trajectory.
     pub fn apply(&mut self, parent: u64, clean_next: u64, calm: bool) -> u64 {
-        let mut innovation: i64 = (0..4).map(|_| self.draw()).sum::<i64>() / 2;
+        let mut innovation: i64 = (0..4).map(|_| self.draw()).sum::<i64>();
         if calm {
             innovation /= 4;
         }
@@ -339,6 +339,27 @@ mod tests {
         let spread = ratios.iter().map(|r| (r - mean).abs()).fold(0.0, f64::max);
         assert!((mean - 1.0).abs() < 0.03, "mean {mean}");
         assert!(spread > 0.1, "spread {spread}");
+    }
+
+    #[test]
+    fn noise_has_the_requested_standard_deviation() {
+        for percent in [3, 12] {
+            let mut noise = Noise::new(3, percent);
+            // The deviation itself, as the protocol limit would clip the base fee at 12.5%.
+            let deviations: Vec<f64> = (0..20_000)
+                .map(|_| {
+                    noise.apply(1_000_000, 1_000_000, false);
+                    noise.deviation_ppm as f64 / 10_000.0
+                })
+                .collect();
+            let mean = deviations.iter().sum::<f64>() / deviations.len() as f64;
+            let variance = deviations.iter().map(|d| (d - mean).powi(2)).sum::<f64>() / deviations.len() as f64;
+            let measured = variance.sqrt();
+            assert!(
+                (measured / percent as f64 - 1.0).abs() < 0.05,
+                "requested {percent}%, measured {measured}%"
+            );
+        }
     }
 
     #[test]
