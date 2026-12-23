@@ -64,18 +64,34 @@ where
     }
 }
 
-/// Looks up the modules of the Safes reported through `state` and sends them to `results`.
+/// Looks up the modules of `backlog` and of the Safes reported through `state`, and sends them to `results`.
+///
+/// The backlog holds the Safes left without a module by earlier runs. It counts as failed once, so it is looked up
+/// after the Safes that are reported while the indexer runs.
 ///
 /// Returns only when the indexing loop is gone.
 pub(crate) async fn run_safe_module_refresh<T>(
     rpc: Arc<T>,
     state: IndexerState,
+    backlog: Vec<Address>,
     mut results: Sender<SafeModuleRead>,
     timings: RefreshTimings,
 ) where
     T: HoprIndexerRpcOperations + Send + Sync + 'static,
 {
-    let mut waiting: HashMap<Address, WaitingLookup> = HashMap::new();
+    let started = Instant::now();
+    let mut waiting = backlog
+        .into_iter()
+        .map(|safe_address| {
+            (
+                safe_address,
+                WaitingLookup {
+                    failures: 1,
+                    next_attempt: started,
+                },
+            )
+        })
+        .collect::<HashMap<_, _>>();
     let mut running = FuturesUnordered::new();
 
     loop {
@@ -191,11 +207,14 @@ mod tests {
         }
     }
 
-    fn start(rpc: MockIndexerRpcOperations) -> (IndexerState, Receiver<SafeModuleRead>, AbortOnDrop) {
+    fn start(
+        rpc: MockIndexerRpcOperations,
+        backlog: Vec<Address>,
+    ) -> (IndexerState, Receiver<SafeModuleRead>, AbortOnDrop) {
         let state = IndexerState::default();
         let (tx, rx) = channel(SAFE_MODULE_LOOKUP_CONCURRENCY);
         let rpc = Arc::new(ClonableMockOperations { inner: Arc::new(rpc) });
-        let task = tokio::spawn(run_safe_module_refresh(rpc, state.clone(), tx, fast_timings()));
+        let task = tokio::spawn(run_safe_module_refresh(rpc, state.clone(), backlog, tx, fast_timings()));
         (state, rx, AbortOnDrop(task))
     }
 
@@ -228,7 +247,7 @@ mod tests {
             .times(1)
             .in_sequence(&mut calls)
             .returning(move |_| Ok(Some(module)));
-        let (state, mut results, _task) = start(rpc);
+        let (state, mut results, _task) = start(rpc, Vec::new());
 
         state.mark_safe_module_lookup_pending(safe);
         let read = next_read(&mut results).await;
@@ -252,7 +271,7 @@ mod tests {
             .withf(move |safe| *safe == with)
             .times(1)
             .returning(move |_| Ok(Some(module)));
-        let (state, mut results, _task) = start(rpc);
+        let (state, mut results, _task) = start(rpc, Vec::new());
 
         state.mark_safe_module_lookup_pending(without);
         // Longer than the retry delays: a retry would exceed the expected number of calls.
@@ -260,6 +279,30 @@ mod tests {
         state.mark_safe_module_lookup_pending(with);
 
         assert_eq!(next_read(&mut results).await.safe_address, with);
+    }
+
+    #[tokio::test]
+    async fn reported_safes_are_looked_up_before_the_backlog() {
+        let module = Address::from(MODULE);
+        let backlog = (1..=20_u8).map(|index| Address::from([index; 20])).collect::<Vec<_>>();
+        let reported = Address::from(SAFE);
+        let mut rpc = MockIndexerRpcOperations::new();
+        rpc.expect_get_hopr_module_from_safe()
+            .returning(move |_| Ok(Some(module)));
+        let (state, mut results, _task) = start(rpc, backlog.clone());
+        // Reported before the task first runs: the test runtime has a single thread.
+        state.mark_safe_module_lookup_pending(reported);
+
+        let mut order = Vec::new();
+        for _ in 0..=backlog.len() {
+            order.push(next_read(&mut results).await.safe_address);
+        }
+
+        assert!(order[..SAFE_MODULE_LOOKUP_CONCURRENCY].contains(&reported));
+        order.sort();
+        let mut expected = [backlog, vec![reported]].concat();
+        expected.sort();
+        assert_eq!(order, expected);
     }
 
     #[test]

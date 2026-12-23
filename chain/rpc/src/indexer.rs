@@ -19,6 +19,7 @@ use async_trait::async_trait;
 use blokli_chain_types::AlloyAddressExt;
 use futures::{Stream, StreamExt, stream::BoxStream};
 use hopr_bindings::exports::alloy::{
+    contract::Error as AlloyContractError,
     eips::{BlockId, eip2718::Encodable2718},
     primitives::{Address as AlloyAddress, B256, Bytes, U256, address},
     providers::Provider,
@@ -74,6 +75,25 @@ const SAFE_MODULE_LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Safe linked list start pointer, also returned as `next` on the last page (as per Safe docs).
 const SAFE_MODULES_SENTINEL: AlloyAddress = address!("0000000000000000000000000000000000000001");
+
+/// Whether a failed call shows that the contract does not implement the function.
+///
+/// This is the case when the call reverts or returns data that cannot be decoded. Every other error (a node
+/// without the block, an internal error, an execution timeout) says nothing about the contract. Nodes report
+/// reverts with different codes, so the message and the data are checked too.
+fn is_contract_rejection(error: &AlloyContractError) -> bool {
+    let AlloyContractError::TransportError(error) = error else {
+        return true;
+    };
+    error.as_error_resp().is_some_and(|response| {
+        response.code == 3
+            || response.message.to_lowercase().contains("revert")
+            || response
+                .data
+                .as_ref()
+                .is_some_and(|data| data.get().to_lowercase().contains("revert"))
+    })
+}
 
 /// Waits until the confirmed tip reaches `from_block`.
 ///
@@ -790,6 +810,7 @@ impl<R: HttpRequestor + 'static + Clone> RpcOperations<R> {
 
         let mut cursor = SAFE_MODULES_SENTINEL;
         let mut remaining_modules = MAX_SAFE_MODULES;
+        let mut unchecked = None;
 
         for _ in 0..MAX_SAFE_MODULE_PAGES {
             let page = safe_contract
@@ -812,7 +833,7 @@ impl<R: HttpRequestor + 'static + Clone> RpcOperations<R> {
                         max_modules = MAX_SAFE_MODULES,
                         "Safe module limit reached, no HOPR node management module found"
                     );
-                    return Ok(None);
+                    return unchecked.map_or(Ok(None), Err);
                 }
                 remaining_modules -= 1;
 
@@ -838,18 +859,23 @@ impl<R: HttpRequestor + 'static + Clone> RpcOperations<R> {
                             "Module is not a HOPR node management module"
                         );
                     }
-                    Err(e) => {
-                        let e = RpcError::from(e);
-                        // The node did not answer, so the module is not checked: the lookup has to be repeated.
-                        if e.is_transient_transport_error() {
-                            return Err(e);
-                        }
+                    Err(e) if is_contract_rejection(&e) => {
                         // This module doesn't implement the interface, skip it
                         trace!(
                             module_address = %module_addr,
                             error = %e,
                             "Module does not implement isHoprNodeManagementModule"
                         );
+                    }
+                    Err(e) => {
+                        let e = RpcError::from(e);
+                        // The node is not available, so the next checks would fail too.
+                        if e.is_transient_transport_error() {
+                            return Err(e);
+                        }
+                        // It is not known whether this is the HOPR module. Another one can still be, but
+                        // without it the lookup has to be repeated.
+                        unchecked = Some(e);
                     }
                 }
             }
@@ -860,7 +886,7 @@ impl<R: HttpRequestor + 'static + Clone> RpcOperations<R> {
                     safe_address = %safe_address,
                     "No HOPR node management module found in Safe"
                 );
-                return Ok(None);
+                return unchecked.map_or(Ok(None), Err);
             }
 
             cursor = page.next;
@@ -871,7 +897,7 @@ impl<R: HttpRequestor + 'static + Clone> RpcOperations<R> {
             max_pages = MAX_SAFE_MODULE_PAGES,
             "Safe module page limit reached, no HOPR node management module found"
         );
-        Ok(None)
+        unchecked.map_or(Ok(None), Err)
     }
 }
 
@@ -894,7 +920,7 @@ mod tests {
             client::ClientBuilder,
             types::{Filter, Log as AlloyLog},
         },
-        transports::http::ReqwestTransport,
+        transports::{TransportError, http::ReqwestTransport},
     };
     use hopr_types::{crypto::prelude::Hash, primitive::prelude::Address};
     use serde_json::json;
@@ -902,9 +928,9 @@ mod tests {
     use url::Url;
 
     use super::{
-        MAX_SAFE_MODULE_PAGES, MAX_SAFE_MODULES, SAFE_MODULE_LOOKUP_TIMEOUT, SAFE_MODULES_SENTINEL,
+        AlloyContractError, MAX_SAFE_MODULE_PAGES, MAX_SAFE_MODULES, SAFE_MODULE_LOOKUP_TIMEOUT, SAFE_MODULES_SENTINEL,
         SafeSingleton::{getModulesPaginatedCall, getModulesPaginatedReturn, getOwnersCall, getThresholdCall},
-        SolCall, snapshot_from_returns, wait_for_confirmed_tip,
+        SolCall, is_contract_rejection, snapshot_from_returns, wait_for_confirmed_tip,
     };
     use crate::{
         FilterSet, HoprIndexerRpcOperations,
@@ -1889,6 +1915,61 @@ mod tests {
         );
         reverting.assert();
         Ok(())
+    }
+
+    /// An error that says nothing about the module makes the result uncertain, unless another module matches.
+    #[test_log::test(tokio::test)]
+    async fn test_module_lookup_with_an_unclear_node_error() -> anyhow::Result<()> {
+        for hopr_module in [Some(test_module(2)), None] {
+            let mut server = mockito::Server::new_async().await;
+            let rpc = create_test_rpc_operations(&server.url())?;
+            let _pages = mock_module_pages(&mut server, 1, |_| {
+                (vec![test_module(1), test_module(2)], SAFE_MODULES_SENTINEL)
+            });
+            let _unclear = server
+                .mock("POST", "/")
+                .match_body(mockito::Matcher::AllOf(vec![
+                    eth_call_selector(isHoprNodeManagementModuleCall::SELECTOR),
+                    mockito::Matcher::Regex(hex::encode(test_module(1))),
+                ]))
+                .with_body(
+                    json!({"jsonrpc": "2.0", "id": 1, "error": {"code": -32000, "message": "header not found"}})
+                        .to_string(),
+                )
+                .create();
+            let _checks = mock_module_checks(&mut server, 1, hopr_module);
+
+            let result = rpc.get_hopr_module_from_safe(Address::from(TEST_SAFE)).await;
+
+            match hopr_module {
+                Some(module) => assert_eq!(result?, Some(module.to_hopr_address())),
+                None => assert!(result.is_err_and(|error| error.to_string().contains("header not found"))),
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_contract_rejections_are_recognized_across_nodes() {
+        let error = |response: serde_json::Value| {
+            AlloyContractError::TransportError(TransportError::ErrorResp(
+                serde_json::from_value(response).expect("valid error response"),
+            ))
+        };
+        for rejection in [
+            json!({"code": 3, "message": "execution reverted", "data": "0x"}),
+            json!({"code": -32000, "message": "execution reverted"}),
+            json!({"code": -32015, "message": "VM execution error.", "data": "Reverted 0x"}),
+        ] {
+            assert!(is_contract_rejection(&error(rejection.clone())), "{rejection}");
+        }
+        for unclear in [
+            json!({"code": -32000, "message": "header not found"}),
+            json!({"code": -32603, "message": "Internal error"}),
+            json!({"code": -32000, "message": "execution timeout"}),
+        ] {
+            assert!(!is_contract_rejection(&error(unclear.clone())), "{unclear}");
+        }
     }
 
     #[test_log::test(tokio::test)]

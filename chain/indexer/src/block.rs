@@ -1046,7 +1046,7 @@ where
             };
 
             // Modules of Safes discovered by a registration are looked up the same way (see `safe_module_refresh`).
-            // The Safes that still have none are reported at every start, which also covers historical sync.
+            // The Safes that still have none are handed over at every start, which also covers historical sync.
             let (module_tx, mut module_rx) = channel::<SafeModuleRead>(SAFE_MODULE_LOOKUP_CONCURRENCY);
             let mut module_refresh_guard = match retry_with_backoff(
                 PENDING_SAFES_LOOKUP_ATTEMPTS,
@@ -1057,12 +1057,10 @@ where
             {
                 Ok(safes) => {
                     info!(safes = safes.len(), "Safes without a module");
-                    for safe_address in safes {
-                        indexer_state.mark_safe_module_lookup_pending(safe_address);
-                    }
                     Some(AbortOnDrop(tokio::spawn(run_safe_module_refresh(
                         rpc.clone(),
                         indexer_state.clone(),
+                        safes,
                         module_tx,
                         RefreshTimings::default(),
                     ))))
