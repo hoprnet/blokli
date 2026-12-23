@@ -53,7 +53,7 @@ struct Args {
         default_values_t = [10_000_000u64, 25_000_000, 50_000_000, 200_000_000, 1_000_000_000, 5_000_000_000, 10_000_000_000, 20_000_000_000]
     )]
     levels: Vec<u64>,
-    /// Base fee the run starts and ends at, in wei
+    /// Base fee the run starts and ends at, in wei, at least 8
     #[arg(long, default_value_t = 20)]
     floor: u64,
     /// Blocks to hold each level on the way up (100 blocks are 100 s at 1 s per block)
@@ -135,8 +135,9 @@ impl Args {
         if self.levels.first().is_some_and(|&first| first <= self.floor) {
             bail!("the first level must be above the floor");
         }
-        if self.floor == 0 {
-            bail!("the floor must be positive");
+        // Below 8 wei the 12.5% step down rounds to zero, so the way down would never reach the floor.
+        if self.floor < 8 {
+            bail!("the floor must be at least 8 wei");
         }
         if self.ramp_speed_percent == 0 || self.ramp_speed_percent > 100 {
             bail!("ramp-speed-percent must be between 1 and 100");
@@ -394,8 +395,21 @@ async fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use anyhow::anyhow;
+    use clap::Parser;
 
-    use super::{estimate_columns, ratio};
+    use super::{Args, estimate_columns, ratio};
+
+    #[test]
+    fn a_floor_below_8_wei_is_refused() {
+        let validate = |floor: &str| {
+            Args::try_parse_from(["gas-soak", "--output", "run.jsonl", "--floor", floor])
+                .expect("arguments")
+                .validate()
+        };
+        let error = validate("7").expect_err("floor of 7 wei");
+        assert_eq!(error.to_string(), "the floor must be at least 8 wei");
+        assert!(validate("8").is_ok());
+    }
 
     #[test]
     fn a_failed_estimate_query_is_recorded_with_its_reason() {
