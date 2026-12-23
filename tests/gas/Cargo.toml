@@ -1,0 +1,27 @@
+[package]
+authors     = ["HOPR Association <tech@hoprnet.org>"]
+description = "Gas fee soak test harness for HOPR Blokli"
+edition     = "2021"
+homepage    = "https://hoprnet.org/"
+license     = "GPL-3.0-only"
+name        = "blokli-gas-soak"
+publish     = false
+repository  = "https://github.com/hoprnet/blokli"
+version     = "0.1.0"
+
+[[bin]]
+name = "gas-soak"
+path = "src/main.rs"
+
+[dependencies]
+anyhow        = { workspace = true }
+clap          = { workspace = true }
+hex           = { workspace = true }
+hopr-bindings = { workspace = true }
+reqwest       = { workspace = true }
+serde         = { workspace = true }
+serde_json    = { workspace = true }
+tokio         = { workspace = true, features = ["signal"] }
+
+[lints]
+workspace = true
