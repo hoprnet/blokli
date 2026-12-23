@@ -667,13 +667,17 @@ pub trait HoprIndexerRpcOperations {
     /// that implements the HoprNodeManagementModule interface by calling
     /// `isHoprNodeManagementModule()` on each candidate.
     ///
+    /// The number of pages, the number of candidates and the total time are limited, because the
+    /// address can belong to any contract.
+    ///
     /// # Arguments
     /// * `safe_address` - The Safe contract address
     ///
     /// # Returns
     /// * `Ok(Some(Address))` - The HOPR module address if found
-    /// * `Ok(None)` - If no HOPR module is enabled on the Safe
-    /// * `Err(RpcError)` - If the RPC call fails
+    /// * `Ok(None)` - If no HOPR module is found within the page and candidate limits, or the contract does not
+    ///   implement `getModulesPaginated` (it reverts or returns no decodable data)
+    /// * `Err(RpcError)` - If the RPC call fails for another reason or the lookup exceeds its time limit
     async fn get_hopr_module_from_safe(&self, safe_address: Address) -> Result<Option<Address>>;
 }
 
