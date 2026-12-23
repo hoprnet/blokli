@@ -13,6 +13,7 @@ members = [
   "db/entity",
   "db/migration",
   "helper",
+  "tests/gas",
   "tx",
   "types",
 ]

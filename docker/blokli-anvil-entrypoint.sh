@@ -125,6 +125,19 @@ shutdown_signal_capacity = 10
 bind_address = "0.0.0.0:8080"
 enabled = true
 playground_enabled = true
+EOF
+
+# Optional extra keys for the [api] section, for example the gas fee policy.
+# The file holds plain `key = value` lines and is inserted before [api.health].
+if [ -n "${BLOKLI_API_EXTRA_CONFIG:-}" ]; then
+	if [ ! -f "${BLOKLI_API_EXTRA_CONFIG}" ]; then
+		echo "BLOKLI_API_EXTRA_CONFIG file not found: ${BLOKLI_API_EXTRA_CONFIG}" >&2
+		exit 1
+	fi
+	cat "${BLOKLI_API_EXTRA_CONFIG}" >>"${CONFIG_PATH}"
+fi
+
+cat >>"${CONFIG_PATH}" <<EOF
 
 [api.health]
 max_indexer_lag = 10
