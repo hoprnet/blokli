@@ -245,18 +245,17 @@ async fn follow(
 ) -> Result<()> {
     loop {
         if row.block_included.is_none() {
-            if let Some(receipt) = ctx.rpc.receipt(hash).await? {
-                row.block_included = Some(receipt.block_number);
-                row.included_after_ms = Some(elapsed_ms(sent_at));
-                row.gas_used = Some(receipt.gas_used);
-                row.effective_gas_price = Some(receipt.effective_gas_price);
-            }
+            read_receipt(ctx, row, sent_at, hash).await?;
         }
         // A failed status query is transient: keep polling.
         if let Ok(status) = ctx.blokli.status(id).await {
             row.status = Some(status.status.clone());
             row.unmined_reason = status.unmined_reason.clone();
             if status.is_terminal() {
+                // The transaction may have been mined since the receipt was read above.
+                if row.block_included.is_none() && is_mined(&status.status) {
+                    read_receipt(ctx, row, sent_at, hash).await?;
+                }
                 row.final_after_ms = Some(elapsed_ms(sent_at));
                 row.outcome = match status.status.as_str() {
                     "CONFIRMED" => "confirmed",
@@ -276,6 +275,22 @@ async fn follow(
             }
         }
     }
+}
+
+/// Record the inclusion and the fee of the transaction `hash`, if it has a receipt.
+async fn read_receipt(ctx: &ProbeContext, row: &mut ProbeRow, sent_at: Instant, hash: &str) -> Result<()> {
+    if let Some(receipt) = ctx.rpc.receipt(hash).await? {
+        row.block_included = Some(receipt.block_number);
+        row.included_after_ms = Some(elapsed_ms(sent_at));
+        row.gas_used = Some(receipt.gas_used);
+        row.effective_gas_price = Some(receipt.effective_gas_price);
+    }
+    Ok(())
+}
+
+/// Whether a status blokli reports means the transaction is in a block, so it has a receipt.
+fn is_mined(status: &str) -> bool {
+    matches!(status, "CONFIRMED" | "REVERTED")
 }
 
 /// What the connector's sequencer concludes from a refusal code that is returned (`nonce_consumed` in its
@@ -328,8 +343,17 @@ pub fn sign_transfer(
 
 #[cfg(test)]
 mod tests {
-    use super::{connector_reaction, higher_fees, probe_signer, sign_transfer, timeout_reaction};
+    use super::{connector_reaction, higher_fees, is_mined, probe_signer, sign_transfer, timeout_reaction};
     use crate::blokli::Fees;
+
+    #[test]
+    fn only_confirmed_and_reverted_transactions_have_a_receipt() {
+        assert!(is_mined("CONFIRMED"));
+        assert!(is_mined("REVERTED"));
+        for status in ["SUBMITTED", "TIMEOUT", "VALIDATION_FAILED", "SUBMISSION_FAILED"] {
+            assert!(!is_mined(status));
+        }
+    }
 
     #[test]
     fn refusals_are_classified_like_the_connector() {
