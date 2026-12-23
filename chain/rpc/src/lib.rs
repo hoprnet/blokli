@@ -42,6 +42,7 @@ pub mod errors;
 pub mod head;
 pub mod indexer;
 pub mod rate_limit;
+mod reorg;
 pub mod rpc;
 pub mod tip;
 pub mod transport;
