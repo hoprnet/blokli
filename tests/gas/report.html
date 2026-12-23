@@ -302,7 +302,9 @@
           box.append(d);
         };
         add(
-          summary ? summary.probes_sent : probes.length,
+          summary
+            ? summary.probes_sent
+            : probes.filter((p) => p.outcome !== "no_estimate").length,
           "transactions through blokli's estimate",
         );
         if (summary)
