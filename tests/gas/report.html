@@ -390,7 +390,9 @@
           if (start !== null) out.push([start, blocks.length - 1]);
           return out;
         };
-        for (const [a, z] of spans((b) => !(b.est_max_fee > 0))) {
+        for (const [a, z] of spans(
+          (b) => !(b.est_max_fee > 0) && !b.est_error,
+        )) {
           const x = X(xs[a]) - blockW / 2,
             w = X(xs[z]) - X(xs[a]) + blockW;
           svg.append(
@@ -666,7 +668,7 @@
           const p = pi >= 0 && pd <= 1.5 ? probes[pi] : null;
           let text =
             `block ${b.block}  (${b.block - b0} since start)  ${b.phase}\nbase fee   ${fmtWei(b.base_fee)}\n` +
-            `estimate   ${b.est_max_fee ? fmtWei(b.est_max_fee) : "none"}   tip ${b.est_tip != null ? fmtWei(b.est_tip) : "none"}\ntarget     ${fmtWei(b.target)}`;
+            `estimate   ${b.est_max_fee ? fmtWei(b.est_max_fee) : b.est_error ? "query failed" : "none"}   tip ${b.est_tip != null ? fmtWei(b.est_tip) : "none"}\ntarget     ${fmtWei(b.target)}`;
           if (p) {
             text +=
               `\n\nprobe ${p.id} (block ${p.block_at_send}): ${p.outcome}${p.reject_code ? ` (${p.reject_code})` : ""}\n` +
@@ -796,7 +798,9 @@
           worstDown = Math.min(worstDown, r);
         }
         const missed = blocks.reduce((s, b) => s + b.missed_blocks, 0);
-        const noEst = blocks.filter((b) => !b.est_max_fee).length;
+        const noEst = blocks.filter(
+          (b) => !b.est_max_fee && !b.est_error,
+        ).length;
         const rows = [
           [
             "Largest base fee rise between blocks",

@@ -176,6 +176,14 @@ async fn wait_until_ready(rpc: &Rpc, blokli: &Blokli, timeout: Duration) -> Resu
     }
 }
 
+/// The estimate of a block row and, when the query failed, why.
+fn estimate_columns(result: Result<Option<Fees>>) -> (Option<Fees>, Option<String>) {
+    match result {
+        Ok(estimate) => (estimate, None),
+        Err(error) => (None, Some(format!("{error:#}"))),
+    }
+}
+
 /// Follow the chain and set the next base fee on every block until the scenario is over.
 async fn drive_base_fee(
     args: &Args,
@@ -264,7 +272,7 @@ async fn drive_base_fee(
             );
         }
 
-        let estimate = blokli.recommended_fees().await.ok().flatten();
+        let (estimate, est_error) = estimate_columns(blokli.recommended_fees().await);
         out.write(&Row::Block(BlockRow {
             t_ms: elapsed_ms(start),
             block: block.number,
@@ -276,6 +284,7 @@ async fn drive_base_fee(
             missed_blocks,
             est_max_fee: estimate.map(|fees| fees.max_fee_per_gas),
             est_tip: estimate.map(|fees| fees.max_priority_fee_per_gas),
+            est_error,
         }))
         .await?;
     }
@@ -384,7 +393,18 @@ async fn main() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::ratio;
+    use anyhow::anyhow;
+
+    use super::{estimate_columns, ratio};
+
+    #[test]
+    fn a_failed_estimate_query_is_recorded_with_its_reason() {
+        assert_eq!(estimate_columns(Ok(None)), (None, None));
+        assert_eq!(
+            estimate_columns(Err(anyhow!("chainInfo failed"))),
+            (None, Some("chainInfo failed".to_string()))
+        );
+    }
 
     #[test]
     fn ratio_is_the_part_per_whole_and_zero_without_a_whole() {

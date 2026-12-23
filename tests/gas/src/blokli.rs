@@ -76,6 +76,25 @@ fn str_at<'a>(value: &'a Value, path: &[&str]) -> Option<&'a str> {
     current.as_str()
 }
 
+/// Read the fees from a `chainInfo` result, which is either a `ChainInfo` or an error.
+fn fees_from_chain_info(info: &Value) -> Result<Option<Fees>> {
+    let typename = str_at(info, &["__typename"]).unwrap_or("unknown");
+    if typename != "ChainInfo" {
+        let code = str_at(info, &["code"]).unwrap_or(typename);
+        let message = str_at(info, &["message"]).unwrap_or("no message");
+        bail!("chainInfo failed: {code}: {message}");
+    }
+    let max_fee = str_at(info, &["maxFeePerGas"]);
+    let tip = str_at(info, &["maxPriorityFeePerGas"]);
+    match (max_fee, tip) {
+        (Some(max_fee), Some(tip)) => Ok(Some(Fees {
+            max_fee_per_gas: max_fee.parse().context("invalid maxFeePerGas")?,
+            max_priority_fee_per_gas: tip.parse().context("invalid maxPriorityFeePerGas")?,
+        })),
+        _ => Ok(None),
+    }
+}
+
 impl Blokli {
     /// Create a client for `url`.
     pub fn new(url: &str) -> Self {
@@ -115,21 +134,13 @@ impl Blokli {
     }
 
     /// The fees blokli recommends now, or `None` when it has no estimate (for example when the fee ceiling is below
-    /// the next-block base fee).
+    /// the next-block base fee). A query blokli reports as failed is an error.
     pub async fn recommended_fees(&self) -> Result<Option<Fees>> {
         let data = self.query(CHAIN_INFO_QUERY, json!({})).await?;
         let info = data
             .get("chainInfo")
             .ok_or_else(|| anyhow!("no chainInfo in response"))?;
-        let max_fee = str_at(info, &["maxFeePerGas"]);
-        let tip = str_at(info, &["maxPriorityFeePerGas"]);
-        match (max_fee, tip) {
-            (Some(max_fee), Some(tip)) => Ok(Some(Fees {
-                max_fee_per_gas: max_fee.parse().context("invalid maxFeePerGas")?,
-                max_priority_fee_per_gas: tip.parse().context("invalid maxPriorityFeePerGas")?,
-            })),
-            _ => Ok(None),
-        }
+        fees_from_chain_info(info)
     }
 
     /// Submit a signed raw transaction in tracked mode.
@@ -169,5 +180,31 @@ impl Blokli {
                 .to_string(),
             unmined_reason: str_at(tx, &["diagnosis", "reason"]).map(str::to_string),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::{Fees, fees_from_chain_info};
+
+    #[test]
+    fn a_failed_chain_info_query_is_an_error_not_a_missing_estimate() {
+        let info = json!({"__typename": "QueryFailedError", "code": "QUERY_FAILED", "message": "database down"});
+        let error = fees_from_chain_info(&info).expect_err("a failed query");
+        assert_eq!(error.to_string(), "chainInfo failed: QUERY_FAILED: database down");
+    }
+
+    #[test]
+    fn chain_info_without_fees_has_no_estimate() {
+        let info = json!({"__typename": "ChainInfo", "maxFeePerGas": null, "maxPriorityFeePerGas": null});
+        assert_eq!(fees_from_chain_info(&info).expect("chain info"), None);
+        let info = json!({"__typename": "ChainInfo", "maxFeePerGas": "100", "maxPriorityFeePerGas": "10"});
+        let fees = Fees {
+            max_fee_per_gas: 100,
+            max_priority_fee_per_gas: 10,
+        };
+        assert_eq!(fees_from_chain_info(&info).expect("chain info"), Some(fees));
     }
 }

@@ -74,6 +74,8 @@ pub struct BlockRow {
     pub est_max_fee: Option<u64>,
     /// `maxPriorityFeePerGas` blokli recommended during this block, if it had an estimate
     pub est_tip: Option<u64>,
+    /// Why the estimate query failed, when it did. A failed query says nothing about whether blokli had an estimate
+    pub est_error: Option<String>,
 }
 
 /// One probe transaction, written when its outcome is known.

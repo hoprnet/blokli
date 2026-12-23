@@ -98,7 +98,7 @@ The entrypoint of the image inserts the file into the `[api]` section when `BLOK
 
 - `meta`: parameters of the run (once).
 - `block`: block number, base fee, scenario target and phase, the base fee set for the next block, and the estimate blokli gave during that
-  block (`null` when it had none).
+  block (`null` when it had none). `est_error` says why when the query failed.
 - `probe`: fees it was signed with, base fee when sent, outcome, included block, latency, fee paid, and whether the fee paid is above the
   budget (default 0.0001 xDAI).
 
