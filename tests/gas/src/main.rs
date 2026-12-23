@@ -94,7 +94,8 @@ struct Args {
     #[arg(long, default_value_t = 8)]
     stall_percent: u64,
     /// Noise on the base fee, as a standard deviation in percent around the clean ramp, before the change
-    /// between two blocks is cut to the 12.5% limit. The base fee spreads less than that, mostly on ramps. 0 gives a smooth ramp
+    /// between two blocks is cut to the 12.5% limit. The base fee spreads less than that, mostly on ramps. 0 gives a
+    /// smooth ramp
     #[arg(long, default_value_t = 12)]
     noise_percent: u64,
     /// Seed of the noise, to repeat a run
