@@ -835,10 +835,7 @@ mod tests {
 
     async fn assert_safe_linked_regardless_of_order(safe_first: bool) -> anyhow::Result<()> {
         let db = BlokliDb::new_in_memory().await?;
-        let mut rpc_operations = MockIndexerRpcOperations::new();
-        rpc_operations
-            .expect_get_hopr_module_from_safe()
-            .returning(|_| Ok(None));
+        let rpc_operations = MockIndexerRpcOperations::new();
         let clonable_rpc_operations = ClonableMockOperations {
             inner: Arc::new(rpc_operations),
         };

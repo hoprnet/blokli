@@ -69,9 +69,8 @@ const MAX_SAFE_MODULE_PAGES: usize = 5;
 /// page limit alone does not limit the number of calls.
 const MAX_SAFE_MODULES: usize = 50;
 
-/// Maximum total time of the module lookup of one Safe. The indexer holds the block processing lock
-/// and a database transaction during the lookup.
-const SAFE_MODULE_LOOKUP_TIMEOUT: Duration = Duration::from_secs(30);
+/// Maximum total time of the module lookup of one Safe, including RPC retries.
+const SAFE_MODULE_LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Safe linked list start pointer, also returned as `next` on the last page (as per Safe docs).
 const SAFE_MODULES_SENTINEL: AlloyAddress = address!("0000000000000000000000000000000000000001");
@@ -840,6 +839,11 @@ impl<R: HttpRequestor + 'static + Clone> RpcOperations<R> {
                         );
                     }
                     Err(e) => {
+                        let e = RpcError::from(e);
+                        // The node did not answer, so the module is not checked: the lookup has to be repeated.
+                        if e.is_transient_transport_error() {
+                            return Err(e);
+                        }
                         // This module doesn't implement the interface, skip it
                         trace!(
                             module_address = %module_addr,
@@ -1855,6 +1859,52 @@ mod tests {
         assert_eq!(module, Some(test_module(2).to_hopr_address()));
         pages.assert();
         checks.assert();
+        Ok(())
+    }
+
+    #[test_log::test(tokio::test)]
+    async fn test_module_lookup_skips_reverting_module() -> anyhow::Result<()> {
+        let mut server = mockito::Server::new_async().await;
+        let rpc = create_test_rpc_operations(&server.url())?;
+        let _pages = mock_module_pages(&mut server, 1, |_| {
+            (vec![test_module(1), test_module(2)], SAFE_MODULES_SENTINEL)
+        });
+        // The first matching mock wins, so only the first module reverts.
+        let reverting = server
+            .mock("POST", "/")
+            .match_body(mockito::Matcher::AllOf(vec![
+                eth_call_selector(isHoprNodeManagementModuleCall::SELECTOR),
+                mockito::Matcher::Regex(hex::encode(test_module(1))),
+            ]))
+            .with_body(
+                json!({"jsonrpc": "2.0", "id": 1, "error": {"code": 3, "message": "execution reverted"}}).to_string(),
+            )
+            .expect(1)
+            .create();
+        let _checks = mock_module_checks(&mut server, 1, Some(test_module(2)));
+
+        assert_eq!(
+            rpc.get_hopr_module_from_safe(Address::from(TEST_SAFE)).await?,
+            Some(test_module(2).to_hopr_address())
+        );
+        reverting.assert();
+        Ok(())
+    }
+
+    #[test_log::test(tokio::test)]
+    async fn test_module_lookup_fails_when_a_module_check_gets_no_answer() -> anyhow::Result<()> {
+        let mut server = mockito::Server::new_async().await;
+        let rpc = create_test_rpc_operations(&server.url())?;
+        let _pages = mock_module_pages(&mut server, 1, |_| (vec![test_module(1)], SAFE_MODULES_SENTINEL));
+        let _unavailable = server
+            .mock("POST", "/")
+            .match_body(eth_call_selector(isHoprNodeManagementModuleCall::SELECTOR))
+            .with_status(503)
+            .create();
+
+        let result = rpc.get_hopr_module_from_safe(Address::from(TEST_SAFE)).await;
+
+        assert!(result.is_err_and(|error| error.is_transient_transport_error()));
         Ok(())
     }
 

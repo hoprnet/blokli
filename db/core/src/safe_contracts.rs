@@ -8,7 +8,7 @@ use blokli_db_entity::{
 };
 use hopr_types::primitive::prelude::Address;
 use sea_orm::{ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, QueryOrder, Set};
-use sea_query::OnConflict;
+use sea_query::{Expr, OnConflict};
 
 use crate::{
     BlokliDb, BlokliDbGeneralModelOperations, DbSqlError, OptTx, Result,
@@ -385,6 +385,24 @@ pub trait BlokliDbSafeContractOperations: BlokliDbGeneralModelOperations {
         tx_index: u64,
         log_index: u64,
     ) -> Result<()>;
+
+    /// Returns the Safes whose current state has no module (zero module address).
+    async fn get_safes_without_module<'a>(&'a self, tx: OptTx<'a>) -> Result<Vec<Address>>;
+
+    /// Sets the module of the state records of a Safe that have none (zero module address).
+    ///
+    /// The records keep their position: the module belongs to the event that created them and was only looked
+    /// up later. Records that have a module are not changed.
+    ///
+    /// # Returns
+    /// * `Ok(true)` - At least one record was changed
+    /// * `Ok(false)` - The Safe is unknown or all its records have a module
+    async fn fill_missing_safe_module<'a>(
+        &'a self,
+        tx: OptTx<'a>,
+        safe_address: Address,
+        module_address: Address,
+    ) -> Result<bool>;
 }
 
 /// Combine identity and state into a SafeContractEntry.
@@ -822,6 +840,50 @@ impl BlokliDbSafeContractOperations for BlokliDb {
         tx.commit().await?;
         Ok(())
     }
+
+    async fn get_safes_without_module<'a>(&'a self, tx: OptTx<'a>) -> Result<Vec<Address>> {
+        let tx = self.nest_transaction(tx).await?;
+        let addresses = safe_contract_current::Entity::find()
+            .filter(safe_contract_current::Column::ModuleAddress.eq(Address::default().as_ref().to_vec()))
+            .all(tx.as_ref())
+            .await?
+            .into_iter()
+            .map(|safe| {
+                Address::try_from(safe.address.as_slice())
+                    .map_err(|e| DbSqlError::Construction(format!("invalid safe address length: {e}")))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        tx.commit().await?;
+        Ok(addresses)
+    }
+
+    async fn fill_missing_safe_module<'a>(
+        &'a self,
+        tx: OptTx<'a>,
+        safe_address: Address,
+        module_address: Address,
+    ) -> Result<bool> {
+        let tx = self.nest_transaction(tx).await?;
+        let Some(safe) = HoprSafeContract::find()
+            .filter(hopr_safe_contract::Column::Address.eq(safe_address.as_ref().to_vec()))
+            .one(tx.as_ref())
+            .await?
+        else {
+            return Ok(false);
+        };
+
+        let updated = HoprSafeContractState::update_many()
+            .col_expr(
+                hopr_safe_contract_state::Column::ModuleAddress,
+                Expr::value(module_address.as_ref().to_vec()),
+            )
+            .filter(hopr_safe_contract_state::Column::HoprSafeContractId.eq(safe.id))
+            .filter(hopr_safe_contract_state::Column::ModuleAddress.eq(Address::default().as_ref().to_vec()))
+            .exec(tx.as_ref())
+            .await?;
+        tx.commit().await?;
+        Ok(updated.rows_affected > 0)
+    }
 }
 
 #[cfg(test)]
@@ -835,6 +897,46 @@ mod tests {
     /// Generates a new random `Address` from cryptographically secure random bytes.
     fn random_address() -> Address {
         Address::from(hopr_types::crypto_random::random_bytes())
+    }
+
+    #[tokio::test]
+    async fn test_fill_missing_safe_module_only_changes_records_without_a_module() -> anyhow::Result<()> {
+        let db = BlokliDb::new_in_memory().await?;
+        let (safe, other_safe, unknown_safe) = (random_address(), random_address(), random_address());
+        let (known_module, found_module, node) = (random_address(), random_address(), random_address());
+        let zero = Address::default();
+        db.upsert_safe_contract(None, safe, known_module, node, 100, 0, 0)
+            .await?;
+        db.upsert_safe_contract(None, safe, zero, node, 110, 0, 0).await?;
+        db.upsert_safe_contract(None, other_safe, zero, node, 120, 0, 0).await?;
+
+        let mut without_module = db.get_safes_without_module(None).await?;
+        without_module.sort();
+        let mut expected = vec![safe, other_safe];
+        expected.sort();
+        assert_eq!(without_module, expected);
+
+        assert!(db.fill_missing_safe_module(None, safe, found_module).await?);
+
+        let modules = db
+            .get_safe_contract_history(None, safe)
+            .await?
+            .into_iter()
+            .map(|entry| (entry.published_block, entry.module_address))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            modules,
+            vec![
+                (100, known_module.as_ref().to_vec()),
+                (110, found_module.as_ref().to_vec())
+            ]
+        );
+        assert_eq!(db.get_safes_without_module(None).await?, vec![other_safe]);
+
+        // A module that is already stored is kept, and an unknown Safe is not an error.
+        assert!(!db.fill_missing_safe_module(None, safe, random_address()).await?);
+        assert!(!db.fill_missing_safe_module(None, unknown_safe, found_module).await?);
+        Ok(())
     }
 
     #[test]

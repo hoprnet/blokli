@@ -49,7 +49,7 @@ mod safe_contracts;
 mod service_registry;
 mod stake_factory;
 #[cfg(test)]
-mod test_utils;
+pub(crate) mod test_utils;
 mod tokens;
 
 #[cfg(all(feature = "telemetry", not(test)))]
@@ -451,10 +451,7 @@ mod tests {
     };
     use hopr_types::{
         crypto::keypairs::Keypair,
-        primitive::{
-            prelude::{Address, SerializableLog},
-            traits::ToHex,
-        },
+        primitive::{prelude::SerializableLog, traits::ToHex},
     };
     use primitive_types::H256;
     use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
@@ -471,13 +468,7 @@ mod tests {
     #[tokio::test]
     async fn test_collect_log_event_publishes_after_transaction_commit() -> anyhow::Result<()> {
         let db = BlokliDb::new_in_memory().await?;
-        let mut rpc_operations = MockIndexerRpcOperations::new();
-
-        // Setup RPC mock for RegisteredNodeSafe
-        let module_addr: Address = "aabbccddee00112233445566778899aabbccddee".parse()?;
-        rpc_operations
-            .expect_get_hopr_module_from_safe()
-            .returning(move |_| Ok(Some(module_addr)));
+        let rpc_operations = MockIndexerRpcOperations::new();
 
         let clonable_rpc = ClonableMockOperations {
             inner: Arc::new(rpc_operations),

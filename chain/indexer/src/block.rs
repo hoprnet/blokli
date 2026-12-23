@@ -55,6 +55,7 @@ use crate::{
     constants::topics,
     errors::{CoreEthereumIndexerError, Result},
     numeric::{u64_to_i64, u64_to_u32},
+    safe_module_refresh::{SAFE_MODULE_LOOKUP_CONCURRENCY, SafeModuleRead, run_safe_module_refresh, store_safe_module},
     safe_owner_refresh::{
         RefreshTimings, SAFE_SNAPSHOT_CONCURRENCY, SafeSnapshotRead, store_safe_owner_snapshot,
         supervise_safe_owner_refresh,
@@ -1044,6 +1045,34 @@ where
                 }
             };
 
+            // Modules of Safes discovered by a registration are looked up the same way (see `safe_module_refresh`).
+            // The Safes that still have none are reported at every start, which also covers historical sync.
+            let (module_tx, mut module_rx) = channel::<SafeModuleRead>(SAFE_MODULE_LOOKUP_CONCURRENCY);
+            let mut module_refresh_guard = match retry_with_backoff(
+                PENDING_SAFES_LOOKUP_ATTEMPTS,
+                PENDING_SAFES_LOOKUP_INITIAL_BACKOFF,
+                || db.get_safes_without_module(None),
+            )
+            .await
+            {
+                Ok(safes) => {
+                    info!(safes = safes.len(), "Safes without a module");
+                    for safe_address in safes {
+                        indexer_state.mark_safe_module_lookup_pending(safe_address);
+                    }
+                    Some(AbortOnDrop(tokio::spawn(run_safe_module_refresh(
+                        rpc.clone(),
+                        indexer_state.clone(),
+                        module_tx,
+                        RefreshTimings::default(),
+                    ))))
+                }
+                Err(error) => {
+                    startup_failure.get_or_insert(format!("failed to list Safes without a module: {error}"));
+                    None
+                }
+            };
+
             // Reason why the continuous phase stopped, if it stopped because of a failure.
             // A failure here must not leave the process running without an indexer, so it is
             // funnelled into the same termination handling as an exhausted event stream.
@@ -1068,8 +1097,9 @@ where
 
                 loop {
                     if indexer_state.verification_failed() {
-                        // Dropping the guard aborts the Safe owner refresh task.
+                        // Dropping the guards aborts the Safe owner and module refresh tasks.
                         drop(owner_refresh_guard.take());
+                        drop(module_refresh_guard.take());
                         halt_if_verification_failed(&indexer_state, stream_start_block).await;
                     }
 
@@ -1089,6 +1119,14 @@ where
                                     break 'stream_refresh Some("the Safe owner refresh task has stopped".into());
                                 }
                             }
+                            continue;
+                        }
+                        read = module_rx.next() => {
+                            let Some(read) = read else {
+                                error!("Safe module lookup task has stopped");
+                                break 'stream_refresh Some("the Safe module lookup task has stopped".into());
+                            };
+                            store_safe_module(&db, &indexer_state, read).await;
                             continue;
                         }
                     };
@@ -1117,7 +1155,7 @@ where
                     record_block_step("process", process_started);
 
                     if indexer_state.verification_failed() {
-                        // The top of the loop drops the Safe owner refresh guard and parks.
+                        // The top of the loop drops the refresh guards and parks.
                         continue;
                     }
 
@@ -5327,6 +5365,77 @@ mod tests {
             Indexer::new(rpc, handlers, db.clone(), indexer_cfg, IndexerState::default()).without_panic_on_completion();
         indexer.start().await?;
 
+        Ok(())
+    }
+
+    /// The running indexer looks up the module of a Safe that has none, also when another Safe keeps failing.
+    #[test_log::test(tokio::test)]
+    async fn running_indexer_completes_safes_without_a_module() -> anyhow::Result<()> {
+        let db = BlokliDb::new_in_memory().await?;
+        let (safe, failing_safe) = (Address::from([0x71; 20]), Address::from([0x72; 20]));
+        let module = Address::from([0x73; 20]);
+        for address in [safe, failing_safe] {
+            db.create_safe_contract(None, address, Address::default(), address, 1, 0, 0)
+                .await?;
+        }
+
+        let head_block = 10;
+        let (mut past_tx, past_rx) = unbounded::<BlockWithLogs>();
+        past_tx.start_send(BlockWithLogs {
+            block_id: head_block,
+            ..Default::default()
+        })?;
+        let mut rpc = mock_rpc();
+        rpc.expect_block_number().returning(move || Ok(head_block));
+        rpc.expect_try_stream_logs()
+            .times(1)
+            .withf(|_, _, is_synced| !*is_synced)
+            .return_once(move |_, _, _| Ok(Box::pin(past_rx)));
+        // No live block arrives: the lookup does not depend on one.
+        rpc.expect_try_stream_logs()
+            .withf(|_, _, is_synced| *is_synced)
+            .returning(|_, _, _| Ok(Box::pin(futures::stream::pending())));
+        rpc.expect_get_safe_owners_and_thresholds()
+            .returning(|_, _| Err(RpcError::Other("unavailable".into())));
+        rpc.expect_get_hopr_module_from_safe().returning(move |address| {
+            if address == safe {
+                Ok(Some(module))
+            } else {
+                Err(RpcError::Other("unavailable".into()))
+            }
+        });
+
+        let addr = Address::new(b"my address 123456789");
+        let mut handlers = MockChainLogHandler::new();
+        handlers.expect_contract_addresses().return_const(vec![addr]);
+        handlers
+            .expect_contract_address_topics()
+            .return_const(vec![B256::repeat_byte(0x55)]);
+        handlers
+            .expect_contract_addresses_map()
+            .return_const(ContractAddresses::default());
+
+        let indexer = Indexer::new(
+            rpc,
+            handlers,
+            db.clone(),
+            IndexerConfig::default(),
+            IndexerState::default(),
+        )
+        .without_panic_on_completion();
+        let abort_handle = indexer.start().await?;
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while db.get_safes_without_module(None).await? != vec![failing_safe] {
+                sleep(Duration::from_millis(10)).await;
+            }
+            anyhow::Ok(())
+        })
+        .await??;
+        abort_handle.abort();
+
+        let stored = db.get_safe_contract_by_address(None, safe).await?;
+        assert_eq!(stored.map(|entry| entry.module_address), Some(module.as_ref().to_vec()));
         Ok(())
     }
 
