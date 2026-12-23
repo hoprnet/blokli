@@ -675,8 +675,9 @@ pub trait HoprIndexerRpcOperations {
     ///
     /// # Returns
     /// * `Ok(Some(Address))` - The HOPR module address if found
-    /// * `Ok(None)` - If no HOPR module is found within the page and candidate limits
-    /// * `Err(RpcError)` - If the RPC call fails or the lookup exceeds its time limit
+    /// * `Ok(None)` - If no HOPR module is found within the page and candidate limits, or the contract does not
+    ///   implement `getModulesPaginated` (it reverts or returns no decodable data)
+    /// * `Err(RpcError)` - If the RPC call fails for another reason or the lookup exceeds its time limit
     async fn get_hopr_module_from_safe(&self, safe_address: Address) -> Result<Option<Address>>;
 }
 

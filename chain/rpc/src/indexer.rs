@@ -805,6 +805,8 @@ impl<R: HttpRequestor + 'static + Clone> RpcOperations<R> {
     }
 
     /// Searches at most [`MAX_SAFE_MODULE_PAGES`] pages and [`MAX_SAFE_MODULES`] modules of a Safe.
+    ///
+    /// A contract that rejects `getModulesPaginated` (see [`is_contract_rejection`]) has no modules to search.
     async fn search_safe_modules(&self, safe_address: Address) -> Result<Option<Address>> {
         let safe_contract = SafeSingleton::new(AlloyAddress::from_hopr_address(safe_address), self.provider.clone());
 
@@ -813,10 +815,24 @@ impl<R: HttpRequestor + 'static + Clone> RpcOperations<R> {
         let mut unchecked = None;
 
         for _ in 0..MAX_SAFE_MODULE_PAGES {
-            let page = safe_contract
+            let page = match safe_contract
                 .getModulesPaginated(cursor, U256::from(SAFE_MODULE_PAGE_SIZE))
                 .call()
-                .await?;
+                .await
+            {
+                Ok(page) => page,
+                // An answer of the contract, not a failure of the node. A node that has not seen the Safe yet
+                // answers with empty data too, so the caller decides whether to ask again.
+                Err(e) if is_contract_rejection(&e) => {
+                    debug!(
+                        safe_address = %safe_address,
+                        error = %e,
+                        "Contract rejects getModulesPaginated, no HOPR node management module found"
+                    );
+                    return unchecked.map_or(Ok(None), Err);
+                }
+                Err(e) => return Err(e.into()),
+            };
 
             debug!(
                 safe_address = %safe_address,
@@ -1946,6 +1962,97 @@ mod tests {
                 None => assert!(result.is_err_and(|error| error.to_string().contains("header not found"))),
             }
         }
+        Ok(())
+    }
+
+    /// Answers `getModulesPaginated` with the given JSON-RPC `result` or `error` member.
+    fn mock_module_page_answer(
+        server: &mut mockito::ServerGuard,
+        member: &'static str,
+        value: serde_json::Value,
+    ) -> mockito::Mock {
+        server
+            .mock("POST", "/")
+            .match_body(eth_call_selector(getModulesPaginatedCall::SELECTOR))
+            .with_body_from_request(move |request| {
+                let body: serde_json::Value =
+                    serde_json::from_slice(request.body().expect("request body")).expect("valid JSON request body");
+                let mut response = json!({"jsonrpc": "2.0", "id": body["id"]});
+                response[member] = value.clone();
+                serde_json::to_vec(&response).expect("response should serialize")
+            })
+            .expect(1)
+            .create()
+    }
+
+    /// A revert, and the empty data returned for an address without code or without the function.
+    #[test_log::test(tokio::test)]
+    async fn test_module_lookup_finds_no_module_when_the_contract_rejects_the_page_call() -> anyhow::Result<()> {
+        for (member, value) in [
+            (
+                "error",
+                json!({"code": 3, "message": "execution reverted", "data": "0x"}),
+            ),
+            ("result", json!("0x")),
+        ] {
+            let mut server = mockito::Server::new_async().await;
+            let rpc = create_test_rpc_operations(&server.url())?;
+            let page = mock_module_page_answer(&mut server, member, value);
+
+            assert_eq!(rpc.get_hopr_module_from_safe(Address::from(TEST_SAFE)).await?, None);
+            page.assert();
+        }
+        Ok(())
+    }
+
+    /// A module that could not be checked keeps the result uncertain when a later page is rejected.
+    #[test_log::test(tokio::test)]
+    async fn test_module_lookup_keeps_an_unclear_check_when_a_later_page_is_rejected() -> anyhow::Result<()> {
+        let mut server = mockito::Server::new_async().await;
+        let rpc = create_test_rpc_operations(&server.url())?;
+        // The first matching mock wins, so only the page after the first module is rejected.
+        let rejected = server
+            .mock("POST", "/")
+            .match_body(mockito::Matcher::AllOf(vec![
+                eth_call_selector(getModulesPaginatedCall::SELECTOR),
+                mockito::Matcher::Regex(hex::encode(test_module(1))),
+            ]))
+            .with_body(
+                json!({"jsonrpc": "2.0", "id": 1, "error": {"code": 3, "message": "execution reverted"}}).to_string(),
+            )
+            .expect(1)
+            .create();
+        let _first_page = mock_module_pages(&mut server, 1, |_| (vec![test_module(1)], test_module(1)));
+        let _unclear = server
+            .mock("POST", "/")
+            .match_body(eth_call_selector(isHoprNodeManagementModuleCall::SELECTOR))
+            .with_body(
+                json!({"jsonrpc": "2.0", "id": 1, "error": {"code": -32000, "message": "header not found"}})
+                    .to_string(),
+            )
+            .create();
+
+        let result = rpc.get_hopr_module_from_safe(Address::from(TEST_SAFE)).await;
+
+        assert!(result.is_err_and(|error| error.to_string().contains("header not found")));
+        rejected.assert();
+        Ok(())
+    }
+
+    #[test_log::test(tokio::test)]
+    async fn test_module_lookup_fails_on_a_node_error_for_the_page_call() -> anyhow::Result<()> {
+        let mut server = mockito::Server::new_async().await;
+        let rpc = create_test_rpc_operations(&server.url())?;
+        let page = mock_module_page_answer(
+            &mut server,
+            "error",
+            json!({"code": -32000, "message": "header not found"}),
+        );
+
+        let result = rpc.get_hopr_module_from_safe(Address::from(TEST_SAFE)).await;
+
+        assert!(result.is_err_and(|error| error.to_string().contains("header not found")));
+        page.assert();
         Ok(())
     }
 
