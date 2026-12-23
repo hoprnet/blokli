@@ -1,8 +1,9 @@
 //! Background lookup of the HOPR node management module of Safes.
 //!
 //! A node-safe registration does not contain the module of the Safe, and the registered address can belong to
-//! any contract. Block processing therefore stores the Safe without a module and reports it
-//! (`IndexerState::mark_safe_module_lookup_pending`). This task looks the module up over RPC and sends it to the
+//! any contract. Block processing therefore stores the Safe without a module and, once synced, reports it
+//! (`IndexerState::mark_safe_module_lookup_pending`). Safes stored during historical sync are picked up from the
+//! backlog of Safes without a module, read at startup. This task looks the module up over RPC and sends it to the
 //! indexing loop, which stores it between blocks with [`store_safe_module`]. The task never uses the database, so a
 //! slow contract cannot hold the processing lock or a database transaction.
 //!
