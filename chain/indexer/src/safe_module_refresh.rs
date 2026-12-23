@@ -8,8 +8,9 @@
 //! slow contract cannot hold the processing lock or a database transaction.
 //!
 //! A failed lookup is retried with backoff. Safes that did not fail before are looked up first, so Safes that keep
-//! failing cannot hold back new ones. A lookup that finds no module is final until the Safe is registered again or
-//! the indexer restarts.
+//! failing cannot hold back new ones. A lookup that finds no module is repeated a few times, because a node that is
+//! some blocks behind does not know a new Safe or its module yet. After [`MAX_NO_MODULE_ANSWERS`] such answers the
+//! result is final until the Safe is registered again or the indexer restarts.
 
 use std::{collections::HashMap, future::pending, panic::AssertUnwindSafe, sync::Arc, time::Duration};
 
@@ -25,6 +26,11 @@ use crate::{IndexerState, safe_owner_refresh::RefreshTimings};
 /// Maximum number of concurrent module lookups.
 pub(crate) const SAFE_MODULE_LOOKUP_CONCURRENCY: usize = 4;
 
+/// Number of lookups without a module after which a Safe counts as having none.
+///
+/// With the default [`RefreshTimings`] they spread over about 30 seconds, several blocks of every supported chain.
+const MAX_NO_MODULE_ANSWERS: u32 = 6;
+
 /// Wait before a Safe whose module could not be stored is reported again.
 const STORE_RETRY_DELAY: Duration = Duration::from_secs(5);
 
@@ -36,7 +42,10 @@ pub(crate) struct SafeModuleRead {
 }
 
 struct WaitingLookup {
+    /// Lookups that did not find the module, for any reason. Safes with fewer go first.
     failures: u32,
+    /// Lookups that were answered, but without a module.
+    no_module_answers: u32,
     next_attempt: Instant,
 }
 
@@ -88,6 +97,7 @@ pub(crate) async fn run_safe_module_refresh<T>(
                 safe_address,
                 WaitingLookup {
                     failures: 1,
+                    no_module_answers: 0,
                     next_attempt: started,
                 },
             )
@@ -98,12 +108,17 @@ pub(crate) async fn run_safe_module_refresh<T>(
     loop {
         let now = Instant::now();
         for safe_address in state.take_pending_safe_module_lookups() {
-            // A Safe reported again is due at once but keeps its failures, and with them its lower priority.
+            // A Safe reported again is due at once and gets all its lookups again, but keeps its failures, and with
+            // them its lower priority.
             waiting
                 .entry(safe_address)
-                .and_modify(|lookup| lookup.next_attempt = now)
+                .and_modify(|lookup| {
+                    lookup.next_attempt = now;
+                    lookup.no_module_answers = 0;
+                })
                 .or_insert(WaitingLookup {
                     failures: 0,
+                    no_module_answers: 0,
                     next_attempt: now,
                 });
         }
@@ -112,9 +127,14 @@ pub(crate) async fn run_safe_module_refresh<T>(
             let Some(safe_address) = next_due(&waiting, now) else {
                 break;
             };
-            let failures = waiting.remove(&safe_address).map_or(0, |lookup| lookup.failures);
+            let (failures, no_module_answers) = waiting
+                .remove(&safe_address)
+                .map_or((0, 0), |lookup| (lookup.failures, lookup.no_module_answers));
             let rpc = rpc.clone();
-            running.push(async move { (safe_address, failures, look_up_module(rpc, safe_address).await) });
+            running.push(async move {
+                let outcome = look_up_module(rpc, safe_address).await;
+                (safe_address, failures, no_module_answers, outcome)
+            });
         }
 
         // With all slots in use only a finished lookup can start the next one.
@@ -123,13 +143,26 @@ pub(crate) async fn run_safe_module_refresh<T>(
             .flatten();
 
         tokio::select! {
-            Some((safe_address, failures, outcome)) = running.next() => match outcome {
+            Some((safe_address, failures, no_module_answers, outcome)) = running.next() => match outcome {
                 Ok(Some(module_address)) => {
                     if results.send(SafeModuleRead { safe_address, module_address }).await.is_err() {
                         return;
                     }
                 }
-                Ok(None) => info!(%safe_address, "No HOPR module found for Safe"),
+                Ok(None) => {
+                    let no_module_answers = no_module_answers + 1;
+                    if no_module_answers >= MAX_NO_MODULE_ANSWERS {
+                        info!(%safe_address, "No HOPR module found for Safe");
+                    } else {
+                        debug!(%safe_address, no_module_answers, "No HOPR module found for Safe yet, asking again");
+                        // A report that arrived during the lookup is already waiting and is not replaced.
+                        waiting.entry(safe_address).or_insert(WaitingLookup {
+                            failures: failures.saturating_add(1),
+                            no_module_answers,
+                            next_attempt: Instant::now() + timings.delay_after(no_module_answers),
+                        });
+                    }
+                }
                 Err(error) => {
                     let failures = failures.saturating_add(1);
                     if failures == 1 {
@@ -139,6 +172,7 @@ pub(crate) async fn run_safe_module_refresh<T>(
                     }
                     waiting.insert(safe_address, WaitingLookup {
                         failures,
+                        no_module_answers,
                         next_attempt: Instant::now() + timings.delay_after(failures),
                     });
                 }
@@ -184,6 +218,8 @@ where
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicU32, Ordering};
+
     use blokli_chain_rpc::errors::RpcError;
     use blokli_db::db::BlokliDb;
     use futures::channel::mpsc::{Receiver, channel};
@@ -261,13 +297,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn safe_without_a_module_is_looked_up_once_per_report() {
+    async fn safe_without_a_module_is_looked_up_a_limited_number_of_times() {
+        let lookups = Arc::new(AtomicU32::new(0));
+        let counter = lookups.clone();
         let (without, with, module) = (Address::from(SAFE), Address::from([0x52; 20]), Address::from(MODULE));
         let mut rpc = MockIndexerRpcOperations::new();
         rpc.expect_get_hopr_module_from_safe()
             .withf(move |safe| *safe == without)
-            .times(1)
-            .returning(|_| Ok(None));
+            .returning(move |_| {
+                counter.fetch_add(1, Ordering::Relaxed);
+                Ok(None)
+            });
         rpc.expect_get_hopr_module_from_safe()
             .withf(move |safe| *safe == with)
             .times(1)
@@ -275,11 +315,40 @@ mod tests {
         let (state, mut results, _task) = start(rpc, Vec::new());
 
         state.mark_safe_module_lookup_pending(without);
-        // Longer than the retry delays: a retry would exceed the expected number of calls.
-        sleep(Duration::from_millis(100)).await;
-        state.mark_safe_module_lookup_pending(with);
+        timeout(Duration::from_secs(10), async {
+            while lookups.load(Ordering::Relaxed) < MAX_NO_MODULE_ANSWERS {
+                sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("all lookups in time");
+        // Longer than the longest retry delay: one more lookup would be counted.
+        sleep(Duration::from_millis(200)).await;
+        assert_eq!(lookups.load(Ordering::Relaxed), MAX_NO_MODULE_ANSWERS);
 
+        state.mark_safe_module_lookup_pending(with);
         assert_eq!(next_read(&mut results).await.safe_address, with);
+    }
+
+    /// A node that is behind answers without the module first.
+    #[tokio::test]
+    async fn module_that_appears_after_the_first_lookup_is_found() {
+        let (safe, module) = (Address::from(SAFE), Address::from(MODULE));
+        let mut rpc = MockIndexerRpcOperations::new();
+        let mut calls = Sequence::new();
+        rpc.expect_get_hopr_module_from_safe()
+            .times(2)
+            .in_sequence(&mut calls)
+            .returning(|_| Ok(None));
+        rpc.expect_get_hopr_module_from_safe()
+            .times(1)
+            .in_sequence(&mut calls)
+            .returning(move |_| Ok(Some(module)));
+        let (state, mut results, _task) = start(rpc, Vec::new());
+
+        state.mark_safe_module_lookup_pending(safe);
+
+        assert_eq!(next_read(&mut results).await.module_address, module);
     }
 
     #[tokio::test]
@@ -309,7 +378,11 @@ mod tests {
     #[test]
     fn safes_that_never_failed_are_looked_up_first() {
         let now = Instant::now();
-        let lookup = |failures, next_attempt| WaitingLookup { failures, next_attempt };
+        let lookup = |failures, next_attempt| WaitingLookup {
+            failures,
+            no_module_answers: 0,
+            next_attempt,
+        };
         let (failing, fresh, later) = (
             Address::from(SAFE),
             Address::from([0x52; 20]),

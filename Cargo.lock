@@ -2180,7 +2180,7 @@ dependencies = [
 
 [[package]]
 name = "blokli-chain-indexer"
-version = "0.17.1"
+version = "0.17.2"
 dependencies = [
  "anyhow",
  "async-broadcast",

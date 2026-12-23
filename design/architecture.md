@@ -1031,7 +1031,8 @@ preseed) and requests no Safe event topics.
 - A node-safe registration does not contain the module of the Safe, and the registered address can belong to any contract. The Safe is
   stored without a module (zero address) and a second background task looks the module up, with limits on the pages, modules and time per
   Safe. The indexing loop stores the result between blocks in the state records that have no module. Failed lookups are retried with backoff
-  behind Safes that did not fail, and all Safes without a module are looked up again at every switch to continuous mode.
+  behind Safes that did not fail, a lookup without a module is repeated a few times for a node that is behind, and all Safes without a
+  module are looked up again at every switch to continuous mode.
 - A read pinned before an owner or threshold event that has been processed since is dropped and re-read at a newer block, and a stored
   snapshot is never replaced by an older one.
 - In continuous mode the indexer subscribes to `SafeSetup`, `AddedOwner`, `RemovedOwner` and `ChangedThreshold` through address-scoped
