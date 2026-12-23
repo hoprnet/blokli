@@ -11,7 +11,6 @@ mod schedule;
 mod traffic;
 
 use std::{
-    collections::BTreeMap,
     path::PathBuf,
     sync::{Arc, atomic::Ordering},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -157,15 +156,6 @@ impl Args {
         }
         Ok(())
     }
-}
-
-/// Probes by outcome, without those for which nothing was signed or sent for lack of an estimate.
-fn count_sent(outcomes: &BTreeMap<String, u64>) -> u64 {
-    outcomes
-        .iter()
-        .filter(|(outcome, _)| outcome.as_str() != "no_estimate")
-        .map(|(_, count)| count)
-        .sum()
 }
 
 /// `part` per `whole`, zero when there is no `whole`.
@@ -381,12 +371,12 @@ async fn main() -> Result<()> {
     };
 
     // Dropping the sender (moved into the select above) ends the probe loop, which then drains.
-    let outcomes = probes.await?;
+    let tally = probes.await?;
     if let Some(traffic) = traffic {
         traffic.abort();
     }
-    eprintln!("probes by outcome: {outcomes:?}");
-    let probes_sent = count_sent(&outcomes);
+    eprintln!("probes by outcome: {:?}", tally.outcomes);
+    let probes_sent = tally.signed;
     let traffic_sent = traffic_counts.sent.load(Ordering::Relaxed);
     let summary = Summary {
         probes_sent,
@@ -404,22 +394,10 @@ async fn main() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
-
     use anyhow::anyhow;
     use clap::Parser;
 
-    use super::{Args, count_sent, estimate_columns, ratio};
-
-    #[test]
-    fn probes_without_an_estimate_are_not_counted_as_sent() {
-        let outcomes = BTreeMap::from([
-            ("confirmed".to_string(), 3),
-            ("rejected".to_string(), 2),
-            ("no_estimate".to_string(), 4),
-        ]);
-        assert_eq!(count_sent(&outcomes), 5);
-    }
+    use super::{Args, estimate_columns, ratio};
 
     #[test]
     fn a_floor_below_8_wei_is_refused() {

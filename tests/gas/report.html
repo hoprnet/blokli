@@ -304,7 +304,7 @@
         add(
           summary
             ? summary.probes_sent
-            : probes.filter((p) => p.outcome !== "no_estimate").length,
+            : probes.filter((p) => p.signed ?? p.outcome !== "no_estimate").length,
           "transactions through blokli's estimate",
         );
         if (summary)

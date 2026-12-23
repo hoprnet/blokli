@@ -78,14 +78,30 @@ pub fn elapsed_ms(since: Instant) -> u64 {
     u64::try_from(since.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
+/// How the probes of a run ended.
+#[derive(Debug, Default)]
+pub struct Tally {
+    /// Probes by outcome
+    pub outcomes: BTreeMap<String, u64>,
+    /// Probes for which a transaction was signed. Those that failed earlier, or had no estimate, sent nothing
+    pub signed: u64,
+}
+
+impl Tally {
+    fn add(&mut self, outcome: String, signed: bool) {
+        *self.outcomes.entry(outcome).or_default() += 1;
+        self.signed += u64::from(signed);
+    }
+}
+
 /// Send `per_block` probes on every block until the scenario ends, then let the probes conclude.
 ///
-/// Returns how many probes ended with each outcome.
-pub async fn run(ctx: Arc<ProbeContext>, mut views: watch::Receiver<Option<ChainView>>) -> BTreeMap<String, u64> {
+/// Returns how the probes ended.
+pub async fn run(ctx: Arc<ProbeContext>, mut views: watch::Receiver<Option<ChainView>>) -> Tally {
     let (stop_tx, stop_rx) = watch::channel(false);
-    let mut tasks: JoinSet<String> = JoinSet::new();
+    let mut tasks: JoinSet<(String, bool)> = JoinSet::new();
     let mut next_id: u64 = 0;
-    let mut outcomes: BTreeMap<String, u64> = BTreeMap::new();
+    let mut tally = Tally::default();
 
     while views.changed().await.is_ok() {
         let Some(view) = *views.borrow_and_update() else {
@@ -97,24 +113,24 @@ pub async fn run(ctx: Arc<ProbeContext>, mut views: watch::Receiver<Option<Chain
         }
     }
 
-    let drained = time::timeout(ctx.drain, collect(&mut tasks, &mut outcomes)).await;
+    let drained = time::timeout(ctx.drain, collect(&mut tasks, &mut tally)).await;
     if drained.is_err() {
         // Probes still in flight are reported as pending.
         let _ = stop_tx.send(true);
-        collect(&mut tasks, &mut outcomes).await;
+        collect(&mut tasks, &mut tally).await;
     }
-    outcomes
+    tally
 }
 
-async fn collect(tasks: &mut JoinSet<String>, outcomes: &mut BTreeMap<String, u64>) {
+async fn collect(tasks: &mut JoinSet<(String, bool)>, tally: &mut Tally) {
     while let Some(joined) = tasks.join_next().await {
-        let outcome = joined.unwrap_or_else(|_| "error".to_string());
-        *outcomes.entry(outcome).or_default() += 1;
+        let (outcome, signed) = joined.unwrap_or_else(|_| ("error".to_string(), false));
+        tally.add(outcome, signed);
     }
 }
 
-/// Send one probe and write its row. Returns its outcome.
-async fn probe(ctx: Arc<ProbeContext>, id: u64, view: ChainView, stop: watch::Receiver<bool>) -> String {
+/// Send one probe and write its row. Returns its outcome and whether a transaction was signed.
+async fn probe(ctx: Arc<ProbeContext>, id: u64, view: ChainView, stop: watch::Receiver<bool>) -> (String, bool) {
     let sent_at = Instant::now();
     let mut row = ProbeRow {
         id,
@@ -134,11 +150,11 @@ async fn probe(ctx: Arc<ProbeContext>, id: u64, view: ChainView, stop: watch::Re
         row.fee_paid_wei = gas_used.checked_mul(price);
         row.exceeds_fee_budget = row.fee_paid_wei.is_some_and(|paid| paid > ctx.fee_budget_wei);
     }
-    let outcome = row.outcome.clone();
+    let ended = (row.outcome.clone(), row.signed);
     if let Err(error) = ctx.out.write(&Row::Probe(Box::new(row))).await {
         eprintln!("cannot write probe {id}: {error:#}");
     }
-    outcome
+    ended
 }
 
 async fn execute(ctx: &ProbeContext, row: &mut ProbeRow, sent_at: Instant, stop: watch::Receiver<bool>) -> Result<()> {
@@ -163,6 +179,7 @@ async fn execute(ctx: &ProbeContext, row: &mut ProbeRow, sent_at: Instant, stop:
     ctx.rpc.set_balance(&address, FUNDING_WEI).await?;
     let nonce = ctx.rpc.nonce(&address).await?;
     let raw = sign_transfer(&signer, ctx.chain_id, nonce, ctx.gas_limit, fees)?;
+    row.signed = true;
 
     let mut sent = ctx.blokli.send_async(&raw).await?;
     // The connector corrects a `FEE_TOO_LOW` refusal once: it reads the fees again and signs at the same nonce, but
@@ -343,8 +360,23 @@ pub fn sign_transfer(
 
 #[cfg(test)]
 mod tests {
-    use super::{connector_reaction, higher_fees, is_mined, probe_signer, sign_transfer, timeout_reaction};
+    use super::{Tally, connector_reaction, higher_fees, is_mined, probe_signer, sign_transfer, timeout_reaction};
     use crate::blokli::Fees;
+
+    #[test]
+    fn only_signed_probes_count_as_sent() {
+        let mut tally = Tally::default();
+        for (outcome, signed) in [
+            ("confirmed", true),
+            ("error", true),
+            ("error", false),
+            ("no_estimate", false),
+        ] {
+            tally.add(outcome.to_string(), signed);
+        }
+        assert_eq!(tally.signed, 2);
+        assert_eq!(tally.outcomes.get("error"), Some(&2));
+    }
 
     #[test]
     fn only_confirmed_and_reverted_transactions_have_a_receipt() {

@@ -99,6 +99,8 @@ pub struct ProbeRow {
     pub max_fee: Option<u64>,
     /// `maxPriorityFeePerGas` it was signed with, in wei
     pub tip: Option<u64>,
+    /// Whether a transaction was signed for it. If not, nothing was sent
+    pub signed: bool,
     /// `confirmed`, `reverted`, `timeout`, `failed`, `rejected`, `no_estimate`, `pending_at_end` or `error`
     pub outcome: String,
     /// Error code when blokli or the node rejected it
@@ -157,7 +159,7 @@ pub enum Row {
 /// Totals at the end of the run.
 #[derive(Debug, Clone, Serialize)]
 pub struct Summary {
-    /// Transactions sent through blokli's fee estimate
+    /// Probes for which a transaction was signed
     pub probes_sent: u64,
     /// Transactions of other users accepted by the node, signed without blokli
     pub traffic_sent: u64,
