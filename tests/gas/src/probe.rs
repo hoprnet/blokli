@@ -280,7 +280,10 @@ async fn follow(
             if status.is_terminal() {
                 // The transaction may have been mined since the receipt was read above.
                 if row.block_included.is_none() && is_mined(&status.status) {
-                    read_receipt(ctx, row, sent_at, hash).await?;
+                    // The final status is known, so a failed read only leaves the fee empty.
+                    if let Err(error) = read_receipt(ctx, row, sent_at, hash).await {
+                        eprintln!("cannot read the receipt of probe {}: {error:#}", row.id);
+                    }
                 }
                 row.final_after_ms = Some(elapsed_ms(sent_at));
                 row.outcome = match status.status.as_str() {
