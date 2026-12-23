@@ -1,0 +1,879 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Blokli gas soak report</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <style>
+      :root {
+        --bg: #ffffff;
+        --fg: #1c1f24;
+        --muted: #667085;
+        --grid: #e4e7ec;
+        --panel: #f7f8fa;
+        --base: #1f2933;
+        --est: #2563eb;
+        --tip: #93a4bd;
+        --target: #98a2b3;
+        --confirmed: #1b9e77;
+        --rejected: #d95f02;
+        --timeout: #7570b3;
+        --pending: #e6ab02;
+        --noestimate: #667085;
+        --failed: #e7298a;
+        --paid: #c026d3;
+      }
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --bg: #14171c;
+          --fg: #e6e9ee;
+          --muted: #98a2b3;
+          --grid: #2a303a;
+          --panel: #1b1f26;
+          --base: #e6e9ee;
+          --est: #6ea0ff;
+          --tip: #66758f;
+          --target: #566074;
+          --confirmed: #35c79a;
+          --rejected: #ff8a3d;
+          --timeout: #a39bd9;
+          --pending: #f2c94c;
+          --noestimate: #98a2b3;
+          --failed: #ff6bb0;
+          --paid: #e879f9;
+        }
+      }
+      body {
+        margin: 0;
+        padding: 24px;
+        background: var(--bg);
+        color: var(--fg);
+        font:
+          14px/1.45 -apple-system,
+          BlinkMacSystemFont,
+          "Segoe UI",
+          Roboto,
+          sans-serif;
+      }
+      h1 {
+        font-size: 20px;
+        margin: 0 0 4px;
+      }
+      h2 {
+        font-size: 15px;
+        margin: 28px 0 8px;
+      }
+      .sub {
+        color: var(--muted);
+        margin-bottom: 16px;
+      }
+      #drop {
+        border: 1px dashed var(--grid);
+        border-radius: 8px;
+        padding: 14px 16px;
+        background: var(--panel);
+        color: var(--muted);
+      }
+      #drop.over {
+        border-color: var(--est);
+      }
+      .cards {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 10px;
+        margin: 14px 0;
+      }
+      .card {
+        background: var(--panel);
+        border-radius: 8px;
+        padding: 8px 14px;
+        min-width: 110px;
+      }
+      .card b {
+        display: block;
+        font-size: 18px;
+      }
+      .card span {
+        color: var(--muted);
+        font-size: 12px;
+      }
+      .legend {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 14px;
+        margin: 8px 0;
+        color: var(--muted);
+        font-size: 12px;
+      }
+      .legend i {
+        display: inline-block;
+        width: 18px;
+        height: 0;
+        border-top: 2px solid;
+        vertical-align: middle;
+        margin-right: 5px;
+      }
+      .legend em {
+        display: inline-block;
+        width: 9px;
+        height: 9px;
+        border-radius: 50%;
+        vertical-align: middle;
+        margin-right: 5px;
+      }
+      #chart {
+        position: relative;
+      }
+      svg {
+        width: 100%;
+        height: auto;
+        display: block;
+      }
+      svg text {
+        fill: var(--muted);
+        font-size: 11px;
+      }
+      #tip {
+        position: absolute;
+        pointer-events: none;
+        display: none;
+        background: var(--panel);
+        color: var(--fg);
+        border: 1px solid var(--grid);
+        border-radius: 6px;
+        padding: 6px 9px;
+        font-size: 12px;
+        white-space: pre;
+        z-index: 2;
+      }
+      table {
+        border-collapse: collapse;
+        width: 100%;
+        font-variant-numeric: tabular-nums;
+      }
+      th,
+      td {
+        text-align: right;
+        padding: 5px 9px;
+        border-bottom: 1px solid var(--grid);
+      }
+      th:first-child,
+      td:first-child {
+        text-align: left;
+      }
+      th {
+        color: var(--muted);
+        font-weight: 500;
+        font-size: 12px;
+      }
+      .ok {
+        color: var(--confirmed);
+      }
+      .bad {
+        color: var(--rejected);
+      }
+      code {
+        background: var(--panel);
+        padding: 1px 5px;
+        border-radius: 4px;
+      }
+    </style>
+  </head>
+  <body>
+    <h1>Blokli gas soak report</h1>
+    <div class="sub" id="subtitle">
+      Load a result file written by the harness.
+    </div>
+    <div id="drop">
+      Drop a <code>.jsonl</code> result file here, or
+      <input type="file" id="file" accept=".jsonl,.json,.txt" /> &nbsp;or open
+      this page with <code>?file=results/&lt;name&gt;.jsonl</code> when served
+      over HTTP.
+    </div>
+    <div id="out" hidden>
+      <div class="cards" id="cards"></div>
+      <h2>Base fee, estimate and probes</h2>
+      <div class="legend" id="legend"></div>
+      <div id="chart">
+        <svg id="svg"></svg>
+        <div id="tip"></div>
+      </div>
+      <h2>By level</h2>
+      <table id="levels"></table>
+      <h2>Checks</h2>
+      <table id="checks"></table>
+    </div>
+    <script>
+      "use strict";
+      const SVG = "http://www.w3.org/2000/svg";
+      const OUTCOMES = [
+        ["confirmed", "--confirmed", "included and confirmed"],
+        ["rejected", "--rejected", "rejected on submission"],
+        ["timeout", "--timeout", "not mined before blokli gave up"],
+        ["pending_at_end", "--pending", "still pending at the end"],
+        ["no_estimate", "--noestimate", "no fee estimate, nothing sent"],
+        ["failed", "--failed", "failed, reverted or error"],
+      ];
+      function laneKey(p) {
+        const name = laneName(p);
+        return p.sent_without_estimate ? `${name} · no estimate` : name;
+      }
+      function laneName(p) {
+        const k = outcomeKey(p.outcome);
+        if (k === "rejected")
+          return `rejected: ${p.reject_code || "unknown"}${p.fee_correction ? ` (${p.fee_correction})` : ""}${p.connector_reaction ? ` → ${p.connector_reaction}` : ""}`;
+        if (k === "confirmed" && p.fee_correction === "resent with higher fees")
+          return "confirmed after a fee correction";
+        if (k === "timeout")
+          return `timeout: ${p.unmined_reason || "no diagnosis"}${p.connector_reaction ? ` → ${p.connector_reaction}` : ""}`;
+        if (k === "failed")
+          return `${p.outcome}${p.reject_code ? `: ${p.reject_code}` : ""}`;
+        if (k === "no_estimate")
+          return "no estimate (fee ceiling below base fee)";
+        return k.replaceAll("_", " ");
+      }
+      const css = (name) =>
+        getComputedStyle(document.documentElement)
+          .getPropertyValue(name)
+          .trim();
+      const outcomeKey = (o) =>
+        OUTCOMES.some((x) => x[0] === o) ? o : "failed";
+
+      function fmtWei(v) {
+        if (v >= 1e9) return `${+(v / 1e9).toPrecision(3)} gwei`;
+        if (v >= 1e6) return `${+(v / 1e6).toPrecision(3)}M wei`;
+        if (v >= 1e3) return `${+(v / 1e3).toPrecision(3)}k wei`;
+        return `${v} wei`;
+      }
+      const fmtXdai = (wei) => `${+(wei / 1e18).toPrecision(3)} xDAI`;
+      function median(xs) {
+        if (!xs.length) return null;
+        const s = [...xs].sort((a, b) => a - b);
+        const m = s.length >> 1;
+        return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2;
+      }
+      function el(tag, attrs = {}, text) {
+        const e = document.createElementNS(SVG, tag);
+        for (const [k, v] of Object.entries(attrs)) e.setAttribute(k, v);
+        if (text !== undefined) e.textContent = text;
+        return e;
+      }
+
+      function parse(text) {
+        const rows = text
+          .split("\n")
+          .filter((l) => l.trim())
+          .map((l) => JSON.parse(l));
+        return {
+          meta: rows.find((r) => r.kind === "meta") || {},
+          blocks: rows.filter((r) => r.kind === "block"),
+          probes: rows
+            .filter((r) => r.kind === "probe")
+            .sort((a, b) => a.id - b.id),
+          summary: rows.find((r) => r.kind === "summary") || null,
+        };
+      }
+
+      function render(data) {
+        const { meta, blocks, probes } = data;
+        document.getElementById("out").hidden = false;
+        document.getElementById("subtitle").textContent =
+          `${meta.label ?? "run"} · ${meta.block_time_ms ?? "?"} ms blocks · ${blocks.length} blocks · ${probes.length} probes` +
+          (meta.started_unix_ms
+            ? ` · ${new Date(meta.started_unix_ms).toLocaleString()}`
+            : "");
+        cards(data);
+        chart(data);
+        levels(data);
+        checks(data);
+      }
+
+      function cards({ probes, summary }) {
+        const counts = {};
+        for (const p of probes)
+          counts[outcomeKey(p.outcome)] =
+            (counts[outcomeKey(p.outcome)] || 0) + 1;
+        const box = document.getElementById("cards");
+        box.replaceChildren();
+        const add = (value, label, color) => {
+          const d = document.createElement("div");
+          d.className = "card";
+          d.innerHTML = `<b${color ? ` style="color:var(${color})"` : ""}>${value}</b><span>${label}</span>`;
+          box.append(d);
+        };
+        add(
+          summary
+            ? summary.probes_sent
+            : probes.filter((p) => p.signed ?? p.outcome !== "no_estimate")
+                .length,
+          "transactions through blokli's estimate",
+        );
+        if (summary)
+          add(
+            summary.traffic_sent,
+            `outside blokli's estimate (${summary.traffic_per_probe.toFixed(1)} per probe)`,
+          );
+        for (const [key, color, label] of OUTCOMES)
+          if (counts[key]) add(counts[key], label, color);
+      }
+
+      function chart({ meta, blocks, probes }) {
+        const W = 1100,
+          L = 78,
+          R = 16;
+        const mainTop = 28,
+          mainH = 340,
+          laneH = 28;
+        const present = new Set(probes.map((p) => outcomeKey(p.outcome)));
+        const order = OUTCOMES.map((o) => o[0]);
+        const laneMap = new Map([["confirmed", "confirmed"]]);
+        for (const p of probes) laneMap.set(laneKey(p), outcomeKey(p.outcome));
+        const lanes = [...laneMap.entries()]
+          .sort(
+            (a, b) =>
+              order.indexOf(a[1]) - order.indexOf(b[1]) ||
+              a[0].localeCompare(b[0]),
+          )
+          .map(([name, key]) => [
+            name,
+            key,
+            OUTCOMES.find((o) => o[0] === key)[1],
+          ]);
+        const lanesTop = mainTop + mainH + 34;
+        const H = lanesTop + lanes.length * laneH + 48;
+        const svg = document.getElementById("svg");
+        svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
+        svg.replaceChildren();
+
+        // The x axis counts blocks since the first block of the run.
+        const b0 = blocks.length ? blocks[0].block : 0;
+        const xs = blocks.map((b) => b.block - b0);
+        const xMax = Math.max(...xs, 1);
+        const baseAt = new Map(blocks.map((b) => [b.block, b.base_fee]));
+        const paid = probes
+          .filter(
+            (p) => p.effective_gas_price > 0 && p.included_after_ms != null,
+          )
+          .map((p) => ({
+            p,
+            t: p.block_included - b0,
+            v: p.effective_gas_price,
+            base: baseAt.get(p.block_included),
+          }))
+          .sort((a, b) => a.t - b.t);
+        const vals = [];
+        for (const b of blocks)
+          for (const v of [b.base_fee, b.est_max_fee, b.est_tip])
+            if (v > 0) vals.push(v);
+        for (const q of paid) vals.push(q.v);
+        const lo = Math.pow(10, Math.floor(Math.log10(Math.min(...vals, 1e6))));
+        const hi = Math.pow(10, Math.ceil(Math.log10(Math.max(...vals, 1e7))));
+        const X = (t) => L + (t / xMax) * (W - L - R);
+        const Y = (v) =>
+          mainTop +
+          (1 -
+            (Math.log10(Math.max(v, lo)) - Math.log10(lo)) /
+              (Math.log10(hi) - Math.log10(lo))) *
+            mainH;
+        const bottom = mainTop + mainH;
+        const blockW = (W - L - R) / Math.max(blocks.length, 1);
+
+        // Background: spans where blokli had no estimate, and held levels.
+        const spans = (test) => {
+          const out = [];
+          let start = null;
+          blocks.forEach((b, i) => {
+            if (test(b)) {
+              if (start === null) start = i;
+            } else if (start !== null) {
+              out.push([start, i - 1]);
+              start = null;
+            }
+          });
+          if (start !== null) out.push([start, blocks.length - 1]);
+          return out;
+        };
+        for (const [a, z] of spans(
+          (b) => !(b.est_max_fee > 0) && !b.est_error,
+        )) {
+          const x = X(xs[a]) - blockW / 2,
+            w = X(xs[z]) - X(xs[a]) + blockW;
+          svg.append(
+            el("rect", {
+              x,
+              y: mainTop,
+              width: w,
+              height: mainH,
+              fill: css("--rejected"),
+              "fill-opacity": 0.12,
+            }),
+          );
+        }
+        for (const [a, z] of spans((b) => b.phase === "warmup")) {
+          const x = X(xs[a]) - blockW / 2,
+            w = X(xs[z]) - X(xs[a]) + blockW;
+          svg.append(
+            el("rect", {
+              x,
+              y: mainTop,
+              width: w,
+              height: mainH,
+              fill: css("--muted"),
+              "fill-opacity": 0.14,
+            }),
+          );
+          if (w > 40)
+            svg.append(
+              el(
+                "text",
+                { x: x + w / 2, y: mainTop - 9, "text-anchor": "middle" },
+                "warm-up",
+              ),
+            );
+        }
+        for (const [a, z] of spans((b) => b.phase === "hold")) {
+          const x = X(xs[a]) - blockW / 2,
+            w = X(xs[z]) - X(xs[a]) + blockW;
+          svg.append(
+            el("rect", {
+              x,
+              y: mainTop,
+              width: w,
+              height: mainH,
+              fill: css("--fg"),
+              "fill-opacity": 0.05,
+            }),
+          );
+          if (w > 46)
+            svg.append(
+              el(
+                "text",
+                { x: x + w / 2, y: mainTop - 9, "text-anchor": "middle" },
+                `hold ${fmtWei(blocks[a].target)}`,
+              ),
+            );
+        }
+
+        // Axes.
+        for (let e = Math.log10(lo); e <= Math.log10(hi); e++) {
+          const y = Y(Math.pow(10, e));
+          svg.append(
+            el("line", {
+              x1: L,
+              x2: W - R,
+              y1: y,
+              y2: y,
+              stroke: css("--grid"),
+            }),
+          );
+          svg.append(
+            el(
+              "text",
+              { x: L - 8, y: y + 4, "text-anchor": "end" },
+              fmtWei(Math.pow(10, e)),
+            ),
+          );
+        }
+        const step =
+          [1, 2, 5, 10, 20, 50, 100, 200, 250, 500, 1000, 2000, 5000].find(
+            (n) => xMax / n <= 12,
+          ) || 10000;
+        for (let t = 0; t <= xMax; t += step) {
+          svg.append(
+            el("line", {
+              x1: X(t),
+              x2: X(t),
+              y1: mainTop,
+              y2: lanesTop + lanes.length * laneH,
+              stroke: css("--grid"),
+              "stroke-opacity": 0.6,
+            }),
+          );
+          svg.append(
+            el("text", { x: X(t), y: H - 10, "text-anchor": "middle" }, `${t}`),
+          );
+        }
+        svg.append(
+          el(
+            "text",
+            { x: (L + W - R) / 2, y: H - 2, "text-anchor": "middle" },
+            "blocks since the start of the run",
+          ),
+        );
+        svg.append(
+          el(
+            "text",
+            {
+              x: 10,
+              y: mainTop + mainH / 2,
+              transform: `rotate(-90 10 ${mainTop + mainH / 2})`,
+              "text-anchor": "middle",
+            },
+            "fee per gas (log scale)",
+          ),
+        );
+
+        // Lines.
+        const path = (pts, color, width, dash) => {
+          let d = "",
+            pen = false;
+          for (const pt of pts) {
+            if (pt[1] > 0) {
+              d += `${pen ? "L" : "M"}${X(pt[0]).toFixed(1)} ${Y(pt[1]).toFixed(1)}`;
+              pen = true;
+            } else pen = false;
+          }
+          if (d)
+            svg.append(
+              el("path", {
+                d,
+                fill: "none",
+                stroke: css(color),
+                "stroke-width": width,
+                "stroke-dasharray": dash || "",
+                "stroke-linejoin": "round",
+              }),
+            );
+        };
+        const series = (key) => blocks.map((b, i) => [xs[i], b[key]]);
+        path(series("target"), "--target", 1.4, "6 4");
+        path(series("est_tip"), "--tip", 1.2);
+        path(series("est_max_fee"), "--est", 2.4);
+        path(series("base_fee"), "--base", 2.4);
+        const split = paid.filter((q) => q.base > 0);
+        if (split.length > 1) {
+          const top = split.map(
+            (q) => `${X(q.t).toFixed(1)} ${Y(q.v).toFixed(1)}`,
+          );
+          const low = [...split]
+            .reverse()
+            .map((q) => `${X(q.t).toFixed(1)} ${Y(q.base).toFixed(1)}`);
+          svg.append(
+            el("path", {
+              d: `M${top.join("L")}L${low.join("L")}Z`,
+              fill: css("--paid"),
+              "fill-opacity": 0.28,
+              stroke: "none",
+            }),
+          );
+        }
+        path(
+          paid.map((q) => [q.t, q.v]),
+          "--paid",
+          1.4,
+        );
+        for (const p of probes) {
+          const k = outcomeKey(p.outcome);
+          if ((k !== "rejected" && k !== "timeout") || !(p.max_fee > 0))
+            continue;
+          const x = X(p.block_at_send - b0),
+            y = Y(p.max_fee),
+            c = css(k === "rejected" ? "--rejected" : "--timeout");
+          svg.append(
+            el("path", {
+              d: `M${x - 4} ${y - 4}L${x + 4} ${y + 4}M${x + 4} ${y - 4}L${x - 4} ${y + 4}`,
+              stroke: c,
+              "stroke-width": 2,
+            }),
+          );
+        }
+
+        // Outcome lanes.
+        svg.append(
+          el(
+            "text",
+            { x: L, y: lanesTop - 10 },
+            "Probes by outcome and reason, at the time they were sent",
+          ),
+        );
+        lanes.forEach(([name, , color], i) => {
+          const y = lanesTop + i * laneH + laneH - 8;
+          svg.append(
+            el("line", {
+              x1: L,
+              x2: W - R,
+              y1: lanesTop + (i + 1) * laneH,
+              y2: lanesTop + (i + 1) * laneH,
+              stroke: css("--grid"),
+            }),
+          );
+          svg.append(
+            el("text", { x: L + 4, y: lanesTop + i * laneH + 10 }, name),
+          );
+          for (const p of probes) {
+            if (laneKey(p) !== name) continue;
+            svg.append(
+              el("circle", {
+                cx: X(p.block_at_send - b0),
+                cy: y,
+                r: 3.8,
+                fill: css(color),
+                "fill-opacity": 0.9,
+              }),
+            );
+          }
+        });
+
+        // Legend.
+        const legend = document.getElementById("legend");
+        const swatch = (color, text, dash) =>
+          `<span><i style="border-color:var(${color});${dash ? "border-top-style:dashed" : ""}"></i>${text}</span>`;
+        legend.innerHTML =
+          swatch("--base", "base fee") +
+          swatch("--est", "blokli max fee estimate") +
+          swatch("--tip", "blokli tip estimate") +
+          swatch(
+            "--paid",
+            "price paid per gas = base fee + tip (shaded: the tip)",
+          ) +
+          swatch("--target", "target base fee", true) +
+          `<span><em style="background:var(--rejected);opacity:.35;border-radius:2px"></em>no blokli estimate</span>` +
+          `<span><b style="color:var(--rejected)">×</b> refused or unmined, at the max fee it was signed with</span>` +
+          OUTCOMES.filter(([k]) => present.has(k))
+            .map(
+              ([, c, t]) =>
+                `<span><em style="background:var(${c})"></em>${t}</span>`,
+            )
+            .join("");
+
+        // Hover: a guide line, the block under it and the probe sent closest to it.
+        const guide = el("line", {
+          y1: mainTop,
+          y2: lanesTop + lanes.length * laneH,
+          stroke: css("--fg"),
+          "stroke-opacity": 0.4,
+          visibility: "hidden",
+        });
+        svg.append(guide);
+        const tip = document.getElementById("tip"),
+          holder = document.getElementById("chart");
+        svg.onmousemove = (ev) => {
+          const r = svg.getBoundingClientRect();
+          const sx = ((ev.clientX - r.left) / r.width) * W;
+          if (sx < L || sx > W - R) {
+            svg.onmouseleave();
+            return;
+          }
+          const t = ((sx - L) / (W - L - R)) * xMax;
+          let bi = xs.findIndex((x) => x >= t);
+          if (bi < 0) bi = xs.length - 1;
+          if (bi > 0 && t - xs[bi - 1] < xs[bi] - t) bi--;
+          const b = blocks[bi];
+          let pi = -1,
+            pd = Infinity;
+          probes.forEach((p, i) => {
+            const d = Math.abs(p.block_at_send - b0 - t);
+            if (d < pd) {
+              pd = d;
+              pi = i;
+            }
+          });
+          const p = pi >= 0 && pd <= 1.5 ? probes[pi] : null;
+          let text =
+            `block ${b.block}  (${b.block - b0} since start)  ${b.phase}\nbase fee   ${fmtWei(b.base_fee)}\n` +
+            `estimate   ${b.est_max_fee ? fmtWei(b.est_max_fee) : b.est_error ? "query failed" : "none"}   tip ${b.est_tip != null ? fmtWei(b.est_tip) : "none"}\ntarget     ${fmtWei(b.target)}`;
+          if (p) {
+            text +=
+              `\n\nprobe ${p.id} (block ${p.block_at_send}): ${p.outcome}${p.reject_code ? ` (${p.reject_code})` : ""}\n` +
+              `signed with max fee ${p.max_fee ? fmtWei(p.max_fee) : "none"}, tip ${p.tip != null ? fmtWei(p.tip) : "none"}`;
+            if (p.block_included != null) {
+              text +=
+                `\nincluded in block ${p.block_included} (+${p.block_included - p.block_at_send})\n` +
+                `paid ${fmtWei(p.effective_gas_price)} per gas = ${fmtXdai(p.fee_paid_wei)}${p.exceeds_fee_budget ? " (over budget)" : ""}`;
+              const inc = baseAt.get(p.block_included);
+              if (inc > 0)
+                text += `\n  base fee ${fmtWei(inc)} + tip ${fmtWei(p.effective_gas_price - inc)}`;
+            }
+            if (p.unmined_reason) text += `\nunmined: ${p.unmined_reason}`;
+            if (p.first_reject_code)
+              text += `\nfirst attempt: ${p.first_reject_code} at ${p.first_max_fee} wei, corrected to ${p.max_fee} wei`;
+            else if (p.fee_correction)
+              text += `\nfee correction: ${p.fee_correction}`;
+            if (p.connector_reaction)
+              text += `\nconnector: ${p.connector_reaction}`;
+            if (p.sent_without_estimate)
+              text += `\nno estimate: signed with the connector's default fees`;
+            if (p.reject_message) text += `\n${p.reject_message.slice(0, 80)}`;
+          }
+          guide.setAttribute("x1", X(xs[bi]));
+          guide.setAttribute("x2", X(xs[bi]));
+          guide.setAttribute("visibility", "visible");
+          tip.textContent = text;
+          tip.style.display = "block";
+          const hr = holder.getBoundingClientRect();
+          const left = ev.clientX - hr.left + 16;
+          tip.style.left = `${left > hr.width - 330 ? left - 350 : left}px`;
+          tip.style.top = `${Math.max(ev.clientY - hr.top - 20, 0)}px`;
+        };
+        svg.onmouseleave = () => {
+          tip.style.display = "none";
+          guide.setAttribute("visibility", "hidden");
+        };
+      }
+
+      function levels({ meta, blocks, probes }) {
+        const nLevels = (meta.levels_wei || []).length;
+        const segs = new Map();
+        for (const b of blocks)
+          if (
+            b.phase !== "reset" &&
+            b.phase !== "warmup" &&
+            !segs.has(b.segment)
+          )
+            segs.set(b.segment, { target: b.target, segment: b.segment });
+        for (const p of probes)
+          if (!segs.has(p.segment))
+            segs.set(p.segment, { target: p.target, segment: p.segment });
+        const rows = [...segs.values()]
+          .sort((a, b) => a.segment - b.segment)
+          .map((s) => {
+            const ps = probes.filter((p) => p.segment === s.segment);
+            const n = (o) =>
+              ps.filter((p) => outcomeKey(p.outcome) === o).length;
+            const codes = {},
+              unmined = {};
+            ps.filter((p) => p.outcome === "rejected").forEach((p) => {
+              codes[p.reject_code] = (codes[p.reject_code] || 0) + 1;
+            });
+            ps.filter((p) => p.outcome === "timeout").forEach((p) => {
+              const k = p.unmined_reason || "no diagnosis";
+              unmined[k] = (unmined[k] || 0) + 1;
+            });
+            const lat = ps
+              .filter((p) => p.block_included != null)
+              .map((p) => p.block_included - p.block_at_send);
+            const paid = ps.map((p) => p.fee_paid_wei).filter((v) => v != null);
+            const over = ps.filter((p) => p.exceeds_fee_budget).length;
+            return {
+              s,
+              ps,
+              n,
+              codes,
+              unmined,
+              lat,
+              paid,
+              over,
+              up: s.segment < nLevels,
+            };
+          });
+        const t = document.getElementById("levels");
+        t.innerHTML =
+          "<tr><th>Segment</th><th>Probes</th><th>Confirmed</th><th>Rejected</th><th>Timeout</th><th>Pending at end</th>" +
+          "<th>No estimate</th><th>Other</th><th>Median blocks to include</th><th>Max blocks</th><th>Max fee paid</th><th>Over budget</th></tr>" +
+          rows
+            .map((r) => {
+              const label = `${r.up ? "↑" : "↓"} ${fmtWei(r.s.target)}${r.up ? " (climb and hold)" : r.s.target <= (meta.floor_wei || 0) ? " (floor)" : ""}`;
+              const rej = r.n("rejected");
+              const list = (o) =>
+                Object.entries(o)
+                  .map(([c, k]) => `${c} ×${k}`)
+                  .join("<br>");
+              const codes = list(r.codes),
+                why = list(r.unmined);
+              const detail = (txt) => (txt ? `<br><small>${txt}</small>` : "");
+              const med = median(r.lat);
+              return (
+                `<tr><td>${label}</td><td>${r.ps.length}</td><td class="${r.n("confirmed") ? "ok" : ""}">${r.n("confirmed")}</td>` +
+                `<td class="${rej ? "bad" : ""}">${rej}${detail(codes)}</td><td>${r.n("timeout")}${detail(why)}</td><td>${r.n("pending_at_end")}</td>` +
+                `<td>${r.n("no_estimate")}</td><td>${r.n("failed")}</td><td>${med == null ? "–" : med}</td>` +
+                `<td>${r.lat.length ? Math.max(...r.lat) : "–"}</td><td>${r.paid.length ? fmtXdai(Math.max(...r.paid)) : "–"}</td>` +
+                `<td class="${r.over ? "bad" : ""}">${r.over}</td></tr>`
+              );
+            })
+            .join("");
+      }
+
+      function checks({ blocks, probes, meta, summary }) {
+        let worstUp = 0,
+          worstDown = 0,
+          jumps = 0;
+        const body = blocks.filter((b) => b.phase !== "reset");
+        for (let i = 1; i < blocks.length; i++) {
+          const a = blocks[i - 1],
+            b = blocks[i];
+          if (a.phase === "reset") continue;
+          if (b.block - a.block !== 1) {
+            jumps++;
+            continue;
+          }
+          const r = b.base_fee / a.base_fee - 1;
+          worstUp = Math.max(worstUp, r);
+          worstDown = Math.min(worstDown, r);
+        }
+        const missed = blocks.reduce((s, b) => s + b.missed_blocks, 0);
+        const noEst = blocks.filter(
+          (b) => !b.est_max_fee && !b.est_error,
+        ).length;
+        const rows = [
+          [
+            "Largest base fee rise between blocks",
+            `${(worstUp * 100).toFixed(2)}%`,
+            worstUp <= 0.12501,
+          ],
+          [
+            "Largest base fee fall between blocks",
+            `${(worstDown * 100).toFixed(2)}%`,
+            worstDown >= -0.12501,
+          ],
+          ["Blocks the controller missed", `${missed}`, missed === 0],
+          [
+            "Blocks without a blokli fee estimate",
+            `${noEst} of ${blocks.length}`,
+            null,
+          ],
+          ...(summary
+            ? [
+                [
+                  "Transactions through blokli's estimate / outside it",
+                  `${summary.probes_sent} / ${summary.traffic_sent} (${summary.traffic_per_probe.toFixed(1)} outside per probe${summary.traffic_failed ? `, ${summary.traffic_failed} failed` : ""})`,
+                  null,
+                ],
+              ]
+            : []),
+          [
+            "Probes over the fee budget",
+            `${probes.filter((p) => p.exceeds_fee_budget).length} (budget ${fmtXdai(meta.fee_budget_wei || 0)})`,
+            null,
+          ],
+        ];
+        document.getElementById("checks").innerHTML = rows
+          .map(
+            ([k, v, ok]) =>
+              `<tr><td>${k}</td><td class="${ok === true ? "ok" : ok === false ? "bad" : ""}">${v}</td></tr>`,
+          )
+          .join("");
+      }
+
+      function load(text) {
+        try {
+          render(parse(text));
+        } catch (e) {
+          document.getElementById("subtitle").textContent =
+            `Cannot read the file: ${e.message}`;
+        }
+      }
+      const drop = document.getElementById("drop");
+      document.getElementById("file").onchange = (e) =>
+        e.target.files[0]?.text().then(load);
+      drop.ondragover = (e) => {
+        e.preventDefault();
+        drop.classList.add("over");
+      };
+      drop.ondragleave = () => drop.classList.remove("over");
+      drop.ondrop = (e) => {
+        e.preventDefault();
+        drop.classList.remove("over");
+        e.dataTransfer.files[0]?.text().then(load);
+      };
+      const preset = new URLSearchParams(location.search).get("file");
+      if (preset)
+        fetch(preset)
+          .then((r) => r.text())
+          .then(load)
+          .catch((e) => {
+            document.getElementById("subtitle").textContent =
+              `Cannot load ${preset}: ${e.message}`;
+          });
+    </script>
+  </body>
+</html>
