@@ -119,7 +119,11 @@ const TRANSIENT_RPC_MAX_BACKOFF: Duration = Duration::from_secs(60);
 
 /// Runs `operation` until it succeeds, at most `attempts` times, waiting `initial_backoff` after
 /// the first failure and twice as long after each further one.
-async fn retry_with_backoff<T, E, F, Fut>(attempts: u32, initial_backoff: Duration, mut operation: F) -> StdResult<T, E>
+pub(crate) async fn retry_with_backoff<T, E, F, Fut>(
+    attempts: u32,
+    initial_backoff: Duration,
+    mut operation: F,
+) -> StdResult<T, E>
 where
     F: FnMut() -> Fut,
     Fut: Future<Output = StdResult<T, E>>,
