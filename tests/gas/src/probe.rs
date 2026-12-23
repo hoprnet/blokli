@@ -186,13 +186,8 @@ async fn execute(ctx: &ProbeContext, row: &mut ProbeRow, sent_at: Instant, stop:
     // only when they are higher than the refused ones (`submit_with_retry` in its `sequencer.rs`).
     if let SendOutcome::Rejected { code, .. } = &sent {
         if code == "FEE_TOO_LOW" {
-            let fresh = match ctx.blokli.recommended_fees().await? {
-                Some(fees) => Some(fees),
-                None => ctx.fallback,
-            }
-            .map(clamp_tip);
-            match fresh.and_then(|fresh| higher_fees(fees, fresh)) {
-                Some(higher) => {
+            match corrected_fees(fees, ctx.blokli.recommended_fees().await, ctx.fallback) {
+                Ok(higher) => {
                     row.first_max_fee = row.max_fee;
                     row.first_tip = row.tip;
                     row.first_reject_code = Some(code.clone());
@@ -202,7 +197,7 @@ async fn execute(ctx: &ProbeContext, row: &mut ProbeRow, sent_at: Instant, stop:
                     let raw = sign_transfer(&signer, ctx.chain_id, nonce, ctx.gas_limit, higher)?;
                     sent = ctx.blokli.send_async(&raw).await?;
                 }
-                None => row.fee_correction = Some("estimate not higher".to_string()),
+                Err(reason) => row.fee_correction = Some(reason.to_string()),
             }
         }
     }
@@ -240,6 +235,20 @@ fn higher_fees(refused: Fees, fresh: Fees) -> Option<Fees> {
     (fresh.max_fee_per_gas > refused.max_fee_per_gas
         || fresh.max_priority_fee_per_gas > refused.max_priority_fee_per_gas)
         .then_some(fresh)
+}
+
+/// The fees to sign again with after `refused` was too low, given the estimate read again, or why there are none.
+///
+/// A failed read is a reason and not an error, so that the refusal is still recorded.
+fn corrected_fees(
+    refused: Fees,
+    reread: Result<Option<Fees>>,
+    fallback: Option<Fees>,
+) -> std::result::Result<Fees, &'static str> {
+    let fresh = reread.map_err(|_| "estimate query failed")?.or(fallback);
+    fresh
+        .and_then(|fresh| higher_fees(refused, clamp_tip(fresh)))
+        .ok_or("estimate not higher")
 }
 
 /// What the connector does with a timed out transaction. It never sends the operation again: it only re-reads its
@@ -360,8 +369,35 @@ pub fn sign_transfer(
 
 #[cfg(test)]
 mod tests {
-    use super::{Tally, connector_reaction, higher_fees, is_mined, probe_signer, sign_transfer, timeout_reaction};
+    use anyhow::anyhow;
+
+    use super::{
+        Tally, connector_reaction, corrected_fees, higher_fees, is_mined, probe_signer, sign_transfer, timeout_reaction,
+    };
     use crate::blokli::Fees;
+
+    #[test]
+    fn a_failed_read_after_a_refusal_is_a_reason_not_an_error() {
+        let refused = Fees {
+            max_fee_per_gas: 100,
+            max_priority_fee_per_gas: 10,
+        };
+        let higher = Fees {
+            max_fee_per_gas: 200,
+            ..refused
+        };
+        assert_eq!(
+            corrected_fees(refused, Err(anyhow!("down")), Some(higher)),
+            Err("estimate query failed")
+        );
+        assert_eq!(corrected_fees(refused, Ok(None), Some(higher)), Ok(higher));
+        assert_eq!(corrected_fees(refused, Ok(None), None), Err("estimate not higher"));
+        assert_eq!(corrected_fees(refused, Ok(Some(higher)), None), Ok(higher));
+        assert_eq!(
+            corrected_fees(refused, Ok(Some(refused)), None),
+            Err("estimate not higher")
+        );
+    }
 
     #[test]
     fn only_signed_probes_count_as_sent() {

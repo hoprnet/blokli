@@ -113,7 +113,8 @@ pub struct ProbeRow {
     pub first_tip: Option<u64>,
     /// Refusal code of the first attempt when the connector corrected it and sent again
     pub first_reject_code: Option<String>,
-    /// What the connector did after a `FEE_TOO_LOW` refusal: `resent with higher fees` or `estimate not higher`
+    /// What the connector did after a `FEE_TOO_LOW` refusal: `resent with higher fees`, `estimate not higher`
+    /// or `estimate query failed`
     pub fee_correction: Option<String>,
     /// What the connector does with the refusal or the timeout: keeps its nonce, consumes it, or re-reads it from the
     /// chain
