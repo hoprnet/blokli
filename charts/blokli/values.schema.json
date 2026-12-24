@@ -230,6 +230,13 @@
                   "description": "Re-check indexed blocks against the canonical chain after they become final (empty uses the daemon default)"
                 }
               }
+            },
+            "additionalNodeStakeFactoryReleases": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "description": "Historical contract release tags whose StakeFactory deployments are also indexed"
             }
           },
           "allOf": [
