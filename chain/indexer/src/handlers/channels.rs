@@ -12,7 +12,7 @@ use tracing::{error, trace, warn};
 
 #[cfg(all(feature = "telemetry", not(test)))]
 use super::increment_indexer_contract_log_count;
-use super::{ContractEventHandlers, channel_utils::decode_channel, helpers::construct_channel_update};
+use super::{ContractEventHandlers, channel_utils::decode_channel, helpers::build_channel_update};
 use crate::{
     errors::{CoreEthereumIndexerError, Result},
     handlers::helpers::build_channel_entry,
@@ -148,14 +148,9 @@ where
 
                 // Publish event if synced
                 if is_synced {
-                    match construct_channel_update(tx.as_ref(), &channel_id).await {
-                        Ok(channel_update) => {
-                            events.push(IndexerEvent::ChannelUpdated(Box::new(channel_update)));
-                        }
-                        Err(e) => {
-                            warn!(%channel_id, %e, "Failed to construct channel update for ChannelBalanceDecreased");
-                        }
-                    }
+                    let channel_update =
+                        build_channel_update(tx.as_ref(), &updated_channel, block, tx_index, log_index).await?;
+                    events.push(IndexerEvent::ChannelUpdated(Box::new(channel_update)));
                 }
 
                 Ok(events)
@@ -216,14 +211,9 @@ where
 
                 // Publish event if synced
                 if is_synced {
-                    match construct_channel_update(tx.as_ref(), &channel_id).await {
-                        Ok(channel_update) => {
-                            events.push(IndexerEvent::ChannelUpdated(Box::new(channel_update)));
-                        }
-                        Err(e) => {
-                            warn!(%channel_id, %e, "Failed to construct channel update for ChannelBalanceIncreased");
-                        }
-                    }
+                    let channel_update =
+                        build_channel_update(tx.as_ref(), &updated_channel, block, tx_index, log_index).await?;
+                    events.push(IndexerEvent::ChannelUpdated(Box::new(channel_update)));
                 }
 
                 Ok(events)
@@ -282,14 +272,9 @@ where
 
                 // Publish event if synced
                 if is_synced {
-                    match construct_channel_update(tx.as_ref(), &channel_id).await {
-                        Ok(channel_update) => {
-                            events.push(IndexerEvent::ChannelUpdated(Box::new(channel_update)));
-                        }
-                        Err(e) => {
-                            warn!(%channel_id, %e, "Failed to construct channel update for ChannelClosed");
-                        }
-                    }
+                    let channel_update =
+                        build_channel_update(tx.as_ref(), &updated_channel, block, tx_index, log_index).await?;
+                    events.push(IndexerEvent::ChannelUpdated(Box::new(channel_update)));
                 }
 
                 Ok(events)
@@ -319,7 +304,7 @@ where
                     }
                 };
 
-                if let Some(existing) = maybe_existing {
+                let written_channel = if let Some(existing) = maybe_existing {
                     // Channel exists - check if it's in Closed state
                     if existing.status != ChannelStatus::Closed {
                         warn!(%source, %destination, %channel_id, "received Open event for a channel that is not Closed, marking state as corrupted");
@@ -347,6 +332,7 @@ where
 
                     self.try_upsert_channel_opened(tx, reopened_channel, block, tx_index, log_index)
                         .await?;
+                    reopened_channel
                 } else {
                     // Channel doesn't exist - create new one with state from decoded event payload
                     trace!(%source, %destination, %channel_id, "on_channel_opened_event");
@@ -362,18 +348,14 @@ where
 
                     self.try_upsert_channel_opened(tx, new_channel, block, tx_index, log_index)
                         .await?;
-                }
+                    new_channel
+                };
 
                 // Publish event if synced
                 if is_synced {
-                    match construct_channel_update(tx.as_ref(), &channel_id).await {
-                        Ok(channel_update) => {
-                            events.push(IndexerEvent::ChannelUpdated(Box::new(channel_update)));
-                        }
-                        Err(e) => {
-                            warn!(%channel_id, %e, "Failed to construct channel update for ChannelOpened");
-                        }
-                    }
+                    let channel_update =
+                        build_channel_update(tx.as_ref(), &written_channel, block, tx_index, log_index).await?;
+                    events.push(IndexerEvent::ChannelUpdated(Box::new(channel_update)));
                 }
 
                 Ok(events)
@@ -426,14 +408,9 @@ where
 
                 // Publish event if synced
                 if is_synced {
-                    match construct_channel_update(tx.as_ref(), &channel_id).await {
-                        Ok(channel_update) => {
-                            events.push(IndexerEvent::ChannelUpdated(Box::new(channel_update)));
-                        }
-                        Err(e) => {
-                            warn!(%channel_id, %e, "Failed to construct channel update for TicketRedeemed");
-                        }
-                    }
+                    let channel_update =
+                        build_channel_update(tx.as_ref(), &updated_channel, block, tx_index, log_index).await?;
+                    events.push(IndexerEvent::ChannelUpdated(Box::new(channel_update)));
                 }
 
                 Ok(events)
@@ -486,14 +463,9 @@ where
 
                 // Publish event if synced
                 if is_synced {
-                    match construct_channel_update(tx.as_ref(), &channel_id).await {
-                        Ok(channel_update) => {
-                            events.push(IndexerEvent::ChannelUpdated(Box::new(channel_update)));
-                        }
-                        Err(e) => {
-                            warn!(%channel_id, %e, "Failed to construct channel update for OutgoingChannelClosureInitiated");
-                        }
-                    }
+                    let channel_update =
+                        build_channel_update(tx.as_ref(), &updated_channel, block, tx_index, log_index).await?;
+                    events.push(IndexerEvent::ChannelUpdated(Box::new(channel_update)));
                 }
 
                 Ok(events)

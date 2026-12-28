@@ -29,10 +29,14 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    fmt::Display,
+    future::Future,
+    result::Result as StdResult,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
+    time::Duration,
 };
 
 use async_trait::async_trait;
@@ -58,7 +62,7 @@ use tracing::{debug, error, info, warn};
 
 use crate::{
     IndexerState,
-    block::{LogFilterPhase, generate_log_filters},
+    block::{LogFilterPhase, generate_log_filters, retry_with_backoff},
     errors::Result,
     traits::ChainLogHandler,
 };
@@ -425,6 +429,55 @@ fn record_false_confirmation() {
     }
 }
 
+/// Attempts made to write the halt marker before the task gives up and leaves the halt in memory only.
+const HALT_MARKER_ATTEMPTS: u32 = 8;
+
+/// Wait before the first retry of the halt marker write; it doubles after every failure.
+///
+/// Eight attempts wait 500 ms, 1 s, 2 s, ... 32 s between them, about a minute in total.
+#[cfg(not(test))]
+const HALT_MARKER_INITIAL_BACKOFF: Duration = Duration::from_millis(500);
+
+/// Test builds use a short wait so the retry tests finish immediately.
+#[cfg(test)]
+const HALT_MARKER_INITIAL_BACKOFF: Duration = Duration::from_millis(1);
+
+/// Writes the halt marker, retrying a failed write a bounded number of times.
+///
+/// The marker is what makes the halt survive a restart. The in-memory halt flag must already be set by the caller,
+/// so the indexer stays halted and not ready while the retries run. If every attempt fails, the halt stays in
+/// memory only and a restart resumes from the watermark, so the failure is logged at `error` level.
+async fn persist_halt_marker<E, F, Fut>(from: u64, to: u64, mut write: F)
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = StdResult<(), E>>,
+    E: Display,
+{
+    let persisted = retry_with_backoff(HALT_MARKER_ATTEMPTS, HALT_MARKER_INITIAL_BACKOFF, || {
+        let attempt = write();
+        async move {
+            attempt.await.inspect_err(|error| {
+                error!(
+                    from_block = from,
+                    to_block = to,
+                    %error,
+                    "failed to persist post-finality verification halt marker"
+                );
+            })
+        }
+    })
+    .await;
+
+    if persisted.is_err() {
+        error!(
+            from_block = from,
+            to_block = to,
+            attempts = HALT_MARKER_ATTEMPTS,
+            "giving up on persisting the post-finality verification halt marker, the halt is lost on restart"
+        );
+    }
+}
+
 /// Fetches the canonical logs of a range again and compares them with the stored logs.
 ///
 /// # Errors
@@ -639,16 +692,11 @@ pub(crate) async fn run_verification<T, U, Db>(
                                     "post-finality verification found logs that the canonical chain does not confirm, \
                                      halting the indexer"
                                 );
-                                if let Err(error) = db.set_verification_failed_at(Some(from)).await {
-                                    error!(
-                                        from_block = from,
-                                        to_block = to,
-                                        %error,
-                                        "failed to persist post-finality verification halt marker"
-                                    );
-                                }
+                                // Halt first: the flag fails readiness and stops indexing while the
+                                // marker is being written, however long the database takes to recover.
                                 record_false_confirmation();
                                 indexer_state.mark_verification_failed();
+                                persist_halt_marker(from, to, || db.set_verification_failed_at(Some(from))).await;
                                 return;
                             }
                         }
@@ -704,9 +752,39 @@ mod tests {
 
     use super::{
         CanonicalLogFetcher, ChangedLog, CursorStep, LogIdentity, STARTUP_LOOKBACK_BLOCKS, VerificationContext,
-        VerificationMismatch, compare_logs, corroborated_mismatch, initial_cursor, next_cursor_step, run_verification,
+        VerificationMismatch, compare_logs, corroborated_mismatch, initial_cursor, next_cursor_step,
+        persist_halt_marker, run_verification,
     };
     use crate::{IndexerState, traits::MockChainLogHandler};
+
+    /// A failing write is retried until it succeeds, and a write that never succeeds ends after the attempt cap.
+    #[tokio::test]
+    async fn test_persist_halt_marker_retries_failed_writes() {
+        let attempts = AtomicUsize::new(0);
+        persist_halt_marker(5, 9, || {
+            let attempt = attempts.fetch_add(1, AtomicOrdering::SeqCst);
+            async move {
+                if attempt < 3 {
+                    Err("database unavailable")
+                } else {
+                    Ok(())
+                }
+            }
+        })
+        .await;
+        assert_eq!(attempts.load(AtomicOrdering::SeqCst), 4);
+
+        let attempts = AtomicUsize::new(0);
+        persist_halt_marker(5, 9, || {
+            attempts.fetch_add(1, AtomicOrdering::SeqCst);
+            async { Err::<(), _>("database unavailable") }
+        })
+        .await;
+        assert_eq!(
+            attempts.load(AtomicOrdering::SeqCst),
+            super::HALT_MARKER_ATTEMPTS as usize
+        );
+    }
 
     fn static_addr() -> Address {
         Address::from([0x11; 20])
