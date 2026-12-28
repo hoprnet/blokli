@@ -32,6 +32,10 @@ together or separately:
 The architecture follows an event-driven model with clear separation between data ingestion (indexer), storage (database), and exposure
 (GraphQL API).
 
+A third, optional component is in design: a **p2p publisher** that distributes the indexed state of each finalized block over
+blokli-network, a peer-to-peer network of independent bloklid instances. HOPR nodes consume it instead of the GraphQL API and accept state
+only when a quorum of publishers agrees. The design is described in `design/p2p-network.md`.
+
 ## High-Level Component Diagram
 
 ```text
@@ -1549,6 +1553,8 @@ server-side with full stack trace for debugging. Client receives safe error mess
 - **Advanced Reorg Handling**: Handle deeper reorganizations with state rollback
 - **Event Replay**: Debug tool to replay historical events for testing
 - **Snapshot Generation**: Create logs database snapshots for distribution
+- **Decentralized State Distribution**: Publish derived state over blokli-network so nodes no longer depend on one bloklid for reads
+  (`design/p2p-network.md`)
 
 **API Features**:
 
