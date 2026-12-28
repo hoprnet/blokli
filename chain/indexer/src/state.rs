@@ -255,6 +255,9 @@ pub struct IndexerState {
     /// Coordination between block processing and the Safe owner refresh task.
     safe_owner_sync: Arc<SafeOwnerSync>,
 
+    /// Safes reported to the background module lookup task.
+    safe_module_sync: Arc<SafeModuleSync>,
+
     /// Sticky flag that records a mismatch found by post-finality verification.
     ///
     /// The API readiness checker and the indexer share this flag. While the flag is set, readiness
@@ -282,6 +285,14 @@ struct SafeOwnerSync {
     wakeup: tokio::sync::Notify,
 }
 
+/// Safes without a module, reported by block processing to the background module lookup.
+#[derive(Default)]
+struct SafeModuleSync {
+    /// Safes reported since the lookup task last looked.
+    pending: Mutex<HashSet<Address>>,
+    wakeup: tokio::sync::Notify,
+}
+
 impl std::fmt::Debug for IndexerState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("IndexerState")
@@ -294,6 +305,7 @@ impl std::fmt::Debug for IndexerState {
             .field("reorg_epoch", &"Arc<AtomicU64>")
             .field("failed_indexed_block_updates", &"Arc<AtomicU64>")
             .field("safe_owner_sync", &"Arc<SafeOwnerSync>")
+            .field("safe_module_sync", &"Arc<SafeModuleSync>")
             .field("verification_status", &self.verification_status)
             .finish()
     }
@@ -329,6 +341,7 @@ impl IndexerState {
             reorg_epoch: Arc::new(AtomicU64::new(0)),
             failed_indexed_block_updates: Arc::new(AtomicU64::new(0)),
             safe_owner_sync: Arc::new(SafeOwnerSync::default()),
+            safe_module_sync: Arc::new(SafeModuleSync::default()),
             verification_status: VerificationStatus::default(),
         }
     }
@@ -593,6 +606,28 @@ impl IndexerState {
                 blocks.remove(&safe_address);
             }
         }
+    }
+
+    /// Reports a Safe whose module is not known and wakes the module lookup task.
+    pub fn mark_safe_module_lookup_pending(&self, safe_address: Address) {
+        if let Ok(mut pending) = self.safe_module_sync.pending.lock() {
+            pending.insert(safe_address);
+        }
+        self.safe_module_sync.wakeup.notify_one();
+    }
+
+    /// Takes the Safes reported for a module lookup since the last call.
+    pub fn take_pending_safe_module_lookups(&self) -> Vec<Address> {
+        self.safe_module_sync
+            .pending
+            .lock()
+            .map(|mut pending| pending.drain().collect())
+            .unwrap_or_default()
+    }
+
+    /// Resolves when a Safe has been reported for a module lookup (a report made before the call is not lost).
+    pub async fn safe_module_lookup_reported(&self) {
+        self.safe_module_sync.wakeup.notified().await;
     }
 
     pub fn safe_filter_epoch(&self) -> u64 {

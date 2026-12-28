@@ -19,6 +19,7 @@ use async_trait::async_trait;
 use blokli_chain_types::AlloyAddressExt;
 use futures::{Stream, StreamExt, stream::BoxStream};
 use hopr_bindings::exports::alloy::{
+    contract::Error as AlloyContractError,
     eips::{BlockId, eip2718::Encodable2718},
     primitives::{Address as AlloyAddress, B256, Bytes, U256, address},
     providers::Provider,
@@ -58,6 +59,41 @@ const MULTICALL3_DETECTION_TTL: Duration = Duration::from_secs(600);
 
 /// Maximum number of concurrent reads when Multicall3 is not available.
 const SAFE_READ_CONCURRENCY: usize = 8;
+
+/// Number of modules requested per `getModulesPaginated` page.
+const SAFE_MODULE_PAGE_SIZE: u64 = 10;
+
+/// Maximum number of `getModulesPaginated` pages read per Safe.
+const MAX_SAFE_MODULE_PAGES: usize = 5;
+
+/// Maximum number of modules checked per Safe. A contract can ignore the requested page size, so the
+/// page limit alone does not limit the number of calls.
+const MAX_SAFE_MODULES: usize = 50;
+
+/// Maximum total time of the module lookup of one Safe, including RPC retries.
+const SAFE_MODULE_LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Safe linked list start pointer, also returned as `next` on the last page (as per Safe docs).
+const SAFE_MODULES_SENTINEL: AlloyAddress = address!("0000000000000000000000000000000000000001");
+
+/// Whether a failed call shows that the contract does not implement the function.
+///
+/// This is the case when the call reverts or returns data that cannot be decoded. Every other error (a node
+/// without the block, an internal error, an execution timeout) says nothing about the contract. Nodes report
+/// reverts with different codes, so the message and the data are checked too.
+fn is_contract_rejection(error: &AlloyContractError) -> bool {
+    let AlloyContractError::TransportError(error) = error else {
+        return true;
+    };
+    error.as_error_resp().is_some_and(|response| {
+        response.code == 3
+            || response.message.to_lowercase().contains("revert")
+            || response
+                .data
+                .as_ref()
+                .is_some_and(|data| data.get().to_lowercase().contains("revert"))
+    })
+}
 
 /// Waits until the confirmed tip reaches `from_block`.
 ///
@@ -749,46 +785,82 @@ impl<R: HttpRequestor + 'static + Clone> HoprIndexerRpcOperations for RpcOperati
     }
 
     async fn get_hopr_module_from_safe(&self, safe_address: Address) -> Result<Option<Address>> {
-        // Safe linked list start pointer (as per Safe docs)
-        const START_POINTER: AlloyAddress =
-            AlloyAddress::new([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
-        const PAGE_SIZE: u64 = 10;
+        self.find_hopr_module(safe_address, SAFE_MODULE_LOOKUP_TIMEOUT).await
+    }
+}
 
-        let safe_alloy_addr = AlloyAddress::from_hopr_address(safe_address);
-        let safe_contract = SafeSingleton::new(safe_alloy_addr, self.provider.clone());
+impl<R: HttpRequestor + 'static + Clone> RpcOperations<R> {
+    /// Finds the HOPR node management module of a Safe within `lookup_timeout`.
+    ///
+    /// The address comes from a permissionless registration, so the contract behind it can return any
+    /// page content and any cursor. The page, module and time limits bound the work for every answer.
+    async fn find_hopr_module(&self, safe_address: Address, lookup_timeout: Duration) -> Result<Option<Address>> {
+        timeout(lookup_timeout, self.search_safe_modules(safe_address))
+            .await
+            .unwrap_or_else(|_| {
+                Err(RpcError::Other(format!(
+                    "module lookup of Safe {safe_address} did not finish within {lookup_timeout:?}"
+                )))
+            })
+    }
 
-        // Pagination cursor - starts at sentinel value
-        let mut cursor = START_POINTER;
+    /// Searches at most [`MAX_SAFE_MODULE_PAGES`] pages and [`MAX_SAFE_MODULES`] modules of a Safe.
+    ///
+    /// A contract that rejects `getModulesPaginated` (see [`is_contract_rejection`]) has no modules to search.
+    async fn search_safe_modules(&self, safe_address: Address) -> Result<Option<Address>> {
+        let safe_contract = SafeSingleton::new(AlloyAddress::from_hopr_address(safe_address), self.provider.clone());
 
-        loop {
-            // Get modules from the Safe contract (one page at a time)
-            let result = safe_contract
-                .getModulesPaginated(cursor, U256::from(PAGE_SIZE))
+        let mut cursor = SAFE_MODULES_SENTINEL;
+        let mut remaining_modules = MAX_SAFE_MODULES;
+        let mut unchecked = None;
+
+        for _ in 0..MAX_SAFE_MODULE_PAGES {
+            let page = match safe_contract
+                .getModulesPaginated(cursor, U256::from(SAFE_MODULE_PAGE_SIZE))
                 .call()
-                .await?;
-
-            let modules = result.array;
+                .await
+            {
+                Ok(page) => page,
+                // An answer of the contract, not a failure of the node. A node that has not seen the Safe yet
+                // answers with empty data too, so the caller decides whether to ask again.
+                Err(e) if is_contract_rejection(&e) => {
+                    debug!(
+                        safe_address = %safe_address,
+                        error = %e,
+                        "Contract rejects getModulesPaginated, no HOPR node management module found"
+                    );
+                    return unchecked.map_or(Ok(None), Err);
+                }
+                Err(e) => return Err(e.into()),
+            };
 
             debug!(
                 safe_address = %safe_address,
-                module_count = modules.len(),
+                module_count = page.array.len(),
                 cursor = %cursor,
-                next = %result.next,
+                next = %page.next,
                 "Retrieved modules page from Safe contract"
             );
 
-            // Check each module to see if it's a HOPR node management module
-            for module_addr in modules {
-                // Skip zero address or start pointer
-                if module_addr == AlloyAddress::ZERO || module_addr == START_POINTER {
+            for module_addr in page.array {
+                if remaining_modules == 0 {
+                    warn!(
+                        safe_address = %safe_address,
+                        max_modules = MAX_SAFE_MODULES,
+                        "Safe module limit reached, no HOPR node management module found"
+                    );
+                    return unchecked.map_or(Ok(None), Err);
+                }
+                remaining_modules -= 1;
+
+                if module_addr == AlloyAddress::ZERO || module_addr == SAFE_MODULES_SENTINEL {
                     continue;
                 }
 
                 let module_contract = HoprModule::new(module_addr, self.provider.clone());
 
-                // Try to call isHoprNodeManagementModule - if it returns true, this is our module
                 match module_contract.isHoprNodeManagementModule().call().await {
-                    Ok(is_hopr_module) if is_hopr_module => {
+                    Ok(true) => {
                         let hopr_addr = module_addr.to_hopr_address();
                         debug!(
                             safe_address = %safe_address,
@@ -797,14 +869,13 @@ impl<R: HttpRequestor + 'static + Clone> HoprIndexerRpcOperations for RpcOperati
                         );
                         return Ok(Some(hopr_addr));
                     }
-                    Ok(_) => {
-                        // Not a HOPR module, continue checking
+                    Ok(false) => {
                         trace!(
                             module_address = %module_addr,
                             "Module is not a HOPR node management module"
                         );
                     }
-                    Err(e) => {
+                    Err(e) if is_contract_rejection(&e) => {
                         // This module doesn't implement the interface, skip it
                         trace!(
                             module_address = %module_addr,
@@ -812,36 +883,44 @@ impl<R: HttpRequestor + 'static + Clone> HoprIndexerRpcOperations for RpcOperati
                             "Module does not implement isHoprNodeManagementModule"
                         );
                     }
+                    Err(e) => {
+                        let e = RpcError::from(e);
+                        // The node is not available, so the next checks would fail too.
+                        if e.is_transient_transport_error() {
+                            return Err(e);
+                        }
+                        // It is not known whether this is the HOPR module. Another one can still be, but
+                        // without it the lookup has to be repeated.
+                        unchecked = Some(e);
+                    }
                 }
             }
 
-            // Check if we've reached the end of the list
-            // Safe returns START_POINTER as next when there are no more pages
-            if result.next == START_POINTER {
-                break;
+            // The last page points back to the sentinel. An unchanged cursor would return the same page.
+            if page.next == SAFE_MODULES_SENTINEL || page.next == cursor {
+                debug!(
+                    safe_address = %safe_address,
+                    "No HOPR node management module found in Safe"
+                );
+                return unchecked.map_or(Ok(None), Err);
             }
 
-            // Guard against infinite loop (cursor unchanged)
-            if result.next == cursor {
-                break;
-            }
-
-            // Move to next page
-            cursor = result.next;
+            cursor = page.next;
         }
 
-        // No HOPR module found
-        debug!(
+        warn!(
             safe_address = %safe_address,
-            "No HOPR node management module found in Safe"
+            max_pages = MAX_SAFE_MODULE_PAGES,
+            "Safe module page limit reached, no HOPR node management module found"
         );
-        Ok(None)
+        unchecked.map_or(Ok(None), Err)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use std::{
+        net::TcpListener,
         sync::{Arc, Mutex},
         time::{Duration, Instant},
     };
@@ -851,12 +930,13 @@ mod tests {
     use blokli_chain_types::{AlloyAddressExt as _, ContractAddresses};
     use futures::StreamExt;
     use hopr_bindings::exports::alloy::{
+        hex,
         primitives::{Address as AlloyAddress, B256, Log as AlloyPrimitiveLog, LogData, U256 as TestU256},
         rpc::{
             client::ClientBuilder,
             types::{Filter, Log as AlloyLog},
         },
-        transports::http::ReqwestTransport,
+        transports::{TransportError, http::ReqwestTransport},
     };
     use hopr_types::{crypto::prelude::Hash, primitive::prelude::Address};
     use serde_json::json;
@@ -864,14 +944,15 @@ mod tests {
     use url::Url;
 
     use super::{
-        SafeSingleton::{getOwnersCall, getThresholdCall},
-        SolCall, snapshot_from_returns, wait_for_confirmed_tip,
+        AlloyContractError, MAX_SAFE_MODULE_PAGES, MAX_SAFE_MODULES, SAFE_MODULE_LOOKUP_TIMEOUT, SAFE_MODULES_SENTINEL,
+        SafeSingleton::{getModulesPaginatedCall, getModulesPaginatedReturn, getOwnersCall, getThresholdCall},
+        SolCall, is_contract_rejection, snapshot_from_returns, wait_for_confirmed_tip,
     };
     use crate::{
         FilterSet, HoprIndexerRpcOperations,
         errors::{HttpRequestError, Result as RpcResult, RpcError},
         indexer::{fetch_subrange_logs_concurrently, split_range},
-        rpc::{RpcOperations, RpcOperationsConfig},
+        rpc::{HoprModule::isHoprNodeManagementModuleCall, RpcOperations, RpcOperationsConfig},
         tip::{
             ChainTip, ChainTipTracker, ConfirmationConfig, ConfirmationMode, FcrState, HeadSource, TipObservation,
             TipSource,
@@ -1730,5 +1811,346 @@ mod tests {
             !wait_for_confirmed_tip(&mut tip_rx, 6, Duration::from_secs(1)).await,
             "a tip update must complete the wait before the limit"
         );
+    }
+
+    const TEST_SAFE: [u8; 20] = [0x5a; 20];
+
+    fn test_module(index: u64) -> AlloyAddress {
+        AlloyAddress::left_padding_from(&(0x1000 + index).to_be_bytes())
+    }
+
+    fn eth_call_selector(selector: [u8; 4]) -> mockito::Matcher {
+        mockito::Matcher::AllOf(vec![
+            mockito::Matcher::Regex(r#""method"\s*:\s*"eth_call""#.to_string()),
+            mockito::Matcher::Regex(format!("0x{}", hex::encode(selector))),
+        ])
+    }
+
+    fn eth_call_response(id: &serde_json::Value, returned: &[u8]) -> Vec<u8> {
+        serde_json::to_vec(&json!({"jsonrpc": "2.0", "id": id, "result": format!("0x{}", hex::encode(returned))}))
+            .expect("response should serialize")
+    }
+
+    /// Mocks `getModulesPaginated`: `page` maps the requested cursor to the page content and the next cursor.
+    fn mock_module_pages<F>(server: &mut mockito::ServerGuard, expected_calls: usize, page: F) -> mockito::Mock
+    where
+        F: Fn(AlloyAddress) -> (Vec<AlloyAddress>, AlloyAddress) + Send + Sync + 'static,
+    {
+        server
+            .mock("POST", "/")
+            .match_body(eth_call_selector(getModulesPaginatedCall::SELECTOR))
+            .with_body_from_request(move |request| {
+                let body: serde_json::Value =
+                    serde_json::from_slice(request.body().expect("request body")).expect("valid JSON request body");
+                let call = &body["params"][0];
+                let input = call["input"].as_str().or(call["data"].as_str()).expect("call data");
+                let input = hex::decode(input.trim_start_matches("0x")).expect("hex call data");
+                let cursor = getModulesPaginatedCall::abi_decode(&input).expect("decodes").start;
+
+                let (array, next) = page(cursor);
+                eth_call_response(
+                    &body["id"],
+                    &getModulesPaginatedCall::abi_encode_returns(&getModulesPaginatedReturn { array, next }),
+                )
+            })
+            .expect(expected_calls)
+            .create()
+    }
+
+    /// Mocks `isHoprNodeManagementModule`, which returns `true` only for `hopr_module`.
+    fn mock_module_checks(
+        server: &mut mockito::ServerGuard,
+        expected_calls: usize,
+        hopr_module: Option<AlloyAddress>,
+    ) -> mockito::Mock {
+        server
+            .mock("POST", "/")
+            .match_body(eth_call_selector(isHoprNodeManagementModuleCall::SELECTOR))
+            .with_body_from_request(move |request| {
+                let body: serde_json::Value =
+                    serde_json::from_slice(request.body().expect("request body")).expect("valid JSON request body");
+                let target: AlloyAddress = body["params"][0]["to"]
+                    .as_str()
+                    .expect("call target")
+                    .parse()
+                    .expect("target address");
+                eth_call_response(
+                    &body["id"],
+                    &isHoprNodeManagementModuleCall::abi_encode_returns(&(Some(target) == hopr_module)),
+                )
+            })
+            .expect(expected_calls)
+            .create()
+    }
+
+    #[test_log::test(tokio::test)]
+    async fn test_module_lookup_finds_module_on_later_page() -> anyhow::Result<()> {
+        let mut server = mockito::Server::new_async().await;
+        let rpc = create_test_rpc_operations(&server.url())?;
+        let pages = mock_module_pages(&mut server, 2, |cursor| {
+            if cursor == SAFE_MODULES_SENTINEL {
+                (vec![test_module(1)], test_module(1))
+            } else {
+                (vec![test_module(2)], SAFE_MODULES_SENTINEL)
+            }
+        });
+        let checks = mock_module_checks(&mut server, 2, Some(test_module(2)));
+
+        let module = rpc.get_hopr_module_from_safe(Address::from(TEST_SAFE)).await?;
+
+        assert_eq!(module, Some(test_module(2).to_hopr_address()));
+        pages.assert();
+        checks.assert();
+        Ok(())
+    }
+
+    #[test_log::test(tokio::test)]
+    async fn test_module_lookup_skips_reverting_module() -> anyhow::Result<()> {
+        let mut server = mockito::Server::new_async().await;
+        let rpc = create_test_rpc_operations(&server.url())?;
+        let _pages = mock_module_pages(&mut server, 1, |_| {
+            (vec![test_module(1), test_module(2)], SAFE_MODULES_SENTINEL)
+        });
+        // The first matching mock wins, so only the first module reverts.
+        let reverting = server
+            .mock("POST", "/")
+            .match_body(mockito::Matcher::AllOf(vec![
+                eth_call_selector(isHoprNodeManagementModuleCall::SELECTOR),
+                mockito::Matcher::Regex(hex::encode(test_module(1))),
+            ]))
+            .with_body(
+                json!({"jsonrpc": "2.0", "id": 1, "error": {"code": 3, "message": "execution reverted"}}).to_string(),
+            )
+            .expect(1)
+            .create();
+        let _checks = mock_module_checks(&mut server, 1, Some(test_module(2)));
+
+        assert_eq!(
+            rpc.get_hopr_module_from_safe(Address::from(TEST_SAFE)).await?,
+            Some(test_module(2).to_hopr_address())
+        );
+        reverting.assert();
+        Ok(())
+    }
+
+    /// An error that says nothing about the module makes the result uncertain, unless another module matches.
+    #[test_log::test(tokio::test)]
+    async fn test_module_lookup_with_an_unclear_node_error() -> anyhow::Result<()> {
+        for hopr_module in [Some(test_module(2)), None] {
+            let mut server = mockito::Server::new_async().await;
+            let rpc = create_test_rpc_operations(&server.url())?;
+            let _pages = mock_module_pages(&mut server, 1, |_| {
+                (vec![test_module(1), test_module(2)], SAFE_MODULES_SENTINEL)
+            });
+            let _unclear = server
+                .mock("POST", "/")
+                .match_body(mockito::Matcher::AllOf(vec![
+                    eth_call_selector(isHoprNodeManagementModuleCall::SELECTOR),
+                    mockito::Matcher::Regex(hex::encode(test_module(1))),
+                ]))
+                .with_body(
+                    json!({"jsonrpc": "2.0", "id": 1, "error": {"code": -32000, "message": "header not found"}})
+                        .to_string(),
+                )
+                .create();
+            let _checks = mock_module_checks(&mut server, 1, hopr_module);
+
+            let result = rpc.get_hopr_module_from_safe(Address::from(TEST_SAFE)).await;
+
+            match hopr_module {
+                Some(module) => assert_eq!(result?, Some(module.to_hopr_address())),
+                None => assert!(result.is_err_and(|error| error.to_string().contains("header not found"))),
+            }
+        }
+        Ok(())
+    }
+
+    /// Answers `getModulesPaginated` with the given JSON-RPC `result` or `error` member.
+    fn mock_module_page_answer(
+        server: &mut mockito::ServerGuard,
+        member: &'static str,
+        value: serde_json::Value,
+    ) -> mockito::Mock {
+        server
+            .mock("POST", "/")
+            .match_body(eth_call_selector(getModulesPaginatedCall::SELECTOR))
+            .with_body_from_request(move |request| {
+                let body: serde_json::Value =
+                    serde_json::from_slice(request.body().expect("request body")).expect("valid JSON request body");
+                let mut response = json!({"jsonrpc": "2.0", "id": body["id"]});
+                response[member] = value.clone();
+                serde_json::to_vec(&response).expect("response should serialize")
+            })
+            .expect(1)
+            .create()
+    }
+
+    /// A revert, and the empty data returned for an address without code or without the function.
+    #[test_log::test(tokio::test)]
+    async fn test_module_lookup_finds_no_module_when_the_contract_rejects_the_page_call() -> anyhow::Result<()> {
+        for (member, value) in [
+            (
+                "error",
+                json!({"code": 3, "message": "execution reverted", "data": "0x"}),
+            ),
+            ("result", json!("0x")),
+        ] {
+            let mut server = mockito::Server::new_async().await;
+            let rpc = create_test_rpc_operations(&server.url())?;
+            let page = mock_module_page_answer(&mut server, member, value);
+
+            assert_eq!(rpc.get_hopr_module_from_safe(Address::from(TEST_SAFE)).await?, None);
+            page.assert();
+        }
+        Ok(())
+    }
+
+    /// A module that could not be checked keeps the result uncertain when a later page is rejected.
+    #[test_log::test(tokio::test)]
+    async fn test_module_lookup_keeps_an_unclear_check_when_a_later_page_is_rejected() -> anyhow::Result<()> {
+        let mut server = mockito::Server::new_async().await;
+        let rpc = create_test_rpc_operations(&server.url())?;
+        // The first matching mock wins, so only the page after the first module is rejected.
+        let rejected = server
+            .mock("POST", "/")
+            .match_body(mockito::Matcher::AllOf(vec![
+                eth_call_selector(getModulesPaginatedCall::SELECTOR),
+                mockito::Matcher::Regex(hex::encode(test_module(1))),
+            ]))
+            .with_body(
+                json!({"jsonrpc": "2.0", "id": 1, "error": {"code": 3, "message": "execution reverted"}}).to_string(),
+            )
+            .expect(1)
+            .create();
+        let _first_page = mock_module_pages(&mut server, 1, |_| (vec![test_module(1)], test_module(1)));
+        let _unclear = server
+            .mock("POST", "/")
+            .match_body(eth_call_selector(isHoprNodeManagementModuleCall::SELECTOR))
+            .with_body(
+                json!({"jsonrpc": "2.0", "id": 1, "error": {"code": -32000, "message": "header not found"}})
+                    .to_string(),
+            )
+            .create();
+
+        let result = rpc.get_hopr_module_from_safe(Address::from(TEST_SAFE)).await;
+
+        assert!(result.is_err_and(|error| error.to_string().contains("header not found")));
+        rejected.assert();
+        Ok(())
+    }
+
+    #[test_log::test(tokio::test)]
+    async fn test_module_lookup_fails_on_a_node_error_for_the_page_call() -> anyhow::Result<()> {
+        let mut server = mockito::Server::new_async().await;
+        let rpc = create_test_rpc_operations(&server.url())?;
+        let page = mock_module_page_answer(
+            &mut server,
+            "error",
+            json!({"code": -32000, "message": "header not found"}),
+        );
+
+        let result = rpc.get_hopr_module_from_safe(Address::from(TEST_SAFE)).await;
+
+        assert!(result.is_err_and(|error| error.to_string().contains("header not found")));
+        page.assert();
+        Ok(())
+    }
+
+    #[test]
+    fn test_contract_rejections_are_recognized_across_nodes() {
+        let error = |response: serde_json::Value| {
+            AlloyContractError::TransportError(TransportError::ErrorResp(
+                serde_json::from_value(response).expect("valid error response"),
+            ))
+        };
+        for rejection in [
+            json!({"code": 3, "message": "execution reverted", "data": "0x"}),
+            json!({"code": -32000, "message": "execution reverted"}),
+            json!({"code": -32015, "message": "VM execution error.", "data": "Reverted 0x"}),
+        ] {
+            assert!(is_contract_rejection(&error(rejection.clone())), "{rejection}");
+        }
+        for unclear in [
+            json!({"code": -32000, "message": "header not found"}),
+            json!({"code": -32603, "message": "Internal error"}),
+            json!({"code": -32000, "message": "execution timeout"}),
+        ] {
+            assert!(!is_contract_rejection(&error(unclear.clone())), "{unclear}");
+        }
+    }
+
+    #[test_log::test(tokio::test)]
+    async fn test_module_lookup_fails_when_a_module_check_gets_no_answer() -> anyhow::Result<()> {
+        let mut server = mockito::Server::new_async().await;
+        let rpc = create_test_rpc_operations(&server.url())?;
+        let _pages = mock_module_pages(&mut server, 1, |_| (vec![test_module(1)], SAFE_MODULES_SENTINEL));
+        let _unavailable = server
+            .mock("POST", "/")
+            .match_body(eth_call_selector(isHoprNodeManagementModuleCall::SELECTOR))
+            .with_status(503)
+            .create();
+
+        let result = rpc.get_hopr_module_from_safe(Address::from(TEST_SAFE)).await;
+
+        assert!(result.is_err_and(|error| error.is_transient_transport_error()));
+        Ok(())
+    }
+
+    #[test_log::test(tokio::test)]
+    async fn test_module_lookup_stops_on_cycling_cursors() -> anyhow::Result<()> {
+        let mut server = mockito::Server::new_async().await;
+        let rpc = create_test_rpc_operations(&server.url())?;
+        let pages = mock_module_pages(&mut server, MAX_SAFE_MODULE_PAGES, |cursor| {
+            let next = if cursor == test_module(1) { 2 } else { 1 };
+            (vec![], test_module(next))
+        });
+
+        assert_eq!(rpc.get_hopr_module_from_safe(Address::from(TEST_SAFE)).await?, None);
+        pages.assert();
+        Ok(())
+    }
+
+    #[test_log::test(tokio::test)]
+    async fn test_module_lookup_stops_on_always_new_cursors() -> anyhow::Result<()> {
+        let mut server = mockito::Server::new_async().await;
+        let rpc = create_test_rpc_operations(&server.url())?;
+        let pages = mock_module_pages(&mut server, MAX_SAFE_MODULE_PAGES, |cursor| {
+            let next = TestU256::from_be_slice(cursor.as_slice()) + TestU256::from(1_u64);
+            (vec![], AlloyAddress::from_word(next.into()))
+        });
+
+        assert_eq!(rpc.get_hopr_module_from_safe(Address::from(TEST_SAFE)).await?, None);
+        pages.assert();
+        Ok(())
+    }
+
+    #[test_log::test(tokio::test)]
+    async fn test_module_lookup_stops_on_oversized_page() -> anyhow::Result<()> {
+        let mut server = mockito::Server::new_async().await;
+        let rpc = create_test_rpc_operations(&server.url())?;
+        let pages = mock_module_pages(&mut server, 1, |_| {
+            ((0..1_000).map(test_module).collect(), SAFE_MODULES_SENTINEL)
+        });
+        let checks = mock_module_checks(&mut server, MAX_SAFE_MODULES, None);
+
+        assert_eq!(rpc.get_hopr_module_from_safe(Address::from(TEST_SAFE)).await?, None);
+        pages.assert();
+        checks.assert();
+        Ok(())
+    }
+
+    #[test_log::test(tokio::test)]
+    async fn test_module_lookup_stops_on_slow_endpoint() -> anyhow::Result<()> {
+        // Accepts connections in the kernel backlog and never answers.
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let rpc = create_test_rpc_operations(&format!("http://{}", listener.local_addr()?))?;
+
+        let lookup = rpc.find_hopr_module(Address::from(TEST_SAFE), Duration::from_millis(100));
+        let result = tokio::time::timeout(SAFE_MODULE_LOOKUP_TIMEOUT, lookup)
+            .await
+            .context("the lookup should end at its own timeout")?;
+
+        assert!(matches!(result, Err(RpcError::Other(message)) if message.contains("did not finish within")));
+        Ok(())
     }
 }

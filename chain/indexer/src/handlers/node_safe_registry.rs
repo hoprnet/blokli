@@ -79,9 +79,9 @@ where
     /// Handle `HoprNodeSafeRegistryEvents` by creating or deleting safe entries in the database.
     ///
     /// Processes three event variants:
-    /// - `RegisteredNodeSafe`: creates a safe contract entry if it doesn't exist. Fetches module address from the Safe
-    ///   contract via RPC if no existing entry with a module address is found. Idempotent due to unique constraint on
-    ///   event coordinates.
+    /// - `RegisteredNodeSafe`: creates a safe contract entry if it doesn't exist. If no existing entry has a module
+    ///   address, the entry is stored without one and, once synced, a background module lookup is requested. Idempotent
+    ///   due to unique constraint on event coordinates.
     /// - `DeregisteredNodeSafe`: removes the node's registration from the safe. The safe contract record remains in the
     ///   database.
     /// - `DomainSeparatorUpdated`: updates the SafeRegistry domain separator in the database.
@@ -144,39 +144,12 @@ where
                     None => None,
                 };
 
-                let module_addr = if let Some(addr) = existing_module {
-                    info!(
-                        module_address = %addr.to_hex(),
-                        "Using existing module address from DB"
-                    );
-                    addr
-                } else {
-                    // Fetch module address from Safe contract via RPC
-                    match self._rpc_operations.get_hopr_module_from_safe(safe_addr).await {
-                        Ok(Some(addr)) => {
-                            info!(
-                                module_address = %addr.to_hex(),
-                                "Found HOPR module from RPC"
-                            );
-                            addr
-                        }
-                        Ok(None) => {
-                            warn!(
-                                safe_address = %safe_addr.to_hex(),
-                                "No HOPR module found for safe, using zero address"
-                            );
-                            Address::default()
-                        }
-                        Err(e) => {
-                            warn!(
-                                safe_address = %safe_addr.to_hex(),
-                                error = %e,
-                                "Failed to fetch module from safe, using zero address"
-                            );
-                            Address::default()
-                        }
-                    }
-                };
+                // The Safe address can belong to any contract, so its module is looked up in the background:
+                // block processing must not wait for it. The zero address marks the missing module.
+                let module_addr = existing_module.unwrap_or_default();
+                if existing_module.is_none() && is_synced {
+                    self.indexer_state.mark_safe_module_lookup_pending(safe_addr);
+                }
 
                 // Upsert safe contract entry with the determined module address
                 let _safe_id = self
@@ -320,6 +293,7 @@ mod tests {
 
     use crate::{
         handlers::{node_safe_registry::tests::SAFE_INSTANCE_ADDR, test_utils::test_helpers::*},
+        safe_module_refresh::{SafeModuleRead, store_safe_module},
         state::IndexerEvent,
     };
 
@@ -333,12 +307,7 @@ mod tests {
     #[tokio::test]
     async fn test_replaying_a_node_that_moved_safes_is_idempotent() -> anyhow::Result<()> {
         let db = BlokliDb::new_in_memory().await?;
-        let mut rpc_operations = MockIndexerRpcOperations::new();
-
-        let module_address: Address = "aabbccddee00112233445566778899aabbccddee".parse()?;
-        rpc_operations
-            .expect_get_hopr_module_from_safe()
-            .returning(move |_| Ok(Some(module_address)));
+        let rpc_operations = MockIndexerRpcOperations::new();
 
         let clonable_rpc_operations = ClonableMockOperations {
             inner: Arc::new(rpc_operations),
@@ -397,21 +366,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_on_node_safe_registry_registered_creates_safe_with_module_from_rpc() -> anyhow::Result<()> {
+    async fn test_on_node_safe_registry_registered_requests_module_lookup() -> anyhow::Result<()> {
         let db = BlokliDb::new_in_memory().await?;
-        let mut rpc_operations = MockIndexerRpcOperations::new();
+        let rpc_operations = MockIndexerRpcOperations::new();
 
         let module_address: Address = "aabbccddee00112233445566778899aabbccddee".parse()?;
-
-        // Set up expectation for get_hopr_module_from_safe - should return the module address
-        rpc_operations
-            .expect_get_hopr_module_from_safe()
-            .returning(move |_| Ok(Some(module_address)));
 
         let clonable_rpc_operations = ClonableMockOperations {
             inner: Arc::new(rpc_operations),
         };
         let handlers = init_handlers(clonable_rpc_operations, db.clone());
+        let state = handlers.indexer_state.clone();
 
         let safe_address = handlers.addresses.node_safe_registry; // Using registry addr as safe for test convenience
         let node_address = *SELF_CHAIN_ADDRESS; // Using self address as node
@@ -449,7 +414,25 @@ mod tests {
 
         assert_eq!(safe.address, safe_address.as_ref().to_vec());
         assert_eq!(safe.chain_key, node_address.as_ref().to_vec());
-        assert_eq!(safe.module_address, module_address.as_ref().to_vec()); // Module should be from RPC
+
+        assert_eq!(safe.module_address, Address::default().as_ref().to_vec());
+        assert_eq!(state.take_pending_safe_module_lookups(), vec![safe_address]);
+
+        // The module found by the background lookup completes the entry of the registration.
+        store_safe_module(
+            &db,
+            &state,
+            SafeModuleRead {
+                safe_address,
+                module_address,
+            },
+        )
+        .await;
+        let safe = db
+            .get_safe_contract_by_address(None, safe_address)
+            .await?
+            .expect("safe should exist");
+        assert_eq!(safe.module_address, module_address.as_ref().to_vec());
         assert_eq!(safe.published_block, 100);
         assert_eq!(safe.published_tx_index, 5);
         assert_eq!(safe.published_log_index, 10);
@@ -470,16 +453,13 @@ mod tests {
         db.create_safe_contract(None, safe_address, existing_module_address, node_address, 100, 5, 10)
             .await?;
 
-        let mut rpc_operations = MockIndexerRpcOperations::new();
-
-        // RPC should not be called since existing entry has module address
-        // If it were called, this would panic because we didn't set up expectation
-        rpc_operations.expect_get_hopr_module_from_safe().never();
+        let rpc_operations = MockIndexerRpcOperations::new();
 
         let clonable_rpc_operations = ClonableMockOperations {
             inner: Arc::new(rpc_operations),
         };
         let handlers = init_handlers(clonable_rpc_operations, db.clone());
+        let state = handlers.indexer_state.clone();
 
         let encoded_data = ().abi_encode();
 
@@ -519,12 +499,14 @@ mod tests {
             .await?
             .expect("safe should exist");
         assert_eq!(safe.module_address, existing_module_address.as_ref().to_vec());
+        assert!(state.take_pending_safe_module_lookups().is_empty());
 
         Ok(())
     }
 
     #[tokio::test]
-    async fn test_on_node_safe_registry_registered_fetches_module_when_existing_is_zero() -> anyhow::Result<()> {
+    async fn test_on_node_safe_registry_registered_requests_module_lookup_when_existing_is_zero() -> anyhow::Result<()>
+    {
         let db = BlokliDb::new_in_memory().await?;
 
         let safe_address: Address = "1234567890abcdef1234567890abcdef12345678".parse()?;
@@ -536,17 +518,13 @@ mod tests {
         db.create_safe_contract(None, safe_address, Address::default(), node_address, 50, 0, 0)
             .await?;
 
-        let mut rpc_operations = MockIndexerRpcOperations::new();
-
-        // RPC should be called since existing entry has zero module address
-        rpc_operations
-            .expect_get_hopr_module_from_safe()
-            .returning(move |_| Ok(Some(rpc_module_address)));
+        let rpc_operations = MockIndexerRpcOperations::new();
 
         let clonable_rpc_operations = ClonableMockOperations {
             inner: Arc::new(rpc_operations),
         };
         let handlers = init_handlers(clonable_rpc_operations, db.clone());
+        let state = handlers.indexer_state.clone();
 
         let encoded_data = ().abi_encode();
 
@@ -574,13 +552,28 @@ mod tests {
             .await?;
 
         // The handler should succeed with upsert - it adds a new state entry
-        // Verify the RPC was called and the module address is now the RPC value
         let safe = db
             .get_safe_contract_by_address(None, safe_address)
             .await?
             .expect("safe should exist");
 
-        // The module address should be the RPC value
+        assert_eq!(safe.module_address, Address::default().as_ref().to_vec());
+        assert_eq!(state.take_pending_safe_module_lookups(), vec![safe_address]);
+
+        // The module found by the background lookup completes the entry of the registration.
+        store_safe_module(
+            &db,
+            &state,
+            SafeModuleRead {
+                safe_address,
+                module_address: rpc_module_address,
+            },
+        )
+        .await;
+        let safe = db
+            .get_safe_contract_by_address(None, safe_address)
+            .await?
+            .expect("safe should exist");
         assert_eq!(safe.module_address, rpc_module_address.as_ref().to_vec());
         // The latest state should have the new event coordinates
         assert_eq!(safe.published_block, 100);
@@ -591,70 +584,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_on_node_safe_registry_registered_uses_zero_when_rpc_returns_none() -> anyhow::Result<()> {
-        let db = BlokliDb::new_in_memory().await?;
-        let mut rpc_operations = MockIndexerRpcOperations::new();
-
-        // Set up expectation for get_hopr_module_from_safe - returns None (no HOPR module found)
-        rpc_operations
-            .expect_get_hopr_module_from_safe()
-            .returning(|_| Ok(None));
-
-        let clonable_rpc_operations = ClonableMockOperations {
-            inner: Arc::new(rpc_operations),
-        };
-        let handlers = init_handlers(clonable_rpc_operations, db.clone());
-
-        let safe_address = handlers.addresses.node_safe_registry;
-        let node_address = *SELF_CHAIN_ADDRESS;
-
-        let encoded_data = ().abi_encode();
-
-        let safe_registered_log = SerializableLog {
-            address: handlers.addresses.node_safe_registry,
-            topics: vec![
-                HoprNodeSafeRegistry::RegisteredNodeSafe::SIGNATURE_HASH.into(),
-                H256::from_slice(&safe_address.to_bytes32()).into(),
-                H256::from_slice(&node_address.to_bytes32()).into(),
-            ],
-            data: encoded_data,
-            block_number: 100,
-            tx_index: 5,
-            log_index: 10,
-            ..test_log()
-        };
-
-        // Process the event
-        let _events = db
-            .begin_transaction()
-            .await?
-            .perform(|tx| {
-                Box::pin(async move { handlers.process_log_event(tx, safe_registered_log.clone(), true).await })
-            })
-            .await?;
-
-        // Verify safe was created with zero address for module
-        let safe = db
-            .get_safe_contract_by_address(None, safe_address)
-            .await?
-            .expect("safe should exist");
-
-        assert_eq!(safe.module_address, Address::default().as_ref().to_vec()); // Zero address
-
-        Ok(())
-    }
-
-    #[tokio::test]
     async fn test_on_node_safe_registry_registered_idempotency() -> anyhow::Result<()> {
         let db = BlokliDb::new_in_memory().await?;
-        let mut rpc_operations = MockIndexerRpcOperations::new();
-
-        let module_address: Address = "aabbccddee00112233445566778899aabbccddee".parse()?;
-
-        // Allow multiple calls to get_hopr_module_from_safe
-        rpc_operations
-            .expect_get_hopr_module_from_safe()
-            .returning(move |_| Ok(Some(module_address)));
+        let rpc_operations = MockIndexerRpcOperations::new();
 
         let clonable_rpc_operations = ClonableMockOperations {
             inner: Arc::new(rpc_operations),
@@ -809,11 +741,7 @@ mod tests {
     #[tokio::test]
     async fn test_node_safe_registry_updates_account_safe_address() -> anyhow::Result<()> {
         let db = BlokliDb::new_in_memory().await?;
-        let mut rpc_operations = MockIndexerRpcOperations::new();
-        rpc_operations
-            .expect_get_hopr_module_from_safe()
-            .returning(|_| Ok(None));
-
+        let rpc_operations = MockIndexerRpcOperations::new();
         let clonable_rpc_operations = ClonableMockOperations {
             inner: Arc::new(rpc_operations),
         };
