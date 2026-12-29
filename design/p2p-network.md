@@ -337,6 +337,11 @@ Snapshots are sent whole rather than in chunks, since Gnosis Chain state is far 
 
 ## 7. Consumer rules
 
+How state reaches a consumer (gossip, sync, the DHT) is separate from why the consumer accepts it. The rules below accept state on a quorum
+of publisher signatures, with reputation deciding which publishers count. Proofs of the state against a state root committed on a verifiable
+chain, for example if HOPR's contracts move to a rollup, could replace or complement the quorum without changing the encoding, the digests
+or the messages. The transport, the DHT and the network id stay as they are in either case.
+
 ### 7.1 Quorum
 
 A consumer sets k (minimum 1) and the reputation threshold at or above which a publisher counts. Every counting publisher weighs one. For
