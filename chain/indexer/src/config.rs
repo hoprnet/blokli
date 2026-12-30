@@ -1,6 +1,7 @@
 use std::time::Duration;
 
 use blokli_chain_rpc::tip::ConfirmationMode;
+use hopr_types::primitive::prelude::Address;
 use url::Url;
 
 use crate::snapshot::download::normalize_sha256_hex;
@@ -76,6 +77,10 @@ pub struct IndexerConfig {
     /// Default is `false`.
     #[default(false)]
     pub enable_curvy_indexing: bool,
+
+    /// Historical StakeFactory addresses whose deployment events should also be indexed.
+    #[default(_code = "Vec::new()")]
+    pub additional_node_stake_factories: Vec<Address>,
 
     /// URL to download logs snapshot from.
     /// This should point to a publicly accessible tar.xz file containing
@@ -172,6 +177,8 @@ pub struct IndexerConfig {
 impl IndexerConfig {
     /// Creates a new indexer configuration.
     ///
+    /// `additional_node_stake_factories` starts empty; set it afterwards from the resolved historical releases.
+    ///
     /// # Arguments
     ///
     /// * `start_block_number` - The block number from which to start indexing
@@ -204,6 +211,7 @@ impl IndexerConfig {
             fast_sync,
             enable_logs_snapshot,
             enable_curvy_indexing,
+            additional_node_stake_factories: Vec::new(),
             logs_snapshot_url,
             logs_snapshot_sha256,
             data_directory,

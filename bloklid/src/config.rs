@@ -9,7 +9,7 @@ use tracing::warn;
 use url::{ParseError, Url};
 use validator::ValidationError;
 
-use crate::network::Network;
+use crate::{historical_bindings::ContractsRelease, network::Network};
 
 /// Default time between two polls of the chain tip.
 const DEFAULT_HEAD_POLL_INTERVAL: Duration = Duration::from_secs(1);
@@ -544,6 +544,10 @@ impl Config {
             self.indexer.enable_curvy_indexing
         ));
         output.push_str(&format!(
+            "  indexer.additional_node_stake_factory_releases: {:?}\n",
+            self.indexer.additional_node_stake_factory_releases
+        ));
+        output.push_str(&format!(
             "  indexer.head_tracking.head_poll_interval: {:?}\n",
             self.indexer.head_tracking.head_poll_interval
         ));
@@ -789,6 +793,18 @@ pub struct IndexerConfig {
 
     #[serde(default)]
     pub logs_snapshot_url: Option<String>,
+
+    /// Contract releases containing historical StakeFactory deployments to index.
+    ///
+    /// Empty by default. Changing this on an existing database requires wiping it, and it cannot be combined with
+    /// `enable_logs_snapshot`.
+    #[serde(default)]
+    pub additional_node_stake_factory_releases: Vec<ContractsRelease>,
+
+    /// Historical StakeFactory addresses resolved from the configured releases.
+    #[serde(skip)]
+    #[default(_code = "Vec::new()")]
+    pub resolved_additional_node_stake_factories: Vec<Address>,
 
     /// Expected SHA-256 digest (64 hex characters) of the logs snapshot archive.
     /// An archive with a different digest is rejected before extraction.
@@ -2181,6 +2197,18 @@ mod tests {
         let cfg = res.unwrap();
         assert_eq!(cfg.indexer.subscription.event_bus_capacity, 500);
         assert_eq!(cfg.indexer.subscription.shutdown_signal_capacity, 10); // Default
+    }
+
+    #[test]
+    fn test_historical_stake_factory_release_config() {
+        let config = r#"
+         [indexer]
+         additional_node_stake_factory_releases = ["v1.2.3"]
+     "#;
+        let cfg: Config = toml::from_str(config).expect("historical release should parse");
+
+        assert_eq!(cfg.indexer.additional_node_stake_factory_releases.len(), 1);
+        assert_eq!(cfg.indexer.additional_node_stake_factory_releases[0].as_str(), "v1.2.3");
     }
 
     #[test]

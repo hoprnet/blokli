@@ -529,6 +529,9 @@ config:
       ## @param config.indexer.confirmation.verifyFinalized Re-check indexed blocks against the canonical chain after they become final (post-finality verification). Leave empty to keep the daemon default (true)
       ##
       verifyFinalized: ""
+    ## @param config.indexer.additionalNodeStakeFactoryReleases Historical contract release tags whose StakeFactory deployments are also indexed (catalog is empty by default; needs a fresh database and no logs snapshot)
+    ##
+    additionalNodeStakeFactoryReleases: []
     # Subscription behavior configuration
     subscription:
       ## @param config.indexer.subscription.eventBusCapacity Capacity of the event bus buffer for channel events

@@ -77,6 +77,9 @@ data:
     verify_finalized = {{ $verifyFinalized }}
     {{- end }}
     {{- end }}
+    {{- with .Values.config.indexer.additionalNodeStakeFactoryReleases }}
+    additional_node_stake_factory_releases = [{{ range $i, $r := . }}{{ if $i }}, {{ end }}{{ $r | quote }}{{ end }}]
+    {{- end }}
 
     # Indexer subscription configuration
     [indexer.subscription]
